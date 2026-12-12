@@ -123,7 +123,11 @@ class ServedPolicy(Protocol):
 
 
 def serve(policy: ServedPolicy, metadata: dict, port: int) -> None:
-    """Serve one client connection at a time; each connection is one episode with a fresh policy state."""
+    """Serve one client connection at a time; each connection is one episode with a fresh policy state.
+
+    A second connection is closed at once with "try again later" until the first has ended, its running
+    prediction included.
+    """
     import asyncio
     import http
     import traceback
@@ -137,26 +141,39 @@ def serve(policy: ServedPolicy, metadata: dict, port: int) -> None:
             return connection.respond(http.HTTPStatus.OK, "OK\n")
         return None
 
+    busy = False
+
     async def handler(websocket):
-        packer = msgpack_numpy.Packer()
-        policy.reset()
-        await websocket.send(packer.pack(metadata))
-        while True:
-            try:
-                request = msgpack_numpy.unpackb(await websocket.recv())
-                started = time.monotonic()
-                response = await asyncio.to_thread(policy.infer, request)
-                response["server_timing"] = {"infer_ms": 1000 * (time.monotonic() - started)}
-                await websocket.send(packer.pack(response))
-            except websockets.ConnectionClosed:
-                break
-            except Exception:
-                # Report the model error to the client, then close this episode's connection.
-                await websocket.send(traceback.format_exc())
-                await websocket.close(
-                    code=websockets.frames.CloseCode.INTERNAL_ERROR, reason="Inference failed"
-                )
-                raise
+        nonlocal busy
+        if busy:
+            # The model and its processors hold one episode's state (queued actions, the joints that predicted
+            # offsets are relative to): two interleaved clients each got actions from the other's joints.
+            await websocket.close(code=websockets.frames.CloseCode.TRY_AGAIN_LATER,
+                                  reason="Another episode is connected")
+            return
+        busy = True
+        try:
+            packer = msgpack_numpy.Packer()
+            policy.reset()
+            await websocket.send(packer.pack(metadata))
+            while True:
+                try:
+                    request = msgpack_numpy.unpackb(await websocket.recv())
+                    started = time.monotonic()
+                    response = await asyncio.to_thread(policy.infer, request)
+                    response["server_timing"] = {"infer_ms": 1000 * (time.monotonic() - started)}
+                    await websocket.send(packer.pack(response))
+                except websockets.ConnectionClosed:
+                    break
+                except Exception:
+                    # Report the model error to the client, then close this episode's connection.
+                    await websocket.send(traceback.format_exc())
+                    await websocket.close(
+                        code=websockets.frames.CloseCode.INTERNAL_ERROR, reason="Inference failed"
+                    )
+                    raise
+        finally:
+            busy = False
 
     async def run():
         async with server.serve(

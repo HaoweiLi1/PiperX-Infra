@@ -1,8 +1,8 @@
 """Select training sample starts from measured joint and jaw motion without changing episodes.
 
 Input: a LeRobot training set (joint radians, jaw metres, frames at the dataset rate). Output: an NPZ with
-the retained absolute frame indices and the digest of the training set's metadata. Motion and the time before
-it are retained; only the remaining stationary runs are thinned (config/bench.yaml data.sampling).
+the retained absolute frame indices and a digest of the split, states, indices and settings. Motion and its
+lead-in are retained; only the remaining stationary runs are thinned (config/bench.yaml data.sampling).
 """
 
 import hashlib
@@ -10,6 +10,9 @@ import json
 from pathlib import Path
 
 import numpy as np
+
+from bench.recipe import admit_dataset
+from src.utils.config import load
 
 
 def selected_starts(states: np.ndarray, episodes: np.ndarray, fps: float, options: dict) -> tuple[np.ndarray, dict]:
@@ -43,12 +46,11 @@ def selected_starts(states: np.ndarray, episodes: np.ndarray, fps: float, option
     return np.flatnonzero(keep), report
 
 
-def build(dataset: Path, output: Path, options: dict) -> dict:
-    """Write one index file for a training set and return its motion and sampling counts."""
+def sampling_inputs(dataset: Path, options: dict) -> tuple[np.ndarray, np.ndarray, int, str]:
+    """Bind the sample file to exactly the rows, episode mapping and settings it was computed from."""
     import pyarrow.parquet as pq
 
-    info_path = dataset / "meta/info.json"
-    info = json.loads(info_path.read_text())
+    info = admit_dataset(dataset, load("bench")["data"])
     states, episodes, indices = [], [], []
     for path in sorted((dataset / "data").rglob("*.parquet")):
         table = pq.read_table(path, columns=["observation.state", "episode_index", "index"])
@@ -60,22 +62,38 @@ def build(dataset: Path, output: Path, options: dict) -> dict:
     index = np.concatenate(indices)
     if len(index) != info["total_frames"] or not np.array_equal(index, np.arange(len(index))):
         raise ValueError("Training rows must be complete and in absolute frame-index order")
-    chosen, report = selected_starts(state, episode, info["fps"], options)
-    digest = hashlib.sha256(info_path.read_bytes()).hexdigest()
+    digest = hashlib.sha256((dataset.parent / "manifest.json").read_bytes())
+    digest.update((dataset / "meta/info.json").read_bytes())
+    digest.update(json.dumps(options, sort_keys=True).encode())
+    for column in (index, episode, state):
+        digest.update(np.ascontiguousarray(column))
+    return state, episode, info["fps"], digest.hexdigest()
+
+
+def build(dataset: Path, output: Path, options: dict) -> dict:
+    """Write one index file for a training set and return its motion and sampling counts."""
+    state, episode, fps, digest = sampling_inputs(dataset, options)
+    chosen, report = selected_starts(state, episode, fps, options)
     output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(output, indices=chosen, dataset_info_sha256=np.array(digest),
+    np.savez_compressed(output, indices=chosen, inputs_sha256=np.array(digest),
                         report=np.array(json.dumps(report)))
     return report
 
 
-def install_sampler(trainer, dataset: Path, index_path: Path) -> None:
-    """Make LeRobot's seeded, resumable sampler draw only the saved start indices."""
+def sample_indices(dataset: Path, index_path: Path) -> np.ndarray:
+    """Reject a different split, changed rows or changed sampling settings before using the indices."""
     with np.load(index_path, allow_pickle=False) as saved:
         indices = saved["indices"]
-        digest = str(saved["dataset_info_sha256"])
-    actual = hashlib.sha256((dataset / "meta/info.json").read_bytes()).hexdigest()
+        digest = str(saved["inputs_sha256"])
+    *_, actual = sampling_inputs(dataset, load("bench")["data"]["sampling"])
     if actual != digest:
         raise ValueError("Sample indices belong to a different training dataset")
+    return indices
+
+
+def install_sampler(trainer, dataset: Path, index_path: Path) -> None:
+    """Make LeRobot's seeded, resumable sampler draw only the saved start indices."""
+    indices = sample_indices(dataset, index_path)
     parent = trainer.EpisodeAwareSampler
 
     class SelectedStartSampler(parent):

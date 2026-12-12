@@ -12,7 +12,7 @@ joints while holding; for a step also the lag in seconds (the time shift that be
 joint with the command), the largest tracking error and the settling time after the command stops. `hold` enables
 the motors at the measured pose and commands exactly that pose; `step` moves one joint out and back.
 `--abort` ends `hold` without the servo's exit sequence, to observe the arm after a program dies. The
-servo's own limits and holds apply throughout; a tracking fault ends the run.
+servo's own limits, collision check and holds apply throughout; a hold or a tracking fault ends the run.
 """
 
 import argparse
@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from src.robot.arm import MockArm, waypoint
+from src.robot.collision import station_model
 from src.robot.motion import station_arm
 from src.robot.servo import Pacer, Servo
 from src.utils.config import load
@@ -58,6 +59,7 @@ def open_servo(arm_kind: str) -> tuple[Servo, list[dict]]:
         home = np.deg2rad(np.asarray(teleop["home"]["joints_deg"], float))
         servo = Servo(MockArm(home, teleop["gripper"]["open_m"]), rows.append, source="check")
     servo.start()
+    servo.watch_collisions(station_model())
     return servo, rows
 
 

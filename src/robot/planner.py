@@ -20,6 +20,7 @@ import math
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
+from src.robot.arm import ActionRejected
 from src.robot.collision import station_model
 from src.robot.ik import Chain
 from src.robot.servo import COLLISION_EPSILON_M, FEASIBLE_MARGIN
@@ -205,7 +206,7 @@ class Planner:
         if outside.size:
             joints = ", ".join(f"J{index + 1}" for index in outside)
             where = "starts" if np.any((positions[0] < low) | (positions[0] > high)) else "would move"
-            raise ValueError(f"The arm {where} outside the URDF joint limits ({joints})")
+            raise ActionRejected(f"The arm {where} outside the URDF joint limits ({joints})")
         return dict(
             positions=positions,
             start_rad=list(start_rad),
@@ -270,7 +271,7 @@ class Planner:
         for joints in path[1:]:
             depth, parts = model.penetration(joints, opening_m)
             if depth > allowed:
-                raise ValueError(f"{name}: the path collides ({parts})")
+                raise ActionRejected(f"{name}: the path collides ({parts})")
         return path
 
     def _timed(self, path: np.ndarray, profile: str, *, cartesian: bool,
@@ -301,7 +302,7 @@ class Planner:
         )
         trajectory = solver.compute_trajectory(0.0, 0.0)
         if trajectory is None:
-            raise ValueError("The path cannot be timed inside the joint limits")
+            raise ActionRejected("The path cannot be timed inside the joint limits")
         period = self.period_s
         duration = float(trajectory.duration)
         if cartesian:

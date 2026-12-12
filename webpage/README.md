@@ -19,6 +19,8 @@
 | 手眼标定：选相机、记姿态、解、应用 | `calibration.js` | `GET/POST /calibration`、`GET /calibration/frame` | `src.camera.calibration` 的会话 |
 | 回合录制：填指令、开始、保存 | `recording.js` | `GET/POST /recording` | 转给录制服务（5007） |
 
+- 关节角旁显示真机或模拟臂。开始录制时传入画面上这条反馈的 `stream_id`，结束时使用录制服务返回的回合来源。
+  录制服务拒绝来自其他控制进程的请求。
 - 站点页由 `scripts/station.sh start page` 启动（`python -m webpage.station.app`），不依赖任何应用；相机、录制服务没起时
   对应的那一块显示原因，其余照常。
 - 页面没有自己的配置文件：端口在 `config/ports.yaml`，显示哪几路画面取 `config/recording.yaml` 的 `images`。画面每 0.25 秒要

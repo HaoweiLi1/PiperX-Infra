@@ -58,7 +58,8 @@ def train(output: Path, record: dict) -> None:
     """Run the recorded command; restart a known transient crash from the last save if training got further."""
     environment = dict(os.environ, HF_HOME=str(HF_HOME), TOKENIZERS_PARALLELISM="false",
                        HF_HUB_DISABLE_XET="1", SOCIALARM_BENCH_MODEL=record["model"],
-                       SOCIALARM_INSTRUCTION_MODE=record["instruction_mode"])
+                       SOCIALARM_INSTRUCTION_MODE=record["instruction_mode"],
+                       SOCIALARM_POLICY_CONTRACT=json.dumps(record["policy_contract"]))
     if record["sample_indices"]:
         environment["SOCIALARM_TRAIN_INDICES"] = record["sample_indices"]
     if record["weights_only"]:
@@ -93,15 +94,6 @@ def train(output: Path, record: dict) -> None:
                    "--resume=true"]
 
 
-def write_contracts(output: Path, contract: dict) -> list[Path]:
-    """Write the serving contract next to every saved checkpoint of one run; return the checkpoints."""
-    checkpoints = sorted(path / "pretrained_model" for path in (output / "run/checkpoints").iterdir()
-                         if path.name.isdigit())
-    for checkpoint in checkpoints:
-        atomic_write_json(checkpoint / POLICY_CONTRACT, contract)
-    return checkpoints
-
-
 def finetune(name: str, dataset: Path, base: Path, output: Path, config: dict, *, tokenizer: Path | None = None,
              sample_indices: Path | None = None, instruction_mode: str = "scenario", steps: int | None = None,
              smoke: bool = False) -> list[Path]:
@@ -116,8 +108,14 @@ def finetune(name: str, dataset: Path, base: Path, output: Path, config: dict, *
                                steps, smoke=smoke)
     print(f"Training: {output}; {record['microiterations']} micro-steps, {record['optimizer_updates']} updates",
           flush=True)
+    record["policy_contract"] = recipe.contract(config, info, dataset, instruction_mode)
     train(output, record)
     _, final_step = latest_checkpoint(output)
     if final_step != record["microiterations"]:
         raise ValueError(f"Expected the final checkpoint at {record['microiterations']}, found {final_step}")
-    return write_contracts(output, recipe.contract(config, info, dataset, instruction_mode))
+    checkpoints = sorted(path / "pretrained_model" for path in (output / "run/checkpoints").iterdir()
+                         if path.name.isdigit())
+    for checkpoint in checkpoints:
+        if json.loads((checkpoint / POLICY_CONTRACT).read_text()) != record["policy_contract"]:
+            raise ValueError(f"Incorrect policy contract at {checkpoint}")
+    return checkpoints

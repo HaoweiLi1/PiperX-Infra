@@ -16,6 +16,7 @@ from pathlib import Path
 
 from bench import recipe
 from bench.run import finetune
+from bench.sampling import sample_indices
 from src.utils.config import load
 from src.utils.paths import FINETUNED_DIR, WEIGHTS_DIR
 from src.utils.recording import record_path
@@ -42,7 +43,10 @@ def main() -> None:
     indices = args.sample_indices.resolve() if args.sample_indices else None
     steps = recipe.SMOKE_STEPS if args.smoke and args.steps is None else args.steps
     if args.dry_run:
-        recipe.admit_dataset(dataset, config["data"])
+        if indices is None:
+            recipe.admit_dataset(dataset, config["data"])
+        else:
+            sample_indices(dataset, indices)
         print(json.dumps(dict(
             schedule=recipe.schedule(config, args.model, steps, smoke=args.smoke),
             instruction_mode=args.instruction_mode, sample_indices=str(indices) if indices else None,

@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from src.robot.agx_arm import AgxArm
-from src.robot.arm import Action, Arm, MockArm
+from src.robot.arm import Action, ActionRejected, Arm, MockArm
 from src.robot.control import ArmLink, ControlSpec
 from src.robot.ik import Chain
 from src.robot.planner import Planner
@@ -123,7 +123,7 @@ class ArmMotion(ArmLink):
             self._wait(ended, lambda: False, self.arrival_timeout_s, "The motion did not brake to rest in time")
             return
         if self.row["plan_state"] != "done":
-            raise ValueError(self.row["plan_state"])
+            raise ActionRejected(self.row["plan_state"])
         goal = positions[-1]
         self._wait(
             lambda: self._error(goal) <= self.planner.position_tolerance,
@@ -133,11 +133,7 @@ class ArmMotion(ArmLink):
         )
 
     def move_joints(self, goal_rad, profile: str, interrupted: Callable[[], bool]) -> None:
-        """Bring the arm to goal_rad by one planned, checked joint motion from where it is measured now.
-
-        A fault is cleared first. ValueError when the path collides or the arm does not arrive.
-        """
-        self.resume()
+        """Plan and execute from the held command. Only an explicit resume clears a servo fault."""
         row = self.row
         self.execute(self.planner.plan_joints(row["command_rad"], goal_rad, profile, row["command_gripper_m"]),
                      interrupted)
@@ -167,5 +163,5 @@ class ArmMotion(ArmLink):
             self.require_running()
             if time.monotonic() > deadline:
                 self.stop()
-                raise ValueError(reason)
+                raise ActionRejected(reason)
             time.sleep(WAIT_POLL_S)

@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 from src.policy.model import ACTION_CONTRACT
+from src.utils.dataset import TRAINING_SCHEMA, validate_layout
 
 MODELS = ("pi05", "lawam")
 TRAINER = "bench.trainer"  # The module every training process runs.
@@ -29,20 +30,25 @@ def view_keys(data: dict) -> tuple[list[str], list[str]]:
 
 
 def admit_dataset(root: Path, data: dict) -> dict:
-    """Check the training set's rate, views and seven-value state and action; return its info."""
+    """Check the training set's rate, views and the names and order of its state and action; return its info."""
+    root = root.resolve()
     info = json.loads((root / "meta/info.json").read_text())
-    features = info["features"]
-    if info["fps"] != data["fps"]:
-        raise ValueError(f"The dataset is {info['fps']} Hz; the recipe expects {data['fps']} Hz")
     primary, wrist = view_keys(data)
-    recorded = sorted(key for key in features if key.startswith("observation.images."))
-    if recorded != sorted(primary + wrist) or "observation.state" not in features or "action" not in features:
-        raise ValueError(f"The dataset has {recorded}; the recipe expects {primary + wrist}, state and action")
-    if features["action"]["shape"] != [7] or features["observation.state"]["shape"] != [7]:
-        raise ValueError("State and action must each have six joints and the jaw")
-    names = features["action"]["names"]
+    validate_layout(info, data["fps"], primary + wrist)
+    names = info["features"]["action"]["names"]
     if not all(any(token in name for name in names) for token in data["absolute_action_names"]):
         raise ValueError(f"Action names {names} lack {data['absolute_action_names']}")
+    if root.name != "train":
+        raise ValueError("Select the exported train split")
+    manifest = json.loads((root.parent / "manifest.json").read_text())
+    train = manifest["splits"]["train"]
+    sources = [row["source_episode"] for rows in manifest["splits"].values() for row in rows]
+    if (manifest["schema"] != TRAINING_SCHEMA or manifest["fps"] != info["fps"]
+            or manifest["robot_type"] != info["robot_type"] or not train or len(sources) != len(set(sources))
+            or [row["episode"] for row in train] != list(range(info["total_episodes"]))
+            or any(row["frames"] <= 0 for row in train)
+            or sum(row["frames"] for row in train) != info["total_frames"]):
+        raise ValueError("The export manifest does not describe this training split")
     return info
 
 
@@ -134,6 +140,8 @@ def provenance(name: str, run_command: list[str], dataset: Path, base: Path, con
                 microiterations=plan["micro_steps"], optimizer_updates=plan["optimizer_updates"],
                 accumulation=plan["accumulation"], gpus=config["run"]["gpus"], frames=plan["frames"],
                 frame_equivalent_epochs=plan["frames"] / info["total_frames"],
+                manifest_sha256=hashlib.sha256((dataset.parent / "manifest.json").read_bytes()).hexdigest(),
+                sample_sha256=hashlib.sha256(sample_indices.read_bytes()).hexdigest() if sample_indices else None,
                 dataset_info_sha256=hashlib.sha256((dataset / "meta/info.json").read_bytes()).hexdigest(),
                 base_config_sha256=hashlib.sha256((base / "config.json").read_bytes()).hexdigest(),
                 packages={package: importlib.metadata.version(package) for package in packages},

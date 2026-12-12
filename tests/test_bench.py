@@ -119,6 +119,48 @@ def test_select_action_inference_returns_one_action_of_the_policys_own_queue():
     assert response["actions"].shape == (1, 7)
 
 
+def test_the_server_serves_one_episode_at_a_time_and_resets_the_model_for_each():
+    """A second connection is closed until the first has ended; every admitted connection starts a fresh episode."""
+    import socket
+    import threading
+    import time
+    import urllib.request
+
+    from openpi_client import msgpack_numpy
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.client import connect
+
+    from bench.server import serve
+
+    resets = []
+    model = SimpleNamespace(reset=lambda: resets.append(1), infer=lambda request: {"actions": np.zeros((2, 7))})
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    threading.Thread(target=serve, args=(model, {"fps": 10}, port), daemon=True).start()
+    url = f"ws://127.0.0.1:{port}"
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    with connect(url) as first:
+        assert msgpack_numpy.unpackb(first.recv()) == {"fps": 10}
+        with connect(url) as second, pytest.raises(ConnectionClosed, match="Another episode"):
+            second.recv()
+        first.send(msgpack_numpy.Packer().pack({"task": "stack"}))
+        assert msgpack_numpy.unpackb(first.recv())["actions"].shape == (2, 7)
+    for _ in range(100):  # The server frees the episode when its handler has ended.
+        with connect(url) as third:
+            try:
+                assert msgpack_numpy.unpackb(third.recv()) == {"fps": 10}
+                break
+            except ConnectionClosed:
+                time.sleep(0.05)
+    assert len(resets) == 2
+
+
 def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tmp_path):
     """Each chunk becomes one action stamped with its observation, clipped to the limits; an older one is dropped;
     when no new chunk arrives the arm holds."""
@@ -146,16 +188,15 @@ def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tm
             start = observation["observation.state"][:6].astype(float)
             return np.array([[*(start + 0.02 * (index + 1) * np.ones(6)), 0.02] for index in range(5)])
 
-    limits = (servo.joint_limits, servo.gripper_max_m)
     for wrong in ({"action_contract": "native_delta"}, {"protocol": "another"}, {"inference": "queue"}):
         with pytest.raises(ValueError, match="must speak socialarm-policy"):
-            ModelPolicy(SimpleNamespace(metadata={**FakeModel.metadata, **wrong}), mock_observation, "fist", *limits)
+            ModelPolicy(SimpleNamespace(metadata={**FakeModel.metadata, **wrong}), mock_observation, "fist")
     single = ModelPolicy(SimpleNamespace(metadata={**FakeModel.metadata, "inference": "select_action"}),
-                         mock_observation, "fist", *limits)
+                         mock_observation, "fist")
     assert single.execute_steps == 1
-    with pytest.raises(ValueError, match="whole chunks"):  # one action per request cannot be asked back to back
+    with pytest.raises(ValueError, match="whole chunks"):
         single.infer_once()
-    policy = ModelPolicy(FakeModel(), mock_observation, "fist", *limits)
+    policy = ModelPolicy(FakeModel(), mock_observation, "fist")
     assert policy.action_period_s == pytest.approx(0.1) and policy.period_s == servo.period_s
 
     def tick():
@@ -167,8 +208,8 @@ def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tm
         return action
 
     assert tick() is None
-    policy.infer_once()
     first = policy.state["t_s"]
+    assert policy.infer_once() == pytest.approx(first + 0.5)  # No declared number: all five run before the next.
     chunk = tick()
     assert chunk.start_s == pytest.approx(first + 0.1) and len(chunk.joints_rad) == 5  # Waypoint i after i + 1 periods.
     start = len(rows)
@@ -186,6 +227,15 @@ def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tm
     policy.infer_once()  # Observed before the chunk already handed on.
     policy.state = rows[-1]
     assert tick() is None
+    # A checkpoint that runs two actions per prediction: only they reach the arm, and the next prediction is due
+    # with the second, not when the reply comes.
+    two = FakeModel()
+    two.metadata = {**FakeModel.metadata, "n_action_steps": 2}
+    paced = ModelPolicy(two, mock_observation, "fist")
+    paced.state = rows[-1]
+    assert paced.infer_once() == pytest.approx(rows[-1]["t_s"] + 0.2)
+    executed = paced.act(rows[-1], now[0])
+    assert len(executed.joints_rad) == len(executed.gripper_m) == 2 and len(paced.raw) == 5
 
 
 def test_a_neutral_checkpoint_is_given_its_one_instruction_whatever_the_request_says():
@@ -210,13 +260,17 @@ def test_a_neutral_checkpoint_is_given_its_one_instruction_whatever_the_request_
 
 def _training_set(root, fps=10, names=None, views=("fixed", "alternate", "wrist")):
     """Write the metadata of a training set in the recorded layout."""
-    from src.utils.dataset import VALUE_NAMES, features
+    from src.utils.dataset import TRAINING_SCHEMA, VALUE_NAMES, features
 
+    root = root / "train"
     layout = features({view: (400, 640) for view in views})
     layout["action"] = {**layout["action"], "names": names or VALUE_NAMES}
     (root / "meta").mkdir(parents=True)
     (root / "meta/info.json").write_text(json.dumps(
-        {"fps": fps, "features": layout, "total_frames": 1000, "robot_type": "piper_x"}))
+        {"fps": fps, "features": layout, "total_frames": 10, "total_episodes": 2, "robot_type": "piper_x"}))
+    train = [dict(episode=i, source_episode=i, frames=5) for i in range(2)]
+    (root.parent / "manifest.json").write_text(json.dumps(dict(
+        schema=TRAINING_SCHEMA, fps=fps, robot_type="piper_x", source="recording", splits=dict(train=train, test=[]))))
     return root
 
 
@@ -326,6 +380,7 @@ def test_the_pi05_command_adapts_the_language_model_and_fully_trains_the_other_m
 def test_only_a_training_set_in_the_recorded_layout_at_the_recipe_rate_is_admitted(tmp_path):
     from bench.recipe import admit_dataset
     from src.utils.config import load
+    from src.utils.dataset import VALUE_NAMES
 
     data = load("bench")["data"]
     assert admit_dataset(_training_set(tmp_path / "good"), data)["fps"] == 10
@@ -333,8 +388,28 @@ def test_only_a_training_set_in_the_recorded_layout_at_the_recipe_rate_is_admitt
         admit_dataset(_training_set(tmp_path / "fast", fps=30), data)
     with pytest.raises(ValueError, match="expects"):
         admit_dataset(_training_set(tmp_path / "two", views=("fixed", "wrist")), data)
+    with pytest.raises(ValueError, match="in this order"):  # The jaw first: seven values, the wrong meaning.
+        admit_dataset(_training_set(tmp_path / "jawfirst", names=[VALUE_NAMES[-1], *VALUE_NAMES[:-1]]), data)
     with pytest.raises(ValueError, match="lack"):
-        admit_dataset(_training_set(tmp_path / "nojaw", names=[f"j{index}" for index in range(7)]), data)
+        admit_dataset(tmp_path / "good/train", {**data, "absolute_action_names": ["jaw"]})
+
+    root = tmp_path / "good/train"
+    info = json.loads((root / "meta/info.json").read_text())
+    info["features"]["action"]["shape"] = [8]
+    (root / "meta/info.json").write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="float32 vector"):
+        admit_dataset(root, data)
+    crossed = _training_set(tmp_path / "crossed")
+    path = crossed.parent / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["splits"]["test"] = [manifest["splits"]["train"][0]]
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="manifest"):
+        admit_dataset(crossed, data)
+    split = _training_set(tmp_path / "held")
+    split.rename(split.parent / "test")
+    with pytest.raises(ValueError, match="train split"):
+        admit_dataset(split.parent / "test", data)
 
 
 def test_sample_starts_keep_motion_and_the_time_before_it_without_crossing_episodes():
@@ -352,28 +427,36 @@ def test_sample_starts_keep_motion_and_the_time_before_it_without_crossing_episo
 
 def test_sample_starts_drive_lerobots_resumable_sampler_and_refuse_another_training_set(tmp_path):
     """Only the selected starts are drawn, in the same order after a resume as in the unbroken epoch."""
-    import hashlib
-
+    import pyarrow as pa
+    import pyarrow.parquet as pq
     from lerobot.datasets.sampler import EpisodeAwareSampler
 
-    from bench.sampling import install_sampler
+    from bench.sampling import build, install_sampler
+    from src.utils.config import load
 
-    (tmp_path / "meta").mkdir()
-    info = b'{"total_frames": 10}'
-    (tmp_path / "meta/info.json").write_bytes(info)
+    root = _training_set(tmp_path)
+    (root / "data").mkdir()
+
+    def write(states):
+        table = pa.table({"index": range(10), "episode_index": np.repeat([0, 1], 5),
+                          "observation.state": pa.array(states.tolist(), type=pa.list_(pa.float32(), 7))})
+        pq.write_table(table, root / "data/frames.parquet")
+
+    state = np.zeros((10, 7), dtype=np.float32)
+    state[[0, 5], 0] = 1
+    write(state)
     index_path = tmp_path / "selected.npz"
-    np.savez(index_path, indices=np.array([0, 2, 4, 5, 7, 9]),
-             dataset_info_sha256=np.array(hashlib.sha256(info).hexdigest()))
+    build(root, index_path, load("bench")["data"]["sampling"])
     trainer = SimpleNamespace(EpisodeAwareSampler=EpisodeAwareSampler)
-    install_sampler(trainer, tmp_path, index_path)
+    install_sampler(trainer, root, index_path)
     sampler = trainer.EpisodeAwareSampler([0, 5], [5, 10], shuffle=True, seed=42)
     order = list(sampler)
-    assert set(order) == {0, 2, 4, 5, 7, 9} and len(order) == 6
+    assert set(order) == {0, 1, 2, 5, 6, 7} and len(order) == 6
     sampler.load_state_dict({"epoch": 0, "start_index": 3})
     assert list(sampler) == order[3:]
-    (tmp_path / "meta/info.json").write_bytes(b'{"total_frames": 11}')
+    write(np.zeros_like(state))  # Same number of rows and identical info.json.
     with pytest.raises(ValueError, match="different training dataset"):
-        install_sampler(SimpleNamespace(EpisodeAwareSampler=EpisodeAwareSampler), tmp_path, index_path)
+        install_sampler(SimpleNamespace(EpisodeAwareSampler=EpisodeAwareSampler), root, index_path)
 
 
 def test_instruction_modes_keep_the_task_text_or_use_the_one_neutral_instruction():
@@ -469,7 +552,7 @@ def test_a_known_transient_crash_restarts_once_per_saved_step_and_keeps_every_lo
     output.mkdir()
     monkeypatch.setattr(run.subprocess, "run", process)
     record = dict(model="lawam", command=["python", "-m", "entry", "--steps=800"], microiterations=800, gpus=1,
-                  sample_indices="/starts.npz", instruction_mode="neutral", weights_only=False)
+                  sample_indices="/starts.npz", instruction_mode="neutral", weights_only=False, policy_contract={})
     with pytest.raises(RuntimeError, match="without new progress"):
         run.train(output, record)
     assert commands == [record["command"], [*recipe.launcher(1),
@@ -487,22 +570,64 @@ def test_a_known_transient_crash_restarts_once_per_saved_step_and_keeps_every_lo
 def test_every_saved_checkpoint_declares_what_the_policy_layer_needs_to_run_it(tmp_path):
     """The contract of a fine-tune, with the server's protocol name, is accepted by the policy on the servo."""
     from scripts.bench.run_policy import mock_observation
-    from bench import recipe, run
+    from bench import recipe
+    from bench.trainer import install_checkpoint_contract
     from src.policy.model import PROTOCOL, ModelPolicy
     from src.utils.config import load
     from src.utils.paths import POLICY_CONTRACT
 
     config = load("bench")
-    dataset = _training_set(tmp_path / "set/train")
+    dataset = _training_set(tmp_path / "set")
     info = recipe.admit_dataset(dataset, config["data"])
+    checkpoints = []
+
+    def publish(path):
+        assert (path / "pretrained_model" / POLICY_CONTRACT).is_file()
+        checkpoints.append(path / "pretrained_model")
+
+    trainer = SimpleNamespace(update_last_checkpoint=publish)
+    install_checkpoint_contract(trainer, recipe.contract(config, info, dataset, "neutral"))
     for step in ("008000", "016000"):
-        (tmp_path / "out/run/checkpoints" / step / "pretrained_model").mkdir(parents=True)
-    (tmp_path / "out/run/checkpoints/last").symlink_to("016000")
-    checkpoints = run.write_contracts(tmp_path / "out", recipe.contract(config, info, dataset, "neutral"))
+        path = tmp_path / "out/run/checkpoints" / step
+        (path / "pretrained_model").mkdir(parents=True)
+        trainer.update_last_checkpoint(path)
     assert [path.parent.name for path in checkpoints] == ["008000", "016000"]
     contract = json.loads((checkpoints[0] / POLICY_CONTRACT).read_text())
     assert contract["instruction_mode"] == "neutral" and contract["neutral_instruction"] == "Respond appropriately."
     assert contract["views"] == sorted(f"observation.images.{view}" for view in ("fixed", "alternate", "wrist"))
     served = SimpleNamespace(metadata={**contract, "protocol": PROTOCOL, "n_action_steps": 4})
-    policy = ModelPolicy(served, mock_observation, "task", np.zeros((6, 2)), 0.1)
+    policy = ModelPolicy(served, mock_observation, "task")
     assert policy.action_period_s == pytest.approx(1 / config["data"]["fps"]) and policy.execute_steps == 4
+
+
+def test_late_predictions_count_skipped_and_expired_targets_without_replaying():
+    """A delayed reply follows the original observation clock and preserves raw model values."""
+    from src.policy.model import ACTION_CONTRACT, PROTOCOL, ModelPolicy
+
+    metadata = dict(protocol=PROTOCOL, action_contract=ACTION_CONTRACT, inference="chunk", fps=10, n_action_steps=4)
+    raw = np.arange(1, 5)[:, None] * np.ones((4, 7))
+    policy = ModelPolicy(SimpleNamespace(metadata=metadata, infer=lambda obs: raw), lambda state: {}, "wave")
+    policy.state = dict(t_s=100.0)
+    assert policy.infer_once() == pytest.approx(100.4)
+    action = policy.act(dict(t_s=101.0), 100.45)
+    assert action.at(100.45).joints_rad[0] == 4.0
+    assert policy.remaining_steps == 1 and policy.skipped_steps == 3
+    policy.infer_once()
+    assert policy.act(dict(t_s=102.0), 101.81) is None
+    assert policy.expired_chunks == 1 and policy.skipped_steps == 7
+
+
+def test_failed_inference_ends_follow_and_reaches_the_caller():
+    """An error from the served model terminates the control loop without another prediction."""
+    import threading
+    from scripts.bench.run_policy import run
+
+    def fail():
+        raise RuntimeError("model failed")
+
+    arm = SimpleNamespace(row={}, move_joints=lambda *args: None, require_running=lambda: None)
+    policy = SimpleNamespace(period_s=0.005, act=lambda *args: None, infer_once=fail)
+    leave = threading.Event()
+    with pytest.raises(RuntimeError, match="model failed"):
+        run(policy, arm, np.zeros(6), leave)
+    assert leave.is_set()

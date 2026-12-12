@@ -49,7 +49,7 @@ from pathlib import Path
 import numpy as np
 
 from src.robot.collision import station_model
-from src.robot.arm import Action, Arm, Policy, check_action
+from src.robot.arm import Action, ActionRejected, Arm, Policy, check_action
 from src.robot.servo import Pacer, Servo
 from src.robot.telemetry import ServoTelemetry
 from src.utils.config import load
@@ -63,7 +63,7 @@ BRAKE_ATTEMPTS = 40
 START_REFUSAL = "The measured joints differ from the held command; the motion did not start"
 
 
-class StartDrifted(ValueError):
+class StartDrifted(ActionRejected):
     """The control process refused a motion because the arm has left its start (`START_REFUSAL`)."""
 
 
@@ -219,7 +219,8 @@ class Control:
             else:
                 self.trajectory, self.plan_state = None, "stopped" if self.stopping else "done"
                 self.rest()
-        return dict(row, plan=self.plan, plan_state=self.plan_state, fault=servo.fault,
+        return dict(row, stream_id=self.telemetry.stream_id if self.telemetry else None, plan=self.plan,
+                    plan_state=self.plan_state, fault=servo.fault,
                     velocity_rad_s=servo.velocity.tolist())
 
 
@@ -307,36 +308,39 @@ class ArmLink:
             self.require_running()
             refusal = self.replies.pop(number)
         if refusal is not None:
-            raise (StartDrifted if refusal == START_REFUSAL else ValueError)(refusal)
+            raise (StartDrifted if refusal == START_REFUSAL else ActionRejected)(refusal)
         return number
 
     def act(self, action: Action) -> None:
         """Send an action the arm follows until it runs out or another replaces it; returns at once.
 
-        ValueError, before anything is sent, for a waypoint outside the joint or jaw limits, or once the control
-        process has ended. Planned actions and single jaw moves go through src.robot.motion.ArmMotion, which
-        waits for them.
+        ValueError, before anything is sent, for a waypoint outside the joint or jaw limits, for a planned action,
+        or once the control process has ended. Planned actions go through src.robot.motion.ArmMotion.execute,
+        which gives their start tolerance and waits for them.
         """
         check_action(action, self.joint_limits, self.gripper_max_m)
+        if action.planned:
+            # Without a start tolerance the control process ended on a TypeError.
+            raise ValueError("A planned action is run by ArmMotion.execute, not streamed")
         with self.changed:
             self.require_running()
             self.commands.send(dict(kind="act", id=None, action=action))
 
 
 def follow(link: ArmLink, policy: Policy, leave: threading.Event,
-           on_error: Callable[[Exception], None] | None = None) -> None:
+           on_error: Callable[[ActionRejected], None] | None = None) -> None:
     """Let the policy control the arm until `leave` is set.
 
-    With on_error a decision that raises is reported and sends nothing, so the arm follows the last action until
-    it runs out, and the loop goes on; without it the error ends the loop.
+    Only an explicit action rejection is recoverable. A dead process or broken policy ends the session.
     """
     pacer = Pacer(policy.period_s)
     while not leave.is_set():
+        link.require_running()
         try:
             action = policy.act(link.row, time.monotonic())
             if action is not None:
                 link.act(action)
-        except Exception as error:
+        except ActionRejected as error:
             if on_error is None:
                 raise
             on_error(error)

@@ -31,14 +31,17 @@
 `real` 占用 `config/robot.yaml` `can.arm`，`sim` 是从 `start_rad` 开始的模拟机械臂；两者都把每拍指令
 发布给录制服务。返回的 `ArmMotion`：
 
-- `src.robot.control.follow(arm, policy, leave)` 让 policy 控制它。
+- `src.robot.control.follow(arm, policy, leave)` 让 policy 控制它。只有明确的动作拒绝 `ActionRejected` 可以交给
+  `on_error` 报告后继续。策略代码错误、动作格式错误和控制进程退出都会结束调用，采集主线程在关闭机械臂后抛出原异常。
 - `arm.planner` 规划，`arm.execute` 把路径作为一个 `planned` 动作发出并等它走完；`arm.move_joints(goal, profile, interrupted)`
-  从实测位置规划并走到一个关节位姿（主从示教开始前的对齐、模型开始前回 ready）。
+  从当前保持的指令规划到关节目标。主从示教按回车开始对齐时显式调用一次 `resume`，即使位置已对齐也从实测值接续。
+  普通规划不会清除故障。Quest 的 Y 键在收到手柄输入的控制周期内启动 Home。右手柄丢失或按 B 取消，重连后需重新按 Y。
 
 **servo。** `robot/servo.py` 按 `config/robot.yaml` `servo.rate_hz` 的固定频率发关节目标。
 它跟随当前的 `Action`，新的顶掉旧的；每条发出的指令连同动作的来源（`teleop`、`policy`、`program`、`check`；`program` 是按步骤规划运动的程序，`check` 是上机测量 `arm_check`）、目标、实测值
-交给调用方给的记录函数。指令受 `limits` 的关节速度和加速度约束，到静止的目标点刚好停住，对移动的目标按它的速度跟随。下面任一情况都刹停并保持位姿和夹持，同时继续发送
-保持指令：没有动作、动作用完、反馈过期（`protection.feedback_max_age_s`）、操作员 Stop、关节驱动器或夹爪报故障
+交给调用方给的记录函数。指令受 `limits` 的关节速度和加速度约束，到静止的目标点刚好停住，对移动的目标按它的速度跟随。
+带前馈的目标接近 URDF 边界时，按现有加速度和剩余距离计算能及时停下的速度。下面任一情况都刹停并保持位姿和夹持，同时继续发送
+保持指令：没有动作、动作用完、反馈过期（`protection.feedback_max_age_s`）、关节驱动器或夹爪报故障
 （记为故障，夹爪指令不变，Resume 时故障仍在就再次停下）、指令与实测偏差超过
 `protection.tracking_tolerance_deg`（记为故障，指令当拍退回实测位置，不再顶着挡住它的东西；Resume 之后从实测位置重新开始；
 规划运动、遥操和模型都按这一条判）。`freeze` 让指令当拍停在原地，
@@ -91,7 +94,8 @@ CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这
   被打断的 `execute` 等指令静止后才返回；`resume` 清除故障并从实测关节接续；`status` 给出当前保持的指令（下一次
   规划的起点）和实测值。只动夹爪就发一个关节为 `None` 的 `Action`。位姿是 `base_link` 下的米和 xyzw 四元数。
 
-**Stop。** Stop 保持夹爪，并让正在走的路径沿检查过的采样点刹停。“轨迹走完”“接触估计”“人已确认接收”是
+**Stop。** Stop 保持夹爪，并让正在走的路径沿检查过的采样点刹停。它只结束当前的动作，不锁住机械臂：之后发来的动作照常执行，
+停下以后发不发由程序决定（主从示教停下后等回车）。“轨迹走完”“接触估计”“人已确认接收”是
 三件分开的事实。
 
 **限值和档位。** 都写在 `config/robot.yaml`，代码里没有第二份。

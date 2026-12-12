@@ -25,7 +25,7 @@
 | 基座 | `lerobot/pi05_base` | `jialei02/lawam-libero-sft-lerobot`（主干 Qwen3-VL-2B） |
 | 训练的部分 | 语言模型的注意力和 FFN 加 LoRA（秩 16）；视觉塔、动作专家、动作投影、时间 MLP 全量训练 | 官方的冻结方式不变；流模型额外读机械臂状态 |
 | 读的视角 | 三路全读 | `primary_views`（`fixed`、`alternate`）和 `wrist_views`（`wrist`）；预测第一路主视角的未来 |
-| 每次预测 | 10 步（1 秒），执行 4 步后再预测 | 8 步（0.8 秒），执行 4 步后再预测 |
+| 每次预测 | 10 步（1 秒），按前 4 步的时间窗再预测 | 8 步（0.8 秒），按前 4 步的时间窗再预测 |
 | 学习率 | 1e-4 余弦降到 1e-5，预热 3.3% | 1e-4 余弦降到 5e-7，预热 6%，AdamW（0.9, 0.95） |
 | 多卡 | Accelerate 数据并行 | FSDP2（`dp_shard`），LAM 的 VQ 保持 float32 |
 
@@ -42,18 +42,25 @@
 
 ## 接口
 
-- 训练集：`scripts.data_collection.export` 的 `train/`。帧率不是 `data.fps`，视角不是配方里的那几路，或状态和动作不是
-  七个数，就拒绝。
+- 训练集：`scripts.data_collection.export` 的 `train/`。帧率不是 `data.fps`，视角不是配方里的那几路，或状态和动作的七个名字
+  和顺序不是 `src/utils/dataset.py` 的 `joint1` 到 `joint6`、`gripper`，就拒绝。两组数值都是七维 float32。
+  采样和微调要求导出目录的 `manifest.json`，核对训练回合、总帧数和划分。采样文件的摘要覆盖清单、
+  实测状态、帧和回合索引及采样参数。用 `scripts.bench.sample` 生成对应训练集的起点文件。
 - 运行目录 `weights/finetuned/<模型>/<MMDD_HHMM>/`：`run/`（LeRobot 的输出，`run/checkpoints/<步数>/pretrained_model`，
   `last` 指向最后一个）、`provenance.json`（命令、预算、训练集和基座的摘要、每次尝试）、`train.log`、π0.5 还有
   `base/`（基座的设置加本地分词器的路径，权重是链接）。
 - 每个 checkpoint 里的 `policy_contract.json`：`action_contract`、`inference`（`chunk`）、`fps`、`views`、`robot_type`、
-  `instruction_mode`、`neutral_instruction`、`dataset`。服务读它，客户端 `src/policy/model.py` 不认就拒绝连接。
+  `instruction_mode`、`neutral_instruction`、`dataset`。主训练进程在每次更新 `last` 指针前写入契约。
+  服务读它，客户端 `src/policy/model.py` 不认就拒绝连接。
 - π0.5 的 checkpoint 是 LoRA 适配器，服务时加载到它记下的基座上（运行目录的 `base/`），所以运行目录和
   `weights/pi05_base` 都要在。
 - 策略服务的请求：`observation.images.<视角>`（uint8 RGB，高×宽×3）、`observation.state`、`task`，可选 `sampling_seed`。
   应答：`actions`，形状（步数, 7）。连接时发元数据：契约加 `protocol`、`model`、`chunk_size`、`n_action_steps`。
-  一个连接是一个回合，连接时模型状态清零。传输用 OpenPI 的 WebSocket 客户端和 msgpack。
+  客户端每次预测只把前 `n_action_steps` 步交给机械臂，最后一步到点时再取观测做下一次预测；这个数是 checkpoint 训练时的
+  设置，`serve --execute-steps` 可以换。用观测时间定位路点，过期整段丢弃。退出时报告平均推理耗时、过期段数、
+  交给控制线程时跳过和剩余的步数。这些数字不代表机械臂实测到达的路点数。模型的原始目标由控制层校验，越界会报告错误。
+  推理或控制线程出错时结束本次运行并向调用方抛出异常。
+  一个连接是一个回合，连接时模型状态清零；同一时刻只接一个连接，前一个没结束时后来的被关闭（try again later）。传输用 OpenPI 的 WebSocket 客户端和 msgpack。
 - 训练进程遇到两种见过的偶发崩溃（CUDA illegal memory access、SIGSEGV）时，从最后保存的步数起一个新进程续跑；
   没有新进展就停。其他错误直接失败。
 

@@ -185,6 +185,10 @@ def test_calibration_session_records_poses_and_writes_the_camera(tmp_path, monke
     place = np.array(saved["calibration"]["extrinsics"]["T_reference_camera"])
     assert np.linalg.norm(place[:3, 3] - camera[:3, 3]) < 0.004
     assert session.state()["applied"] and not session.state()["active"]
+    row = dict(fresh=True, simulation=False, joint_positions_rad=[0.0] * 6, received_monotonic_s=1.0)
+    assert calibration.RobotReader(lambda: row).read()["joints"] == [0.0] * 6
+    with pytest.raises(ValueError, match="simulated arm"):
+        calibration.RobotReader(lambda: dict(row, simulation=True)).read()
 
 
 def test_can_link_reports_a_missing_a_down_and_an_up_interface(tmp_path):
@@ -314,7 +318,8 @@ def test_servo_limit_step_keeps_speed_and_acceleration_and_stops_on_the_goal():
         if tick in (40, 90):  # A goal that jumps mid-motion, as teleoperation targets do.
             goal = rng.uniform(-1, 1, 6)
         previous_position, previous_velocity = position, velocity
-        position, velocity = limit_step(position, velocity, goal, 0.0, speed, acceleration, dt)
+        position, velocity = limit_step(position, velocity, goal, 0.0, speed, acceleration, dt,
+                                        np.tile([-1.0, 1.0], (6, 1)))
         assert np.all(np.abs(velocity) <= speed + 1e-12)
         assert np.all(np.abs(velocity - previous_velocity) <= acceleration * dt + 1e-12)
         np.testing.assert_allclose(position, previous_position + velocity * dt)
@@ -322,7 +327,8 @@ def test_servo_limit_step_keeps_speed_and_acceleration_and_stops_on_the_goal():
     np.testing.assert_allclose(velocity, 0, atol=1e-9)
     start, goal = position, rng.uniform(-1, 1, 6)
     for _ in range(400):
-        position, velocity = limit_step(position, velocity, goal, 0.0, speed, acceleration, dt)
+        position, velocity = limit_step(position, velocity, goal, 0.0, speed, acceleration, dt,
+                                        np.tile([-1.0, 1.0], (6, 1)))
         assert np.all((goal - position) * (goal - start) >= -1e-12)
     np.testing.assert_allclose(position, goal, atol=1e-12)
 
@@ -391,9 +397,9 @@ def test_servo_follows_the_latest_action_and_records_its_source(monkeypatch, tmp
     assert rows[-1]["hold"] is None and rows[-1]["source"] == "policy"
 
 
-@pytest.mark.parametrize("reason", ["expired target", "stale feedback", "stopped"])
+@pytest.mark.parametrize("reason", ["expired target", "stale feedback"])
 def test_servo_brakes_to_rest_and_holds_on_lost_input(monkeypatch, tmp_path, reason):
-    """An expired target, stale feedback or operator Stop brake within the limit and keep sending the pose."""
+    """An expired target or stale feedback brakes within the limit and keeps sending the pose."""
     module, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
     servo.set_action(waypoint(home + 0.5, 0.02, "teleop", clock(), 0.4))
     servo_ticks(servo, clock, 15)
@@ -402,8 +408,6 @@ def test_servo_brakes_to_rest_and_holds_on_lost_input(monkeypatch, tmp_path, rea
         fresh = arm.read()
         monkeypatch.setattr(arm, "read", lambda: fresh)
         clock.sleep(servo.feedback_max_age_s + servo.period_s)
-    elif reason == "stopped":
-        servo.stop()
     else:
         clock.sleep(0.4)
     sent = len(arm.sent)
@@ -483,11 +487,11 @@ def test_servo_exit_brakes_to_rest_and_the_next_program_starts_at_the_measured_s
 
 def test_control_starts_a_motion_within_its_start_tolerance_and_names_a_drifted_start(monkeypatch, tmp_path):
     """A motion starts while the measured joints are within the start tolerance the program gives; farther
-    it is refused with START_REFUSAL, which the program receives as StartDrifted; other refusals stay ValueError."""
+    the caller gets StartDrifted. Other refusals raise ActionRejected."""
     import threading
 
     from src.robot import control
-    from src.robot.arm import Action
+    from src.robot.arm import Action, ActionRejected
 
     servo = servo_on_mock(monkeypatch, tmp_path)[1]
     ctl = control.Control(servo, None)
@@ -507,7 +511,7 @@ def test_control_starts_a_motion_within_its_start_tolerance_and_names_a_drifted_
     assert execute(0.7, 0.5) == control.START_REFUSAL and ctl.trajectory is None
     link = control.ArmLink.__new__(control.ArmLink)
     link.changed, link.replies, link.sequence, link.stopped = threading.Condition(), {}, 0, None
-    for refusal, error in ((control.START_REFUSAL, control.StartDrifted), ("The servo holds a fault", ValueError)):
+    for refusal, error in ((control.START_REFUSAL, control.StartDrifted), ("The servo holds a fault", ActionRejected)):
         link.commands = S(send=lambda message, refusal=refusal: link.replies.__setitem__(message["id"], refusal))
         with pytest.raises(ValueError) as raised:
             link.request("act")
@@ -818,8 +822,8 @@ def test_quest_teleop_holds_on_lost_tracking_and_resumes_without_the_lost_displa
 
 
 def test_quest_teleop_buttons_gripper_and_homing():
-    """A/B stay local, left grip and Y reach the program, the trigger closes progressively, Y homes at its own speed
-    and B cancels it."""
+    """A/B and Y stay local, left grip reaches the program, the trigger closes progressively, Y homes at its own speed
+    and B or a silent headset cancels it."""
     teleop, home, settings = quest_teleop()
     joints = home - np.deg2rad([0., 20., 0., 0., 0., 0.])
     aligned = Rotation.identity().as_quat()
@@ -827,7 +831,14 @@ def test_quest_teleop_buttons_gripper_and_homing():
     left = quest_hand((-0.2, 1.1, -0.3))
     step = teleop.step(joints, 0.1, joints, quest_hand((-0.2, 1.1, -0.3), squeeze=True, y=True),
                        quest_hand(a=True), None, 0.02)
-    assert step.events == {"left_grip", "left_y"} and teleop.grasp.mode == "vertical"
+    assert step.events == {"left_grip"} and step.homing and teleop.homing
+    lost = teleop.step(joints, 0.1, joints, None, None, None, 0.02)
+    assert lost.events == {"home_cancelled"} and not teleop.homing
+    held_y = quest_hand((-0.2, 1.1, -0.3), y=True)
+    assert not teleop.step(joints, 0.1, joints, held_y, quest_hand(), None, 0.02).homing
+    teleop.step(joints, 0.1, joints, left, quest_hand(), None, 0.02)
+    vertical = teleop.step(joints, 0.1, joints, left, quest_hand(a=True), None, 0.02)
+    assert not vertical.events and teleop.grasp.mode == "vertical"
     gripper = 0.1
     for _ in range(100):
         step = teleop.step(joints, gripper, joints, left, quest_hand(trigger=0.5), None, 0.02)
@@ -840,6 +851,12 @@ def test_quest_teleop_buttons_gripper_and_homing():
     cancelled = teleop.step(joints, gripper, joints, left, quest_hand(b=True), None, 0.02)
     assert cancelled.events == {"home_cancelled"} and cancelled.freeze and not teleop.homing
     assert teleop.grasp.mode != "parallel"  # The button that cancels does not also choose a grasp posture.
+    teleop.step(joints, gripper, joints, left, quest_hand(), None, 0.02)
+    teleop.start_home()
+    assert teleop.step(joints, gripper, joints, left, quest_hand(), None, 0.02).homing
+    silent = teleop.step(joints, gripper, joints, None, None, None, 0.02)  # The headset's data went stale.
+    assert silent.events == {"home_cancelled"} and silent.joints_rad is None and not teleop.homing
+    assert not teleop.step(joints, gripper, joints, left, quest_hand(), None, 0.02).homing  # Y starts it again.
     teleop.step(joints, gripper, joints, left, quest_hand(), None, 0.02)
     teleop.start_home()
     measured = joints.copy()
@@ -1258,6 +1275,8 @@ def test_control_process_follows_actions_within_the_limits_and_holds_when_they_r
         outside[1] = link.joint_limits[1, 0] - 0.01
         with pytest.raises(ValueError, match="inside the model limits"):
             link.act(waypoint(outside, 0.04, "teleop", time.monotonic(), 0.1))
+        with pytest.raises(ValueError, match="ArmMotion.execute"):
+            link.act(waypoint(home, 0.04, "teleop", time.monotonic(), 0.1, planned=True))
         # A chunk sent once is played to its end without the program, then the arm holds.
         joints = home + np.deg2rad([[3.0, 0, 0, 0, 0, 0], [6.0, 0, 0, 0, 0, 0], [9.0, 0, 0, 0, 0, 0]])
         link.act(Action(joints, np.full(3, 0.04), "policy", time.monotonic(), 0.4, period_s=0.1))
@@ -1300,3 +1319,30 @@ def test_collision_model_arm_matches_the_station_kinematics():
     np.testing.assert_allclose(calibrated[0], station[:3, 3], atol=1e-9)
     np.testing.assert_allclose(calibrated[1], station[:3, :3], atol=1e-9)
     assert np.linalg.norm(calibrated[0] - raw[0]) > 1e-3
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_servo_brakes_a_moving_target_at_the_urdf_boundary(monkeypatch, tmp_path, direction):
+    """A legal moving target must leave room to brake even if feedforward ends at the boundary."""
+    module, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
+    bound = servo.joint_limits[0, int(direction > 0)]
+    start = home.copy()
+    start[0] = bound - direction * 0.15
+    arm = MockArm(start, 0.02, lag_s=0.02, clock=clock)
+    servo = module.Servo(arm, rows.append, source="teleop", clock=clock)
+    servo.start()
+    for tick in range(180):
+        distance = min(0.15, (tick + 1) * servo.period_s)
+        goal = start.copy()
+        goal[0] += direction * distance
+        speed = np.zeros(6)
+        if distance < 0.15:
+            speed[0] = direction
+        servo.set_action(waypoint(goal, 0.02, "teleop", clock(), 0.1, velocity_rad_s=speed))
+        servo_ticks(servo, clock, 1)
+    sent = np.array([sample[0][0] for sample in arm.sent])
+    assert np.all(direction * (sent - bound) <= 0)
+    assert sent[-1] == pytest.approx(bound)
+    velocity = np.diff(np.r_[start[0], sent]) / servo.period_s
+    assert np.max(abs(velocity)) <= servo.max_speed + 1e-9
+    assert np.max(abs(np.diff(velocity))) <= servo.max_acceleration * servo.period_s + 1e-9

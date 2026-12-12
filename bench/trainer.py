@@ -2,9 +2,10 @@
 
     python -m bench.trainer <LeRobot training arguments>      (started by bench.run, one per GPU)
 
-Input: LeRobot training arguments and four environment variables set by bench.run: SOCIALARM_BENCH_MODEL
+Input: LeRobot training arguments and environment variables set by bench.run: SOCIALARM_BENCH_MODEL
 (`pi05` or `lawam`), SOCIALARM_INSTRUCTION_MODE (`scenario` keeps each episode's task text, `neutral` replaces
-it with `data.neutral_instruction`), SOCIALARM_TRAIN_INDICES (optional file of bench.sampling) and
+it with `data.neutral_instruction`), SOCIALARM_POLICY_CONTRACT (checkpoint metadata),
+SOCIALARM_TRAIN_INDICES (optional file of bench.sampling) and
 SOCIALARM_SMOKE_WEIGHTS_ONLY (`1` saves no optimizer state). Output: LeRobot's run directory. In this process
 only, LeRobot functions are wrapped before training starts: the dataset factory replaces the training set's
 action statistics with those of chunk-relative actions and installs the selected starts, and for LaWAM the
@@ -13,11 +14,14 @@ built in). The steps are serialized with every checkpoint, so a loaded checkpoin
 into absolute targets from the measured state. Units follow the dataset: joints in radians, the jaw in metres.
 """
 
+import json
 import os
 from pathlib import Path
 
 from bench.sampling import install_sampler
 from src.utils.config import load
+from src.utils.jsonio import atomic_write_json
+from src.utils.paths import POLICY_CONTRACT
 
 
 def install_instruction_mode(trainer, mode: str, neutral_instruction: str) -> None:
@@ -125,6 +129,17 @@ def install_lawam_relative_actions(absolute_names: list[str]) -> None:
     processor_lawam.make_lawam_pre_post_processors = relative_processors
 
 
+def install_checkpoint_contract(trainer, contract: dict) -> None:
+    """Publish the contract on the main rank, immediately before LeRobot advances the last pointer."""
+    update_last = trainer.update_last_checkpoint
+
+    def publish(checkpoint_dir):
+        atomic_write_json(checkpoint_dir / "pretrained_model" / POLICY_CONTRACT, contract)
+        return update_last(checkpoint_dir)
+
+    trainer.update_last_checkpoint = publish
+
+
 def main() -> None:
     """Wrap LeRobot's factories for this run's model, then hand over to LeRobot's training main."""
     # Conda OpenCV's JPEG library must load before LeRobot imports pip Pillow, which bundles another one.
@@ -132,6 +147,7 @@ def main() -> None:
     from lerobot.scripts import lerobot_train
 
     data = load("bench")["data"]
+    install_checkpoint_contract(lerobot_train, json.loads(os.environ["SOCIALARM_POLICY_CONTRACT"]))
     prepare_training_dataset(lerobot_train, data)
     if os.environ["SOCIALARM_BENCH_MODEL"] == "lawam":
         install_lawam_relative_actions(data["absolute_action_names"])

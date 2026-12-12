@@ -85,13 +85,21 @@ class Action:
     freeze: bool = False  # First stop the command where it is (a released teleoperation deadman).
     details: dict | None = None  # Flags of the policy that the recorder stores with each command.
 
-    def at(self, now_s: float) -> Setpoint | None:
-        """Return what is due now, or None once the action has run out."""
+    def progress(self, now_s: float) -> tuple[int, float] | None:
+        """Return the last index and fractional waypoint index, or None after expiry."""
         rows = self.joints_rad if self.joints_rad is not None else self.gripper_m
         last = 0 if rows is None else len(rows) - 1
         if now_s - self.start_s > last * self.period_s + self.valid_s:
             return None
         place = 0.0 if last == 0 else min(max((now_s - self.start_s) / self.period_s, 0.0), float(last))
+        return last, place
+
+    def at(self, now_s: float) -> Setpoint | None:
+        """Return what is due now, or None once the action has run out."""
+        progress = self.progress(now_s)
+        if progress is None:
+            return None
+        last, place = progress
         lower = int(place)
         upper, share = min(lower + 1, last), place - lower
 
@@ -127,19 +135,25 @@ class Policy(Protocol):
         ...
 
 
+class ActionRejected(ValueError):
+    """A valid request the arm cannot execute, such as a target beyond a joint limit."""
+
+
 def check_action(action: Action, joint_limits: np.ndarray, gripper_max_m: float) -> None:
     """ValueError unless every waypoint is finite and inside the joint limits and the jaws' range."""
     joints, gripper = action.joints_rad, action.gripper_m
-    if joints is not None and (
-        joints.ndim != 2 or joints.shape[1] != 6 or not len(joints) or not np.isfinite(joints).all()
-        or np.any(joints < joint_limits[:, 0]) or np.any(joints > joint_limits[:, 1])
-    ):
-        raise ValueError("An action needs waypoints of six finite joints inside the model limits")
-    if gripper is not None and (
-        gripper.ndim != 1 or not len(gripper) or not np.isfinite(gripper).all()
-        or np.any(gripper < 0) or np.any(gripper > gripper_max_m)
-    ):
-        raise ValueError(f"An action needs finite gripper openings between 0 and {gripper_max_m} m")
+    if joints is not None:
+        if joints.ndim != 2 or joints.shape[1] != 6 or not len(joints) or not np.isfinite(joints).all():
+            raise ValueError("An action needs waypoints of six finite joints")
+        outside = np.any((joints < joint_limits[:, 0]) | (joints > joint_limits[:, 1]), axis=0)
+        if outside.any():
+            names = ", ".join(f"J{i + 1}" for i in np.flatnonzero(outside))
+            raise ActionRejected(f"Waypoints must stay inside the model limits for {names}")
+    if gripper is not None:
+        if gripper.ndim != 1 or not len(gripper) or not np.isfinite(gripper).all():
+            raise ValueError("An action needs finite gripper openings")
+        if np.any(gripper < 0) or np.any(gripper > gripper_max_m):
+            raise ActionRejected(f"An action needs gripper openings between 0 and {gripper_max_m} m")
     count = None if joints is None else len(joints)
     if count is not None and gripper is not None and len(gripper) != count:
         raise ValueError("The joints and openings of an action must have one length")

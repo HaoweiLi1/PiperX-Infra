@@ -31,6 +31,8 @@ class ServoTelemetry:
         self.sequence = 0
         self.rows: deque[str] = deque(maxlen=max(1, round(WINDOW_S * rate_hz)))  # JSON text of each row
         self.details: dict = {}  # Set by the program: flags of its controller stored with each command.
+        # Named by process: two control processes (a real and a simulated arm) must not share the temporary file.
+        self.temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def __call__(self, row: dict) -> None:
@@ -66,6 +68,5 @@ class ServoTelemetry:
         self.sequence += 1
         header = json.dumps(dict(schema=SCHEMA, simulation=self.simulation, stream_id=self.stream_id,
                                  published_monotonic_s=time.monotonic()))
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(header[:-1] + ', "rows": [' + ", ".join(self.rows) + "]}", encoding="utf-8")
-        os.replace(temporary, self.path)
+        self.temporary.write_text(header[:-1] + ', "rows": [' + ", ".join(self.rows) + "]}", encoding="utf-8")
+        os.replace(self.temporary, self.path)

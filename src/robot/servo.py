@@ -2,7 +2,7 @@
 
 Each tick the servo reads feedback, asks the current `src.robot.arm.Action` what is due now, moves the command
 toward it within the limits of `config/robot.yaml` (`limits`, the same for every policy), sends it and records it
-with the action's source. Stale feedback, a missing or run-out action, an operator stop and a tracking error beyond
+with the action's source. Stale feedback, a missing or run-out action and a tracking error beyond
 the tolerance all hold the arm, as does a fault the joint drivers or the gripper report: the command brakes to rest
 and keeps being sent; a tracking error moves the command back to the measured joints, so the arm stops pushing
 against what blocked it. A step that would take the arm deeper into a collision than it is now is not taken.
@@ -66,6 +66,7 @@ def limit_step(
     max_speed: float,
     max_acceleration: float,
     dt: float,
+    joint_limits: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Advance one tick toward goal within the speed and acceleration limits.
 
@@ -73,15 +74,22 @@ def limit_step(
     moving one.
     """
     distance = goal - position
-    remaining = np.abs(distance)
     step = max_acceleration * dt
-    # Fastest closing speed that still ends on the goal when it drops by `step` per tick: `ticks` full decrements
-    # follow this tick, and the speeds of those ticks add up to exactly the remaining distance.
-    ticks = np.floor((np.sqrt(1 + 8 * remaining / (step * dt)) - 1) / 2)
-    closing = remaining / (dt * (ticks + 1)) + ticks * step / 2
-    desired = np.clip(goal_velocity + np.sign(distance) * closing, -max_speed, max_speed)
+
+    def stopping_speed(remaining):
+        # Full deceleration ticks after this one must fit in the remaining distance.
+        ticks = np.floor((np.sqrt(1 + 8 * remaining / (step * dt)) - 1) / 2)
+        return remaining / (dt * (ticks + 1)) + ticks * step / 2
+
+    desired = goal_velocity + np.sign(distance) * stopping_speed(np.abs(distance))
+    # A moving target may keep going right up to a joint limit. The command must be able to stop there.
+    boundary = np.where(desired > 0, joint_limits[:, 1], joint_limits[:, 0])
+    speed = np.minimum(max_speed, stopping_speed(np.abs(boundary - position)))
+    desired = np.clip(desired, -speed, speed)
     velocity = np.clip(velocity + np.clip(desired - velocity, -step, step), -max_speed, max_speed)
-    return position + velocity * dt, velocity
+    # Roundoff on the last braking tick must not put the next plan's start outside the URDF.
+    low, high = joint_limits.T
+    return np.clip(position + velocity * dt, np.minimum(low, position), np.maximum(high, position)), velocity
 
 
 class Servo:
@@ -116,7 +124,7 @@ class Servo:
         self.lock = threading.Lock()
         self.source = source  # Of the latest action.
         self.action: Action | None = None
-        self.stopped = False
+        self.stopped = False  # Set when the program leaves (`finish`).
         self.fault: str | None = None
         self.command = np.zeros(6)
         self.velocity = np.zeros(6)
@@ -144,17 +152,13 @@ class Servo:
         if action.freeze:
             self.velocity = np.zeros(6)
 
-    def stop(self) -> None:
-        """Operator Stop: brake to rest and hold the pose and grip until resume."""
-        self.stopped = True
-
     def resume(self) -> None:
-        """Clear a stop or fault and continue from the measured joints, waiting for a new action."""
+        """Clear a fault and continue from the measured joints, waiting for a new action."""
         state = self._fresh_state()
         with self.lock:
             self.action = None
         self.command, self.velocity = state.joints_rad.copy(), np.zeros(6)
-        self.stopped, self.fault = False, None
+        self.fault = None
 
     def step(self) -> dict:
         """Run one tick: read feedback, advance or hold the command, send it and record it."""
@@ -206,6 +210,7 @@ class Servo:
                 self.max_speed,
                 self.max_acceleration,
                 self.period_s,
+                self.joint_limits,
             )
         if goal is None:
             brake = self.max_acceleration * self.period_s

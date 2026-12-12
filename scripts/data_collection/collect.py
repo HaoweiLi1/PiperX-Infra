@@ -15,21 +15,24 @@ one; while following, Enter marks task boundaries. `s` and Enter, lost leader fe
 following: the arm holds until Enter aligns it again. A step the collision check refuses only holds the arm until
 the leader moves back.
 
-The first task marker starts an episode of the task in the recorder (data_collection), the second saves
-it; the recorder refuses a start unless the three camera views and the arm are fresh. Leaving (Ctrl-C) brakes to rest, keeps the motors enabled and writes the servo's exit
-state.
+A task marker toggles the recorder (data_collection) by the recorder's own state: it starts an episode of the
+task, or closes the open one, which the recorder then saves; an episode the recorder discarded or could not save
+is shown when it happens. An independent worker owns recorder I/O so operator input never waits for HTTP.
+Leaving (Ctrl-C) brakes to rest, keeps the motors enabled and writes the servo's exit state.
 """
 
 import argparse
+import queue
 import select
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
-from src.robot.arm import Action, Policy
+from src.robot.arm import Action, ActionRejected, Policy
 from src.robot.control import follow
 from src.robot.ik import Chain
 from src.robot.motion import ArmMotion, open_arm
@@ -54,17 +57,19 @@ class Collection:
     def __init__(self, arm: ArmMotion, policy: Policy, task: str):
         self.arm, self.policy, self.task = arm, policy, task
         self.leave = threading.Event()  # Set when the program ends.
+        self.markers: queue.SimpleQueue[str] = queue.SimpleQueue()
         self.message = ""
-        self.recording = "recorder not reachable"
-        self.task_open = False
+        self.recording = "recorder not reachable"  # The recorder's state, read from it.
+        self._saving = False
+        self._recorder_error: str | None = None  # The recorder's last error that was shown.
         self._reported_s = -ERROR_REPORT_S
 
     def serve(self) -> None:
         """Do one round of the operator's side; called until Ctrl-C."""
         raise NotImplementedError
 
-    def report(self, error: Exception) -> None:
-        """Show why a decision failed; it sent no action and the control thread keeps running.
+    def report(self, error: ActionRejected) -> None:
+        """Show why an action was refused; nothing was sent and the control thread keeps running.
 
         Observed: a home target just past a URDF limit ended the thread without braking.
         """
@@ -75,44 +80,72 @@ class Collection:
 
     def run(self) -> None:
         """Let the policy control the arm beside the operator's side until Ctrl-C, then leave the arm at rest."""
-        control = threading.Thread(target=follow, args=(self.arm, self.policy, self.leave, self.report), name="control")
-        control.start()
-        try:
-            while control.is_alive():
-                self.serve()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self.leave.set()
-            control.join()
-            self.arm.close()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            control = workers.submit(follow, self.arm, self.policy, self.leave, self.report)
+            recorder = workers.submit(self.recorder_loop)
+            try:
+                while not control.done() and not recorder.done():
+                    self.serve()
+            except KeyboardInterrupt:
+                print("Leaving teleoperation.", flush=True)
+            finally:
+                self.leave.set()
+                try:
+                    control.result()
+                finally:
+                    self.arm.close()
+            recorder.result()
+
+    def recorder_loop(self) -> None:
+        """Serialize recorder requests away from both motion and the operator's stop input."""
+        while not self.leave.is_set():
+            try:
+                stream = self.markers.get(timeout=STATUS_PERIOD_S)
+            except queue.Empty:
+                self.refresh_recorder()
+            else:
+                self.mark_task(stream)
 
     def notify(self, name: str) -> None:
         """Signal a task marker to the operator: `started`, `ended` or `failed`."""
 
-    def mark_task(self) -> None:
-        """Toggle the episode: the first press starts recording an episode of the task, the second saves it."""
+    def mark_task(self, stream: str) -> None:
+        """Toggle the episode by the recorder's state: close the one it records, which it then saves, or start one.
+
+        The state is the recorder's, not a copy kept here: the station page starts and saves episodes too.
+        """
         try:
-            reply = recorder_client.stop() if self.task_open else recorder_client.start(self.task)
+            closing = recorder_client.status()["recording"]["state"] == "recording"
+            reply = recorder_client.stop(stream) if closing else recorder_client.start(self.task, stream)
         except OSError as error:
             self.message = f"Recorder not reachable: {error}"
             self.notify("failed")
             return
         if not reply.get("ok"):
-            self.message = f"Recording did not {'stop' if self.task_open else 'start'}: {reply.get('error')}"
+            self.message = f"Recording did not {'stop' if closing else 'start'}: {reply.get('error')}"
             self.notify("failed")
             return
-        self.task_open = not self.task_open
-        discarded = reply["recording"]["error"]
-        self.message = discarded or f"Episode {'started' if self.task_open else 'saved'}: {self.task}"
-        self.notify("failed" if discarded else "started" if self.task_open else "ended")
+        self.recording = reply["recording"]["state"]
+        self._saving = closing
+        self.message = f"Episode {'closed, saving' if closing else 'started'}: {reply['recording']['task']}"
+        self.notify("ended" if closing else "started")
 
     def refresh_recorder(self) -> None:
-        """Read the recorder's state for the operator's not-recording warning."""
+        """Read the recorder's state; show an episode it discarded or could not save when that happens."""
         try:
-            self.recording = recorder_client.status()["recording"]["state"]
+            recording = recorder_client.status()["recording"]
         except OSError:
             self.recording = "recorder not reachable"
+            return
+        self.recording = recording["state"]
+        if recording["error"] and recording["error"] != self._recorder_error:
+            self.message = recording["error"]
+            self.notify("failed")
+        if self._saving and self.recording == "idle":
+            if not recording["error"]:
+                self.message = f"Episode saved: {recording['task']}"
+            self._saving = False
+        self._recorder_error = recording["error"]
 
 
 class LeaderCollection(Collection):
@@ -148,9 +181,9 @@ class LeaderCollection(Collection):
     def enter(self) -> None:
         """Act on the operator's Enter: align and follow, or mark a task boundary while following."""
         if self.phase == "waiting":
-            self.message, self.phase = "Aligning with the leader arm; keep it still.", "aligning"
+            self.message, self.phase = "Aligning with the leader arm; keep it still.", "resuming"
         elif self.phase == "following":
-            self.mark_task()
+            self.markers.put(self.arm.row["stream_id"])
 
     def act(self, state: dict, now_s: float) -> Action | None:
         """Advance the alignment or return the leader's action; a stop, a lost leader or a fault holds the arm."""
@@ -163,16 +196,20 @@ class LeaderCollection(Collection):
             return None
         try:
             action = self.leader.act(state, now_s)
+            if self.phase == "resuming":
+                self.arm.resume()
+                self.phase = "aligning"
+                return None
+            if state["fault"] is not None:
+                raise ActionRejected(state["fault"])
             if self.phase == "following":
-                if state["fault"] is not None:
-                    raise ValueError(state["fault"])
                 return action
             pose = action.joints_rad[0]
             if float(np.max(np.abs(pose - np.asarray(state["measured_rad"])))) > self.tolerance:
                 self.arm.move_joints(pose, "free", lambda: self.leave.is_set() or self.stopping.is_set())
             else:
                 self.phase, self.message = "following", "Following. Enter: task start / end. s + Enter: stop. Ctrl-C: leave."
-        except (LeaderLost, ValueError) as error:
+        except (LeaderLost, ActionRejected) as error:
             self.phase = "waiting"
             self.message = f"{error}. The arm holds; press Enter to align and follow again."
             self.arm.stop()
@@ -188,7 +225,6 @@ class QuestCollection(Collection):
     def __init__(self, arm: ArmMotion, policy: QuestPolicy, task: str, *, simulation: bool):
         super().__init__(arm, policy, task)
         self.simulation = simulation
-        self.phase = "teleop"
 
     def notify(self, name: str) -> None:
         """Vibrate the left controller on a task marker."""
@@ -198,44 +234,41 @@ class QuestCollection(Collection):
         """Handle the button events and publish the status to the headset."""
         while not self.policy.events.empty():
             self.handle(self.policy.events.get_nowait())
-        self.refresh_recorder()
         self.policy.vr.publish(self.status())
         time.sleep(STATUS_PERIOD_S)
 
     def handle(self, name: str) -> None:
         """Act on one button event beside the control thread."""
-        if name == "left_y" and self.phase == "teleop":
-            self.policy.teleop.start_home()
-            self.phase = "homing"
-        elif name == "home_reached":
-            self.phase, self.message = "teleop", "Home reached."
+        if name == "home_reached":
+            self.message = "Home reached."
             self.policy.vr.haptic("right", 0.4, 60)
         elif name == "home_cancelled":
-            self.phase, self.message = "teleop", "Homing cancelled."
+            self.message = "Homing cancelled."
         elif name == "left_grip":
-            self.mark_task()
+            self.markers.put(self.arm.row["stream_id"])
 
     def status(self) -> dict:
         """Return the status message the headset page shows."""
         teleop, step, row = self.policy.teleop, self.policy.step, self.arm.row
+        phase = "homing" if teleop.homing else "teleop"
         measured = np.asarray(row["measured_rad"])
         hint = (
-            HINTS[self.phase]
-            if teleop.frame_calibrated or self.phase == "homing"
+            HINTS[phase]
+            if teleop.frame_calibrated or phase == "homing"
             else teleop.calibration_message
         )
-        if self.phase == "homing":
+        if phase == "homing":
             hint = f"Moving home... {np.rad2deg(teleop.home_remaining_rad(measured)):.0f} deg left (B cancels)"
         base, gripper = teleop.mapper.frames_in_vr(teleop.flange_rotation(measured))
         opening = row["command_gripper_m"]
         return dict(
             type="status",
             simulation=self.simulation,
-            phase=self.phase,
-            title=self.phase.capitalize(),
+            phase=phase,
+            title=phase.capitalize(),
             hint=hint,
             task=self.task,
-            task_open=self.task_open,
+            task_open=self.recording == "recording",
             recording=self.recording,
             message=self.message,
             gripper_mm=row["measured_gripper_m"] * 1e3,

@@ -289,10 +289,13 @@ class RobotReader:
         self.feedback = feedback
 
     def read(self) -> dict:
-        """Return fresh joints (radians) and the jaw opening (metres) with their receive time."""
+        """Return the real arm's fresh joints (radians) and jaw opening (metres) with their receive time."""
         feedback = self.feedback()
         if not feedback["fresh"]:
             raise ValueError("Fresh robot feedback is required for calibration")
+        if feedback["simulation"]:
+            # A simulated arm's joints would be fitted to the real camera's pictures and written to camera.yaml.
+            raise ValueError("The servo drives a simulated arm; calibration needs the real arm's joints")
         return dict(joints=feedback["joint_positions_rad"], gripper_opening_m=feedback.get("gripper_opening_m"),
                     stamp=feedback["received_monotonic_s"])
 

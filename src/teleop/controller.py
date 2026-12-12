@@ -7,7 +7,7 @@ Controls (the right hand drives the arm):
   left trigger (hold) advance along the gripper approach axis
   left stick click    hold the gripper closed; click again to release
   left X              behind the base, looking forward: align robot +X with the headset heading
-  left Y              slow move to the home pose; right B cancels it
+  left Y              slow move to the home pose; right B or a lost right controller cancels it
   left grip           reported as the event `left_grip` (task boundary marker)
 
 Each control tick takes the servo's current command and the controller states and returns the joint
@@ -42,7 +42,7 @@ class TeleopStep:
     joints_rad: np.ndarray | None  # Joint target; None keeps the joints at the current command.
     gripper_m: float  # Gripper opening target.
     freeze: bool  # Stop the command where it is before following the target.
-    events: set[str]  # Left for the program: rising edges "left_x", "left_y", "left_grip", and "home_cancelled".
+    events: set[str]  # Left for the program: rising edges "left_x", "left_grip", and "home_cancelled".
     tracking: bool  # Right controller pose received.
     deadman: bool
     ik_ok: bool
@@ -170,12 +170,19 @@ class QuestTeleop:
             self.input_message = ""
         deadman = (grip_pressed or advance_pressed) and self.frame_calibrated and not self.needs_release
 
-        if self.homing and "right_b" in events:
+        if "left_y" in events:
+            events.remove("left_y")
+            if right is not None and not self.homing:
+                self.start_home()
+
+        if self.homing and ("right_b" in events or right is None):
+            # Without the right controller (also a silent headset) B could not cancel: the home motion ends, and
+            # left Y starts it again. Observed on stale headset data: the home target kept advancing.
             self.homing, self._home_target = False, None
             self._hold_at(command)
             events.discard("right_b")
             events.add("home_cancelled")
-            return hold(gripper_m, tracking=True, deadman=False, ik_ok=True)
+            return hold(gripper_m, tracking=right is not None, deadman=False, ik_ok=True)
 
         # A and B select grasp postures; they are consumed here and never reach the program.
         for button, mode in (("right_a", "vertical"), ("right_b", "parallel")):

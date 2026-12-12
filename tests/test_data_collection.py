@@ -183,11 +183,13 @@ def test_collection_drives_the_simulated_arm_from_a_headset_stream_and_records_a
 
     recorder_calls = []
     recorder = SimpleNamespace(
-        status=lambda: dict(recording=dict(state="recording" if recorder_calls[-1:] == [("start", "red lego handover")]
-                                           else "idle")),
-        start=lambda label: recorder_calls.append(("start", label)) or dict(
-            ok=True, recording=dict(state="recording", error=None)),
-        stop=lambda: recorder_calls.append("stop") or dict(ok=True, recording=dict(state="finalizing", error=None)))
+        status=lambda: dict(recording=dict(
+            task="red lego handover", error=None,
+            state="recording" if recorder_calls[-1:] == [("start", "red lego handover")] else "idle")),
+        start=lambda label, stream: recorder_calls.append(("start", label)) or dict(
+            ok=True, recording=dict(task="red lego handover", state="recording", error=None)),
+        stop=lambda stream: recorder_calls.append("stop") or dict(
+            ok=True, recording=dict(task="red lego handover", state="finalizing", error=None)))
     monkeypatch.setattr(collect, "recorder_client", recorder)
     settings = copy.deepcopy(load("teleop"))
     settings["ik"]["time_budget_s"] = 5.0  # The wall-clock solver budget must not decide this check on a busy host.
@@ -247,6 +249,8 @@ def test_collection_drives_the_simulated_arm_from_a_headset_stream_and_records_a
             run(client, packet((0.2, 1.1, -0.35), left_buttons=dict(squeeze=True)), 1)  # Task end.
             while not policy.events.empty():
                 session.handle(policy.events.get_nowait())
+            while not session.markers.empty():
+                session.mark_task(session.markers.get_nowait())
             session.refresh_recorder()
             vr.publish(session.status())
             status = json.loads(client.recv(timeout=2.0))
@@ -272,12 +276,12 @@ def test_collection_drives_the_simulated_arm_from_a_headset_stream_and_records_a
 
 
 def test_collection_follows_a_policy_through_a_failing_decision_and_reports_it():
-    """Any object with a period and an act is a policy; a decision that raises sends nothing, is reported, and
+    """Any object with a period and an act is a policy; an explicit action rejection sends nothing, is reported, and
     the control thread keeps deciding until asked to leave."""
     from types import SimpleNamespace
 
     from scripts.data_collection import collect
-    from src.robot.arm import waypoint
+    from src.robot.arm import ActionRejected, waypoint
     from src.robot.control import follow
 
     sent: list = []
@@ -289,16 +293,16 @@ def test_collection_follows_a_policy_through_a_failing_decision_and_reports_it()
         def act(self, state, now_s):
             self.decisions += 1
             if self.decisions == 3:
-                raise ValueError("Target must be six finite joints inside the model limits")
+                raise ActionRejected("Target must be six finite joints inside the model limits")
             if self.decisions >= 8:
                 session.leave.set()
             return None if self.decisions == 4 else waypoint(None, state["opening"], "teleop", now_s, 0.1)
 
     policy = NewPolicy()
-    arm = SimpleNamespace(row=dict(opening=0.04), act=sent.append)
+    arm = SimpleNamespace(row=dict(opening=0.04), act=sent.append, require_running=lambda: None)
     session = collect.Collection(arm, policy, "cup")
     follow(arm, policy, session.leave, session.report)
-    assert policy.decisions == 8 and len(sent) == 6 and "Control decision failed: ValueError" in session.message
+    assert policy.decisions == 8 and len(sent) == 6 and "Control decision failed: ActionRejected" in session.message
     session.leave.clear()
     policy.decisions = 0
     with pytest.raises(ValueError):
@@ -349,16 +353,26 @@ def test_leader_session_aligns_follows_and_holds_when_the_leader_is_lost(monkeyp
 
     from scripts.data_collection import collect
     from src.robot.control import follow
-    from src.robot.motion import open_arm
+    from src.robot.arm import MockArm
+    from src.robot.control import ControlSpec
+    from src.robot.ik import Chain
+    from src.robot.motion import ArmMotion
+    from src.robot.planner import Planner
     from src.teleop.leader import LeaderArm
 
     marks: list = []
     monkeypatch.setattr(collect, "recorder_client", SimpleNamespace(
-        start=lambda label: marks.append(("start", label)) or dict(ok=True, recording=dict(error=None)),
-        stop=lambda: marks.append("stop") or dict(ok=True, recording=dict(error=None))))
+        status=lambda: dict(recording=dict(
+            task="cup", state="recording" if marks[-1:] == [("start", "cup")] else "idle", error=None)),
+        start=lambda label, stream: marks.append(("start", label)) or dict(
+            ok=True, recording=dict(task="cup", state="recording")),
+        stop=lambda stream: marks.append("stop") or dict(ok=True, recording=dict(task="cup", state="finalizing"))))
     settings = load("teleop")
     home = np.deg2rad(settings["home"]["joints_deg"])
-    arm = open_arm("teleop", "sim", home - np.deg2rad([20.0, 0, 0, 0, 0, 0]), 0.05)
+    # Not `open_arm`: it publishes the simulated arm's rows to the station's servo file, which a recorder reads.
+    arm = ArmMotion(ControlSpec(functools.partial(MockArm, home - np.deg2rad([20.0, 0, 0, 0, 0, 0]), 0.05), "teleop",
+                                None, True), Planner(Chain.station()))
+    arm.start()
     leader_state = dict(fresh=True, gripper_opening_m=0.08, joint_velocities_rad_s=[0.0] * 6)
     leader = LeaderArm(lambda: dict(leader_state), arm.joint_limits, arm.gripper_max_m)
     leader_state["joint_positions_rad"] = home - leader.offset_rad
@@ -392,9 +406,18 @@ def test_leader_session_aligns_follows_and_holds_when_the_leader_is_lost(monkeyp
         speeds = np.abs([row["velocity_rad_s"] for row in rows]).max()
         assert arm.max_speed * profile * 2 < speeds <= arm.max_speed * 1.001
         assert arm.row["fault"] is None and arm.row["source"] == "teleop"
-        session.enter()
-        session.enter()
+        def marker():
+            session.enter()
+            session.mark_task(session.markers.get_nowait())
+
+        marker()
+        marker()
         assert marks == [("start", "cup"), "stop"]
+        marker()
+        marks.append("stop by the station page")  # The recorder is idle again without this program's marker.
+        marker()
+        assert marks[-1] == ("start", "cup")  # The marker follows the recorder's state, not a copy of it.
+        marker()
         # The operator's stop: the arm holds while the leader moves on, and Enter aligns it again.
         session.stopping.set()
         until(lambda: session.phase == "waiting" and not np.any(arm.row["velocity_rad_s"]))
@@ -468,6 +491,9 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
     assert path == tmp_path / "data" / settings["datasets"]["simulated"] and recorder.status()["error"] is None
 
     dataset = LeRobotDataset("simulated", root=path)
+    timing = recorder.status()["timing"]
+    assert timing["max_command_feedback_ms"] == 0
+    assert all(view["repeated"] == 0 for view in timing["views"].values())
     assert dataset.meta.robot_type == "piper_x_simulated" and dataset.fps == 10 and dataset.num_episodes == 2
     assert dataset.meta.info.codebase_version == "v3.0"
     cameras = load("camera")["cameras"]
@@ -502,19 +528,25 @@ def test_recorder_discards_an_episode_when_a_view_goes_stale_and_keeps_arm_kinds
         """Return one fresh servo row of the selected arm kind."""
         return [dict(fresh=True, simulation=kind["simulation"], received_monotonic_s=time.monotonic(),
                      joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
-                     command=dict(joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))]
+                     command=dict(stream_id="a", monotonic_s=time.monotonic(),
+                                  joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))]
 
     settings = dict(load("recording"), fps=20)
     recorder = Recorder(views, read_robot, tmp_path / "data", settings)
     with pytest.raises(ValueError, match="task"):
-        service.handle(recorder, "POST", "/start", dict(label=" "))
-    assert service.handle(recorder, "POST", "/start", dict(label="wave"))["recording"]["state"] == "recording"
+        service.handle(recorder, "POST", "/start", dict(label=" ", stream_id="a"))
+    with pytest.raises(ValueError, match="control stream"):
+        service.handle(recorder, "POST", "/start", dict(label="wave"))
+    reply = service.handle(recorder, "POST", "/start", dict(label="wave", stream_id="a"))
+    assert reply["recording"]["state"] == "recording" and reply["recording"]["stream_id"] == "a"
+    with pytest.raises(ValueError, match="another control process"):
+        service.handle(recorder, "POST", "/stop", dict(stream_id="b"))
     time.sleep(0.2)
     clock["lag_s"] = 5.0
     time.sleep(0.3)
     status = service.handle(recorder, "GET", "/status", {})["recording"]
     assert status["state"] == "idle" and "fixed view is stale" in status["error"] and status["frames"] == 0
-    assert service.handle(recorder, "POST", "/stop", {})["ok"]
+    assert service.handle(recorder, "POST", "/stop", dict(stream_id="a"))["ok"]
     with pytest.raises(ValueError, match="stale"):
         recorder.begin("wave")  # A start needs every view fresh.
     clock["lag_s"] = 0.15  # Fresh enough for a page, too old to stand beside the arm's values of this tick.
@@ -534,37 +566,87 @@ def test_recorder_discards_an_episode_when_a_view_goes_stale_and_keeps_arm_kinds
     assert simulated.meta.total_episodes == 0  # The discarded episode left nothing behind.
 
 
-def test_recorder_reports_an_episode_it_could_not_save(tmp_path, monkeypatch):
-    """A failure while saving reaches the status, and the next episode can start."""
+def simulated_row(stream="a"):
+    """Return one fresh servo row of the simulated arm from the control process `stream`."""
+    return dict(fresh=True, simulation=True, received_monotonic_s=time.monotonic(),
+                joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
+                command=dict(stream_id=stream, monotonic_s=time.monotonic(),
+                             joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_recorder_ends_after_a_failed_save_and_a_restart_appends_without_repeating_frames(tmp_path, monkeypatch):
+    """A saved episode is complete on disk at once. A save that fails after the rows were written reaches the
+    status and ends the recording; the restarted recorder appends, and no frame index is repeated."""
     from data_collection.recorder import Recorder
+    from lerobot.datasets import LeRobotDataset
 
-    def read_robot():
-        """Return one fresh servo row of the simulated arm."""
-        return [dict(fresh=True, simulation=True, received_monotonic_s=time.monotonic(),
-                     joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
-                     command=dict(joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))]
+    def episode(recorder):
+        path = recorder.begin("wave")
+        time.sleep(0.25)
+        assert recorder.finish()
+        recorder.finalizer.join()
+        return path
 
-    recorder = Recorder(recorded_views(), read_robot, tmp_path / "data", dict(load("recording"), fps=10))
+    settings = dict(load("recording"), fps=10)
+    recorder = Recorder(recorded_views(), lambda: [simulated_row()], tmp_path / "data", settings)
+    path = episode(recorder)
+    assert recorder.status()["episodes"] == 1
+    assert LeRobotDataset("simulated", root=path).num_episodes == 1  # Readable while the recorder still runs.
     recorder.begin("wave")
     time.sleep(0.25)
 
-    def fail():
+    def fail(*args, **kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr(recorder.dataset, "save_episode", fail)
+    monkeypatch.setattr(recorder.dataset.writer, "_save_episode_video", fail)  # After the rows were written.
     assert recorder.finish()
     recorder.finalizer.join()
     status = recorder.status()
     assert status["state"] == "idle" and status["error"] == "Episode not saved: disk full"
+    with pytest.raises(ValueError, match="restart the recorder"):
+        recorder.begin("wave")
     monkeypatch.undo()
-    recorder.begin("wave")
-    time.sleep(0.25)
-    assert recorder.finish()
     recorder.close()
-    assert recorder.status()["error"] is None
+    restarted = Recorder(recorded_views(), lambda: [simulated_row()], tmp_path / "data", settings)
+    episode(restarted)
+    restarted.close()
+    assert restarted.status()["error"] is None
+    dataset = LeRobotDataset("simulated", root=path)
+    assert dataset.num_episodes == 2 and len(dataset.hf_dataset) == dataset.num_frames  # No row of the failed save.
+    assert [int(dataset[index]["index"]) for index in range(dataset.num_frames)] == list(range(dataset.num_frames))
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("fault", ["control process", "camera cache"])
+def test_recorder_discards_an_episode_of_two_control_processes_or_of_a_failed_thread(tmp_path, fault):
+    """Rows of another control process than the episode started with, and an error that ends the recording
+    thread, discard the episode instead of saving the frames before them."""
+    from data_collection.recorder import Recorder
     from lerobot.datasets import LeRobotDataset
 
-    assert LeRobotDataset("simulated", root=tmp_path / "data/simulated").num_episodes == 1
+    state = dict(stream="a", broken=False)
+    views = recorded_views()
+    wrist = views["wrist"]
+
+    def read_wrist():
+        if state["broken"]:
+            raise OSError("no coherent shared frame")
+        return wrist()
+
+    recorder = Recorder(dict(views, wrist=read_wrist), lambda: [simulated_row(state["stream"])], tmp_path / "data",
+                        dict(load("recording"), fps=20))
+    path = recorder.begin("wave")
+    time.sleep(0.2)
+    assert recorder.status()["frames"] > 0
+    state.update(stream="b") if fault == "control process" else state.update(broken=True)
+    time.sleep(0.2)
+    status = recorder.status()
+    assert status["state"] == "idle" and status["frames"] == 0
+    assert ("Another control process" if fault == "control process" else "no coherent shared frame") in status["error"]
+    assert recorder.finish() and recorder.finalizer is None
+    recorder.close()
+    assert LeRobotDataset.resume("simulated", root=path).meta.total_episodes == 0
 
 
 def test_export_strides_a_recording_to_the_training_rate_and_keeps_each_episode_in_one_split(tmp_path):
@@ -573,7 +655,8 @@ def test_export_strides_a_recording_to_the_training_rate_and_keeps_each_episode_
 
     from lerobot.datasets import LeRobotDataset
 
-    from data_collection.export import SCHEMA, export
+    from data_collection.export import export
+    from src.utils.dataset import TRAINING_SCHEMA
     from src.utils.dataset import features
 
     shapes = {"fixed": (48, 64), "alternate": (48, 64), "wrist": (48, 64)}
@@ -591,9 +674,18 @@ def test_export_strides_a_recording_to_the_training_rate_and_keeps_each_episode_
         export(tmp_path / "real", tmp_path / "bad", 20)
     with pytest.raises(ValueError, match="not among the exported"):
         export(tmp_path / "real", tmp_path / "bad", 10, test_episodes=[1], episodes=[0, 2])
+    meta = tmp_path / "real/meta/info.json"
+    original = meta.read_text()
+    info = json.loads(original)
+    info["features"]["action"]["names"].reverse()
+    meta.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="in this order"):
+        export(tmp_path / "real", tmp_path / "bad", 10)
+    assert not (tmp_path / "bad").exists()
+    meta.write_text(original)
     manifest = export(tmp_path / "real", tmp_path / "set", 10, test_episodes=[1])
     assert manifest == json.loads((tmp_path / "set/manifest.json").read_text())
-    assert manifest["schema"] == SCHEMA and manifest["source"] == str(tmp_path / "real")
+    assert manifest["schema"] == TRAINING_SCHEMA and manifest["source"] == str(tmp_path / "real")
     assert (manifest["source_fps"], manifest["fps"], manifest["stride"]) == (30, 10, 3)
     assert [(row["source_episode"], row["episode"], row["frames"], row["task"])
             for row in manifest["splits"]["train"]] == [(0, 0, 3, "hand over the tissue"), (2, 1, 3, "wave back")]
@@ -611,3 +703,128 @@ def test_export_strides_a_recording_to_the_training_rate_and_keeps_each_episode_
     assert train[3]["task"] == "wave back" and test[0]["task"] == "wait"
     picture = test[0]["observation.images.wrist"]
     assert picture.shape == (3, 48, 64) and abs(float(picture.mean()) * 255 - 100) < 4
+
+
+def test_restart_refuses_an_episode_interrupted_before_finalize(tmp_path, monkeypatch):
+    """The counters can advance while the last episode is still buffered; never append into the gap."""
+    import shutil
+    from data_collection.recorder import Recorder
+
+    settings = dict(load("recording"), fps=10)
+    recorder = Recorder(recorded_views(), lambda: [simulated_row()], tmp_path / "work", settings)
+    with pytest.raises(ValueError, match="control process"):
+        recorder.begin("wave", "other")
+    path = recorder.begin("wave", "a")
+    time.sleep(0.21)
+    recorder.finish()
+    recorder.finalizer.join()
+    recorder.begin("wave", "a")
+    original = recorder.dataset.finalize
+    snapshot = tmp_path / "snapshot"
+
+    def interrupted():
+        assert recorder.status()["episodes"] == 1
+        shutil.copytree(path, snapshot / path.name)
+        original()
+
+    monkeypatch.setattr(recorder.dataset, "finalize", interrupted)
+    time.sleep(0.21)
+    recorder.finish()
+    recorder.close()
+    assert recorder.status()["episodes"] == 2
+    restarted = Recorder(recorded_views(), lambda: [simulated_row()], snapshot, settings)
+    with pytest.raises(ValueError, match="Incomplete recording"):
+        restarted.begin("wave")
+    assert restarted.dataset is None
+
+
+@pytest.mark.parametrize("failure", [TypeError, ValueError])
+def test_collection_propagates_policy_errors_after_closing_the_arm(failure):
+    """A broken policy fails the caller even when the control worker is already done."""
+    from types import SimpleNamespace
+    from scripts.data_collection.collect import Collection
+
+    closed = threading.Event()
+
+    class Session(Collection):
+        def serve(self):
+            self.leave.wait(0.01)
+
+        def recorder_loop(self):
+            self.leave.wait()
+
+    def broken(state, now_s):
+        raise failure("broken policy")
+
+    arm = SimpleNamespace(row={}, close=closed.set, require_running=lambda: None)
+    session = Session(arm, SimpleNamespace(period_s=0.005, act=broken), "wave")
+    with pytest.raises(failure, match="broken policy"):
+        session.run()
+    assert closed.is_set()
+
+
+def test_leader_stop_is_independent_of_a_pending_recorder_request(monkeypatch):
+    """A blocked HTTP request must not prevent reading stop or applying it in the next decision."""
+    import io
+    from types import SimpleNamespace
+    from scripts.data_collection import collect
+
+    pending, release, stopped = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_status():
+        pending.set()
+        assert release.wait(2.0)
+        return dict(recording=dict(state="idle", error=None))
+
+    monkeypatch.setattr(collect.recorder_client, "status", slow_status)
+    monkeypatch.setattr(collect.sys, "stdin", io.StringIO("s\n"))
+    monkeypatch.setattr(collect.select, "select", lambda *args: ([1], [], []))
+    session = collect.LeaderCollection(SimpleNamespace(stop=stopped.set), SimpleNamespace(period_s=0.005), "cup")
+    session.phase = "following"
+    worker = threading.Thread(target=session.recorder_loop)
+    worker.start()
+    try:
+        assert pending.wait(1.0)
+        session.serve()
+        assert session.act({}, time.monotonic()) is None
+        assert stopped.is_set() and session.phase == "waiting"
+    finally:
+        session.leave.set()
+        release.set()
+        worker.join()
+
+
+def test_leader_resume_does_not_depend_on_alignment_distance():
+    """A single alignment request clears the fault once, even if no planned move is required."""
+    from types import SimpleNamespace
+    from scripts.data_collection.collect import LeaderCollection
+    from src.robot.arm import waypoint
+
+    calls = []
+    pose = np.zeros(6)
+    action = waypoint(pose, None, "teleop", 0.0, 0.1)
+    leader = SimpleNamespace(period_s=0.005, act=lambda state, now: action)
+    arm = SimpleNamespace(resume=lambda: calls.append("resume"))
+    session = LeaderCollection(arm, leader, "cup")
+    session.enter()
+    session.act(dict(measured_rad=pose, fault="tracking"), 0.0)
+    session.act(dict(measured_rad=pose, fault=None), 0.005)
+    assert session.act(dict(measured_rad=pose, fault=None), 0.01) is action
+    assert calls == ["resume"]
+
+
+def test_station_forwards_the_displayed_control_stream_to_the_recorder(monkeypatch):
+    """The HTTP entry keeps start and stop bound to the same stream as the operator's page."""
+    from webpage.station import app
+
+    sent = []
+
+    def record(url, payload, timeout):
+        sent.append((url.rsplit("/", 1)[-1], payload))
+        return {"ok": True}
+
+    monkeypatch.setattr(app.recording_client, "request_json", record)
+    client = app.create_app().test_client()
+    assert client.post("/recording", json=dict(action="start", label="wave", stream_id="abc")).status_code == 200
+    assert client.post("/recording", json=dict(action="stop", stream_id="abc")).status_code == 200
+    assert sent == [("start", dict(label="wave", stream_id="abc")), ("stop", dict(stream_id="abc"))]

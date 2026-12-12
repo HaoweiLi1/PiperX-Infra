@@ -87,8 +87,13 @@ def create_app():
                 result = recording_client.status()
             else:
                 data = request.get_json() or {}
-                result = (recording_client.start(data.get("label", "")) if data.get("action") == "start"
-                          else recording_client.stop())
+                stream = data.get("stream_id")
+                if data.get("action") == "start":
+                    result = recording_client.start(data.get("label", ""), stream)
+                elif data.get("action") == "stop":
+                    result = recording_client.stop(stream)
+                else:
+                    return jsonify(ok=False, error="Expected start or stop"), 400
         except OSError:
             error = "The recording service is not running (scripts/station.sh start recorder)"
             return jsonify(ok=False, error=error), 503

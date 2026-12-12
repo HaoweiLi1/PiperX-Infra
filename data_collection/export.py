@@ -9,15 +9,16 @@ radians and the jaw opening in metres) and the command the servo sent at that ti
 targets. The recording is only read.
 """
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 
-from src.utils.dataset import features
+from src.utils.config import load
+from src.utils.dataset import TRAINING_SCHEMA, features, validate_layout
 from src.utils.jsonio import atomic_write_json
 
-SCHEMA = "socialarm-training-set"
 WRITER_THREADS_PER_VIEW = 4  # Image writer threads per view, as the recorder uses.
 
 
@@ -29,6 +30,14 @@ def export(source: Path, output: Path, fps: int, test_episodes: Sequence[int] = 
     """
     from lerobot.datasets import LeRobotDataset
 
+    from data_collection.recorder import check_recording
+
+    settings = load("recording")
+    views = [f"observation.images.{name}" for name in settings["images"]]
+    info = json.loads((source / "meta/info.json").read_text())
+    validate_layout(info, settings["fps"], views)
+    if check_recording(source, info) != set((source / "data").rglob("*.parquet")):
+        raise ValueError(f"Uncommitted rows in {source}")
     recording = LeRobotDataset(source.name, root=source)
     stride, remainder = divmod(recording.fps, fps)
     if remainder or not stride:
@@ -40,10 +49,11 @@ def export(source: Path, output: Path, fps: int, test_episodes: Sequence[int] = 
     held_out = set(test_episodes)
     if not held_out <= set(chosen):
         raise ValueError(f"Test episodes {sorted(held_out - set(chosen))} are not among the exported episodes")
-    views = [key for key in recording.features if key.startswith("observation.images.")]
+    if not set(chosen) - held_out:
+        raise ValueError("The training split must contain at least one episode")
     layout = features({key.rsplit(".", 1)[1]: tuple(recording.features[key]["shape"][:2]) for key in views})
     output.mkdir(parents=True, exist_ok=False)
-    manifest: dict = dict(schema=SCHEMA, source=str(source.resolve()), source_fps=recording.fps, fps=fps,
+    manifest: dict = dict(schema=TRAINING_SCHEMA, source=str(source.resolve()), source_fps=recording.fps, fps=fps,
                           stride=stride, robot_type=recording.meta.robot_type, splits={})
     members = {"train": [episode for episode in chosen if episode not in held_out],
                "test": [episode for episode in chosen if episode in held_out]}

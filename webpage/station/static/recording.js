@@ -2,7 +2,7 @@
 (()=>{
 'use strict';
 const $=id=>document.getElementById(id);
-let recording=false;
+let recording=false,episodeStream;
 let changing=false;
 async function api(data){
  const response=await fetch('/recording',data===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
@@ -10,6 +10,7 @@ async function api(data){
 }
 function show(state){
  recording=state.state==='recording';
+ episodeStream=state.stream_id;
  const finalizing=state.state==='finalizing';
  $('recording-toggle').disabled=changing||finalizing;
  $('recording-toggle').textContent=finalizing?'Saving…':recording?'Save episode':'Record episode';
@@ -20,7 +21,9 @@ $('recording-toggle').onclick=async()=>{
  changing=true;
  $('recording-toggle').disabled=true;
  try{
-  const state=await api(recording?{action:'stop'}:{action:'start',label:$('recording-label').value});
+  const stream_id=recording?episodeStream:$('feedback').dataset.stream;
+  if(!stream_id)throw Error('No fresh robot feedback.');
+  const state=await api(recording?{action:'stop',stream_id}:{action:'start',label:$('recording-label').value,stream_id});
   changing=false;
   show(state);
  }catch(error){
