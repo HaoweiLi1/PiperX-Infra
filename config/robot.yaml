@@ -1,0 +1,114 @@
+# Everything below the policies: the settings of src/robot, in one file. Edited by hand; read through
+# src.utils.config.load('robot'). All programs that move the arm (leader arm, Quest 3, models) share them.
+#
+#   can, driver          which arm, and how the SDK is set up
+#   limits               how fast and how hard the arm may move
+#   protection           when it stops and holds
+#   servo, gripper       the control loop and the jaws
+#   motion               planned motions and their pace
+#   tcp_offset, pose_calibration   where the tool and the joint origins are
+#   can_link             link diagnosis
+#
+# Elsewhere, because other code owns it: the table the arm is checked against (config/tabletop.yaml, measured),
+# and how each policy decides (config/teleop.yaml, config/policy.yaml). Joint position limits come from the URDF.
+
+# CAN interfaces: the arm that is commanded (left, with the gripper) and the leader arm that is only read.
+can:
+  arm: can0
+  leader: can1
+
+# The SDK connection (src.robot.agx_arm).
+driver:
+  # Commands use the firmware's MOVE J mode. The fast-response MIT mode lagged about 30 ms more and rested
+  # 0.2-0.7 degree off its command (real arm 2026-11-20). This is the percentage (0-100) of the firmware's own
+  # joint speed limit (3.0 rad/s); below 100 the firmware is slower than limits.max_joint_speed_deg_s.
+  speed_percent: 100
+  # The six motors must report enabled within this, seconds.
+  enable_timeout_s: 3.0
+  # Live arm status must arrive within this after connecting, seconds.
+  status_wait_s: 2.0
+  # The arm must report CAN control within this after the control-mode frame, seconds.
+  mode_switch_s: 2.0
+
+# The limits of every policy. Common starting values set on 2026-12-03 for later tuning.
+limits:
+  # Joint speed and acceleration of every command the servo sends, degrees/second and degrees/second².
+  # The firmware allows 171.9 deg/s. Leader-arm recordings of 2026-12-03 (13 episodes, 5.3 minutes): the hand
+  # was faster than 172 deg/s for 0.05 % of the moving time, and these values keep the command within about
+  # 5 degrees of the hand for 99 % of it (45 deg/s and 180 deg/s²: 28 degrees).
+  max_joint_speed_deg_s: 170
+  max_joint_acceleration_deg_s2: 720
+  # Gripper force of every closing command, newtons. The older vendor SDK documents 0 to 5.
+  gripper_force_n: 5.0
+  # TCP limits of planned straight lines and paths (src.robot.motion); profile fractions scale them. 0.27 m/s
+  # is the robot speed handover studies take as normal (half of a human hand's 0.55 m/s).
+  max_tcp_speed_m_s: 0.27
+  max_tcp_acceleration_m_s2: 0.5
+  max_tcp_rotation_speed_rad_s: 1.125
+  # Largest blend radius of a planned step, metres: a blended step passes at most this far from its target.
+  max_blend_radius_m: 0.008
+
+# When the arm stops, holds its pose and grip and waits (src.robot.servo). An action that ran out and a fault the
+# drivers report hold it too.
+protection:
+  # Joint and gripper feedback older than this holds the arm, seconds; the recorder and the pages call it stale too.
+  feedback_max_age_s: 0.5
+  # Largest difference between the command and the measured joints before the arm stops and holds, degrees.
+  # The same recordings reached 21 degrees in normal leader following.
+  tracking_tolerance_deg: 30
+  # Model contacts shallower than this are ignored, metres. `self`: the arm and the jaws against each
+  # other; 10,638 poses of 13 real episodes of 2026-12-03 have no such contact at all. `table`: raised from 5 mm on
+  # 2026-11-30 because the model's fingertips lay about 3 cm below the real ones; the likely cause is the J4 entry of
+  # pose_calibration below (src/README.md).
+  collision_tolerance_m: {self: 0.005, table: 0.05}
+
+# Joint streaming (src.robot.servo): commands are sent, and the arm is recorded, at this rate, hertz.
+servo:
+  # Real arm 2026-11-20, MOVE J, same trajectories: lag 65 ms at 50 Hz, 57 ms at 100 Hz, 52 ms at 200 Hz.
+  rate_hz: 200
+  # Largest measured-to-command joint difference when a step motion starts and when it counts as arrived,
+  # degrees. MOVE J settles within 0.05 degree (real arm 2026-11-20).
+  position_tolerance_deg: 0.5
+  # Every tick's command and feedback, for the recorder: one atomic file with the rows of the last second.
+  telemetry_path: /dev/shm/socialarm_servo_state.json
+
+# Gripper hardware: openings in metres.
+gripper:
+  max_opening_m: 0.100
+  jog_speed_m_s: 0.20  # Opening rate of every gripper command, metres/second.
+
+# Planned step motions (src.robot.motion: the alignment before leader following, the ready pose before a model).
+motion:
+  # The measured joints must arrive within this after a planned motion, seconds.
+  arrival_timeout_s: 2.0
+  # Profile -> [speed fraction, acceleration fraction] of the joint limits and of the TCP limits above, each in
+  # (0, 1]; free to tune. Every step names one: free when the gripper is empty and nothing is near, object when
+  # it holds an object, moves next to one or touches an object or a person.
+  profiles:
+    # 45 deg/s and 120 deg/s² (real arm 2026-11-18 and 2026-11-21); 0.27 m/s and 0.5 m/s².
+    free: {joint: [0.265, 0.167], tcp: [1.0, 1.0]}
+    # 90 % of free.
+    object: {joint: [0.2385, 0.1503], tcp: [0.9, 0.9]}
+
+# tcp_link in link6: xyz in metres and rpy in radians.
+tcp_offset: [0.0, 0.0, 0.1145, 0.0, 0.0, 1.5707963]
+
+# Encoder-to-model mapping of the joint origins: model angle = encoder angle + offset. It is used only where a
+# model is built (MuJoCo, IK, FK) and never added to a command; encoder values and firmware zeros are unchanged.
+# The offsets come from the horizontal Reset pose the operator taught on 2026-11-17 (docs/MEASUREMENTS.md). The J4
+# entry is about 10 degrees off (same document); it is corrected from a hand-eye joint check on the arm.
+pose_calibration:
+  name: operator-reset-reference-20261117
+  enabled: true
+  joint_origin_offsets_deg:
+  - 0.063
+  - 0.09599999999999148
+  - -0.04300000000000241
+  - -12.29260914993145
+  - -3.401
+  - 0.06899999999999999
+
+# Passive CAN receive-rate diagnosis; no bus writes.
+can_link:
+  min_arm_rx_fps: 50.0
+  rate_window_s: 0.5

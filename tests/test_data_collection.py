@@ -1,0 +1,613 @@
+"""Data-collection checks: episode recording, camera selection and recovery, without devices.
+
+Covers data_collection and src/camera with synthetic pictures, feedback and caches in temporary directories.
+
+    pytest tests/test_data_collection.py [-k "name words"]
+"""
+
+import copy
+import functools
+import json
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from src.utils.config import load
+
+
+@pytest.mark.parametrize("device_serial", [b"wrist-camera", b"other-camera"])
+def test_camera_verifies_serial_missing_from_usb_list(monkeypatch, device_serial):
+    """A DaBai with a blank list serial may stream only after device info confirms its identity."""
+    from src.camera.camera import ColorCamera
+
+    camera = ColorCamera.__new__(ColorCamera)
+    replies = {
+        "ob_create_context": 1,
+        "ob_query_device_list": 2,
+        "ob_device_list_device_count": 1,
+        "ob_device_list_get_device_pid": 0x0657,
+        "ob_device_list_get_device_serial_number": b"",
+        "ob_device_list_get_device": 3,
+        "ob_device_get_device_info": 4,
+        "ob_device_info_serial_number": device_serial,
+        "ob_create_pipeline_with_device": 5,
+    }
+    calls = []
+
+    def call(name, *args):
+        """Return SDK handles and record when each handle is used or released."""
+        calls.append((name, args))
+        return replies.get(name)
+
+    monkeypatch.setattr(camera, "_call", call)
+    if device_serial == b"wrist-camera":
+        assert camera._selected_pipeline(0x0657, "wrist-camera") == 5
+    else:
+        with pytest.raises(ValueError, match="other-camera"):
+            camera._selected_pipeline(0x0657, "wrist-camera")
+        assert ("ob_create_pipeline_with_device", (3,)) not in calls
+    assert ("ob_delete_device_info", (4,)) in calls
+    assert ("ob_delete_device", (3,)) in calls
+
+
+def test_camera_worker_reopens_a_camera_that_stopped(monkeypatch):
+    """A camera that stops without a published pair is invalidated once and opened again."""
+    from src.camera.camera import CameraStopped
+    from src.camera import camera_worker
+
+    calls, invalidated = [], []
+    monkeypatch.setattr(camera_worker, "invalidate", lambda settings, reason: invalidated.append(reason))
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda _: False)
+
+    def run_camera(settings, event):
+        calls.append(settings["camera_id"])
+        if len(calls) == 1:
+            raise CameraStopped("no picture", 0)
+
+    camera_worker.capture(dict(camera_id="dabai", cache="/dev/shm/unused"), stop, run_camera)
+    assert calls == ["dabai", "dabai"] and len(invalidated) == 1
+
+
+def servo_row(stamp: float | None = None) -> dict:
+    """Provide one servo tick with distinct measured and commanded positions, as the servo records it."""
+    stamp = time.monotonic() - 0.01 if stamp is None else stamp
+    return dict(t_s=stamp, source="teleop", hold=None, command_rad=[0.2] * 6, command_gripper_m=0.01,
+                command_gripper_force_n=5.0, target_rad=[0.25] * 6, measured_rad=[0.1] * 6,
+                measured_gripper_m=0.02, measured_velocity_rad_s=[0.0] * 6, measured_effort_nm=[0.3] * 6,
+                measured_gripper_force_n=0.4, gripper_enabled=True, feedback_stamp_s=stamp,
+                tracking_error_rad=0.1)
+
+
+def teleop_snapshot() -> dict:
+    """Provide one fresh recorder state of the servo source, published and read back through its file."""
+    import tempfile
+
+    from data_collection.robot_source import read_servo_rows
+    from src.robot.telemetry import ServoTelemetry
+
+    with tempfile.TemporaryDirectory() as directory:
+        telemetry = ServoTelemetry(Path(directory) / "servo.json", 50, simulation=False)
+        telemetry.details = dict(deadman=False, gripper_hold=True)
+        telemetry(servo_row())
+        return read_servo_rows(telemetry.path, 0.5, None)[-1]
+
+
+@pytest.mark.parametrize("fault", [None, "stale", "list", "partial_json"])
+def test_servo_source_returns_each_row_once_and_refuses_a_stale_or_foreign_file(tmp_path, fault):
+    """Every published row reaches the recorder exactly once; a stale file or one of another kind is refused."""
+    from data_collection.robot_source import read_servo_rows
+    from src.robot.telemetry import ServoTelemetry
+
+    telemetry = ServoTelemetry(tmp_path / "servo.json", 50, simulation=False)
+    stamp = time.monotonic() - 0.05
+    for sequence in range(3):
+        telemetry(servo_row(stamp + sequence * 0.02))
+    value = json.loads(telemetry.path.read_text())
+    if fault == "stale":
+        value["published_monotonic_s"] -= 2
+    text = "{" if fault == "partial_json" else json.dumps([] if fault == "list" else value)
+    telemetry.path.write_text(text)
+    states = read_servo_rows(telemetry.path, 0.5, None)
+    if fault is None:
+        assert [state["sequence"] for state in states] == [0, 1, 2] and all(state["fresh"] for state in states)
+        assert states[0]["received_monotonic_s"] == pytest.approx(stamp)
+        assert states[0]["joint_positions_rad"] == [0.1] * 6 and states[0]["gripper_force_n"] == 0.4
+        assert states[0]["command"]["source"] == "teleop" and states[0]["simulation"] is False
+        assert states[0]["command"]["joint_positions_rad"] == [0.2] * 6
+        last = (states[-1]["command"]["stream_id"], states[-1]["sequence"])
+        assert read_servo_rows(telemetry.path, 0.5, last) == []
+        telemetry(servo_row(stamp + 0.06))
+        assert [state["sequence"] for state in read_servo_rows(telemetry.path, 0.5, last)] == [3]
+    else:
+        assert len(states) == 1 and states[0]["error"] and not states[0]["available"]
+
+
+def test_calibration_pairs_delayed_image_with_stationary_feedback(monkeypatch):
+    """A delayed camera frame uses measured feedback from its own time, not the latest joints."""
+    from types import SimpleNamespace
+    from src.camera import calibration as module
+
+    clock = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "time", lambda: clock[0] + 1000)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(module, "observe_board", lambda *args: {"reason": None, "corners": np.zeros((6, 2)), "ids": np.arange(6)})
+    reader = SimpleNamespace(read=lambda: {"stamp": clock[0], "joints": [0.0] * 6})
+    capture = SimpleNamespace(latest=lambda index: {"frame_index": int(clock[0] * 1000),
+        "rgb": None, "color_stamp_us": (clock[0] + 1000 - .18) * 1e6})
+    frame, _, robot = module.capture_board(capture, None, reader)
+    assert abs(robot["stamp"] - (frame["color_stamp_us"] / 1e6 - 1000)) < .03
+    assert clock[0] - robot["stamp"] > .1
+
+
+def test_calibration_apply_keeps_other_camera_yaml_anchors(tmp_path):
+    """Saving shared calibration matrices must not collide with another camera's YAML anchors."""
+    import yaml
+    from src.camera.calibration import CalibrationSession
+
+    config = tmp_path / 'camera.yaml'
+    config.write_text('cameras:\n  fixed:\n    calibration: {a: &id001 [1, 2], b: *id001}\n'
+                      '  dabai:\n    calibration: null\n')
+    session = CalibrationSession(None, tmp_path)
+    session.config_path, session.camera_id, session.output = config, 'dabai', tmp_path
+    matrix = [[1.0, 0.0], [0.0, 1.0]]
+    session.profile = {'extrinsics': {'matrix': matrix}, 'matrix': matrix}
+    session.result = {'validation_passed': False}
+    session.apply()
+    saved = yaml.safe_load(config.read_text())
+    assert saved['cameras']['fixed']['calibration'] == {'a': [1, 2], 'b': [1, 2]}
+    assert saved['cameras']['dabai']['calibration'] == session.profile
+    assert session.applied and not session.active
+
+
+def test_collection_drives_the_simulated_arm_from_a_headset_stream_and_records_an_episode(tmp_path, monkeypatch):
+    """Controller packets over the page's socket move the simulated arm; the left grip starts and saves an episode."""
+    import socket
+    import ssl
+    from types import SimpleNamespace
+
+    from websockets.sync.client import connect
+
+    from scripts.data_collection import collect
+    from data_collection.robot_source import read_servo_rows
+    from src.robot.control import ArmLink, ControlSpec
+    from src.robot.ik import Chain
+    from src.robot.arm import MockArm
+    from src.teleop.controller import QuestTeleop
+    from src.teleop.quest import QuestPolicy
+    from src.teleop.vr_server import VRServer
+
+    recorder_calls = []
+    recorder = SimpleNamespace(
+        status=lambda: dict(recording=dict(state="recording" if recorder_calls[-1:] == [("start", "red lego handover")]
+                                           else "idle")),
+        start=lambda label: recorder_calls.append(("start", label)) or dict(
+            ok=True, recording=dict(state="recording", error=None)),
+        stop=lambda: recorder_calls.append("stop") or dict(ok=True, recording=dict(state="finalizing", error=None)))
+    monkeypatch.setattr(collect, "recorder_client", recorder)
+    settings = copy.deepcopy(load("teleop"))
+    settings["ik"]["time_budget_s"] = 5.0  # The wall-clock solver budget must not decide this check on a busy host.
+    chain = Chain.station()
+    home = np.deg2rad(np.asarray(settings["home"]["joints_deg"], float))
+    telemetry = tmp_path / "servo.json"
+    link = ArmLink(ControlSpec(functools.partial(MockArm, home, settings["gripper"]["open_m"], lag_s=0.02),
+                               "teleop", telemetry, simulation=False))
+    link.start()
+    period = 1 / settings["rate_hz"]
+    teleop = QuestTeleop(settings, chain, period, link.max_speed, link.max_acceleration)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    vr = VRServer("127.0.0.1", port, tmp_path / "tls")
+    policy = QuestPolicy(teleop, vr)
+    session = collect.QuestCollection(link, policy, "red lego handover", simulation=True)
+    policy.timeout_s = 30.0  # Scheduling stalls of a busy host must not count as a silent headset here.
+    vr.start()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    start = chain.fk(home)[:3, 3]
+
+    def packet(right_position, *, squeeze=False, left_buttons=None):
+        """Return one page message with both controllers tracked and the headset looking along WebXR -Z."""
+        unit = dict(x=0, y=0, z=0, w=1)
+        hand = lambda position, buttons: dict(tracked=True, position=dict(zip("xyz", position)),  # noqa: E731
+                                              quaternion=unit, trigger=0.0, buttons=buttons)
+        return json.dumps(dict(type="controllers", head_quaternion=unit,
+                               left=hand((-0.2, 1.1, -0.3), left_buttons or {}),
+                               right=hand(right_position, dict(squeeze=squeeze))))
+
+    def run(client, message, ticks):
+        """Send the same controller packet before each of the given control ticks."""
+        for _ in range(ticks):
+            client.send(message)
+            deadline = time.monotonic() + 1.0
+            count = vr.packet_count
+            while vr.packet_count == count and time.monotonic() < deadline:
+                time.sleep(0.001)
+            link.act(policy.act(link.row, time.monotonic()))
+            time.sleep(period)
+
+    try:
+        with connect(f"wss://127.0.0.1:{port}", ssl=context) as client:
+            run(client, packet((0.2, 1.1, -0.3)), 2)
+            run(client, packet((0.2, 1.1, -0.3), left_buttons=dict(x=True)), 1)  # Align.
+            run(client, packet((0.2, 1.1, -0.3)), 2)
+            assert teleop.frame_calibrated and not teleop.needs_release
+            for tick in range(60):  # Hold the grip and push the hand 5 cm forward (WebXR -Z).
+                run(client, packet((0.2, 1.1, -0.3 - min(0.05, 0.002 * tick)), squeeze=True), 1)
+            run(client, packet((0.2, 1.1, -0.35), squeeze=True), 40)
+            moved = chain.fk(np.asarray(link.row["measured_rad"]))[:3, 3] - start
+            np.testing.assert_allclose(moved, [0.05 * settings["mapping"]["scale"], 0, 0], atol=4e-3)
+            run(client, packet((0.2, 1.1, -0.35), left_buttons=dict(squeeze=True)), 1)  # Task start.
+            run(client, packet((0.2, 1.1, -0.35)), 1)
+            run(client, packet((0.2, 1.1, -0.35), left_buttons=dict(squeeze=True)), 1)  # Task end.
+            while not policy.events.empty():
+                session.handle(policy.events.get_nowait())
+            session.refresh_recorder()
+            vr.publish(session.status())
+            status = json.loads(client.recv(timeout=2.0))
+            while status.get("type") != "status":
+                status = json.loads(client.recv(timeout=2.0))
+        assert recorder_calls == [("start", "red lego handover"), "stop"]
+        assert status["recording"] == "idle" and status["task_open"] is False and status["simulation"] is True
+        assert status["frame_calibrated"] and status["ik_ok"]
+        rows = read_servo_rows(telemetry, 5.0, None)
+        assert rows and all(row["command"]["source"] == "teleop" for row in rows)
+        assert any(row["command"]["deadman"] for row in rows) and rows[-1]["command"]["hold"] is None
+        # A silent headset holds the arm: the next tick after the timeout sends no new joint target.
+        policy.timeout_s = settings["headset"]["timeout_s"]
+        time.sleep(policy.timeout_s + 0.05)
+        link.act(policy.act(link.row, time.monotonic()))
+        assert policy.step is not None and policy.step.joints_rad is None and not policy.step.tracking
+        # A program that stops deciding holds the arm: its last target expires in the control process.
+        time.sleep(policy.timeout_s + 0.1)
+        assert link.row["hold"] == "expired target" and not np.any(link.row["velocity_rad_s"])
+    finally:
+        link.close()
+        vr.stop()
+
+
+def test_collection_follows_a_policy_through_a_failing_decision_and_reports_it():
+    """Any object with a period and an act is a policy; a decision that raises sends nothing, is reported, and
+    the control thread keeps deciding until asked to leave."""
+    from types import SimpleNamespace
+
+    from scripts.data_collection import collect
+    from src.robot.arm import waypoint
+    from src.robot.control import follow
+
+    sent: list = []
+
+    class NewPolicy:
+        period_s = 0.005
+        decisions = 0
+
+        def act(self, state, now_s):
+            self.decisions += 1
+            if self.decisions == 3:
+                raise ValueError("Target must be six finite joints inside the model limits")
+            if self.decisions >= 8:
+                session.leave.set()
+            return None if self.decisions == 4 else waypoint(None, state["opening"], "teleop", now_s, 0.1)
+
+    policy = NewPolicy()
+    arm = SimpleNamespace(row=dict(opening=0.04), act=sent.append)
+    session = collect.Collection(arm, policy, "cup")
+    follow(arm, policy, session.leave, session.report)
+    assert policy.decisions == 8 and len(sent) == 6 and "Control decision failed: ValueError" in session.message
+    session.leave.clear()
+    policy.decisions = 0
+    with pytest.raises(ValueError):
+        follow(arm, policy, session.leave)  # Without a report the error ends the loop.
+
+
+def test_dual_can_preserves_two_arms_and_refuses_stale_feedback(monkeypatch):
+    """Decode live-shaped CAN feedback with independent arm identities and timestamps."""
+    import math
+    import select
+    import struct
+    from src.robot.dual_feedback import DualFeedback, GRIPPER_ID, JOINT_IDS, MOTOR_IDS
+
+    source = DualFeedback.__new__(DualFeedback)
+    source.socket, source.max_age_s = object(), 0.5
+    stamp = time.time()
+    source.frames = {}
+    for interface, offset in (("can0", 0), ("can1", 1000)):
+        frames = {key: (stamp, struct.pack(">ii", 1000 + offset + i * 2, 2000 + offset + i * 2))
+                  for i, key in enumerate(JOINT_IDS)}
+        frames.update({key: (stamp, struct.pack(">hhi", 10 + i, 100 + i, 0))
+                       for i, key in enumerate(MOTOR_IDS)})
+        frames[GRIPPER_ID] = (stamp, struct.pack(">ihBB", 40000, 250, 0x40, 0))
+        source.frames[interface] = frames
+    monkeypatch.setattr(select, "select", lambda *_: ([], [], []))
+    result = source.read()
+    assert result["fresh"] and result["interface"] == "can0" and result["leader"]["interface"] == "can1"
+    assert result["joint_positions_rad"][0] == pytest.approx(math.radians(1))
+    assert result["leader"]["joint_positions_rad"][0] == pytest.approx(math.radians(2))
+    assert result["joint_velocities_rad_s"][0] == pytest.approx(.01)
+    assert result["gripper_opening_m"] == pytest.approx(.04)
+    source.frames["can1"][JOINT_IDS[0]] = (stamp - 2, bytes(8))
+    assert not source.read()["fresh"]
+    assert len(result["leader"]["joint_efforts_nm"]) == 6
+    assert not source.read_leader()["fresh"]
+    # The leader alone needs no follower; its all-zero gripper frame means no gripper, not closed jaws.
+    source.frames["can1"][JOINT_IDS[0]] = (stamp, struct.pack(">ii", 2000, 3000))
+    source.frames["can0"].clear()
+    assert source.read_leader()["fresh"] and source.read_leader()["gripper_opening_m"] == pytest.approx(.04)
+    source.frames["can1"][GRIPPER_ID] = (stamp, bytes(8))
+    assert source.read_leader()["fresh"] and "gripper_opening_m" not in source.read_leader()
+
+
+def test_leader_session_aligns_follows_and_holds_when_the_leader_is_lost(monkeypatch):
+    """Nothing moves before Enter; the arm then aligns by a planned motion and follows the leader with the
+    encoder offset inside the common limits; a stop or a lost leader holds it until Enter aligns it again."""
+    from types import SimpleNamespace
+
+    from scripts.data_collection import collect
+    from src.robot.control import follow
+    from src.robot.motion import open_arm
+    from src.teleop.leader import LeaderArm
+
+    marks: list = []
+    monkeypatch.setattr(collect, "recorder_client", SimpleNamespace(
+        start=lambda label: marks.append(("start", label)) or dict(ok=True, recording=dict(error=None)),
+        stop=lambda: marks.append("stop") or dict(ok=True, recording=dict(error=None))))
+    settings = load("teleop")
+    home = np.deg2rad(settings["home"]["joints_deg"])
+    arm = open_arm("teleop", "sim", home - np.deg2rad([20.0, 0, 0, 0, 0, 0]), 0.05)
+    leader_state = dict(fresh=True, gripper_opening_m=0.08, joint_velocities_rad_s=[0.0] * 6)
+    leader = LeaderArm(lambda: dict(leader_state), arm.joint_limits, arm.gripper_max_m)
+    leader_state["joint_positions_rad"] = home - leader.offset_rad
+    session = collect.LeaderCollection(arm, leader, "cup")
+    control = threading.Thread(target=follow, args=(arm, session, session.leave, session.report))
+    rows: list = []
+
+    def until(condition, timeout_s=10.0):
+        """Wait for the condition while keeping the arm's rows."""
+        deadline = time.monotonic() + timeout_s
+        while not condition():
+            assert time.monotonic() < deadline, (session.phase, session.message)
+            if not rows or rows[-1]["t_s"] != arm.row["t_s"]:
+                rows.append(arm.row)
+            time.sleep(0.001)
+
+    control.start()
+    try:
+        time.sleep(0.2)
+        np.testing.assert_allclose(arm.row["command_rad"], home - np.deg2rad([20.0, 0, 0, 0, 0, 0]))
+        session.enter()
+        until(lambda: session.phase == "following")
+        speeds = np.abs([row["velocity_rad_s"] for row in rows]).max()
+        profile = load("robot")["motion"]["profiles"]["free"]["joint"][0]
+        assert 0 < speeds <= arm.max_speed * profile * 1.01  # Aligned at the planned pace.
+        until(lambda: abs(arm.row["command_gripper_m"] - 0.08) < 1e-6)
+        rows.clear()
+        leader_state["joint_positions_rad"] = home - leader.offset_rad + np.deg2rad([40.0, 0, 0, 0, 0, 0])
+        goal = home + np.deg2rad([40.0, 0, 0, 0, 0, 0])
+        until(lambda: np.abs(np.asarray(arm.row["measured_rad"]) - goal).max() < np.deg2rad(0.5))
+        speeds = np.abs([row["velocity_rad_s"] for row in rows]).max()
+        assert arm.max_speed * profile * 2 < speeds <= arm.max_speed * 1.001
+        assert arm.row["fault"] is None and arm.row["source"] == "teleop"
+        session.enter()
+        session.enter()
+        assert marks == [("start", "cup"), "stop"]
+        # The operator's stop: the arm holds while the leader moves on, and Enter aligns it again.
+        session.stopping.set()
+        until(lambda: session.phase == "waiting" and not np.any(arm.row["velocity_rad_s"]))
+        held = arm.row["command_rad"]
+        leader_state["joint_positions_rad"] = home - leader.offset_rad
+        time.sleep(0.2)
+        assert arm.row["command_rad"] == held and arm.row["fault"] is None
+        session.enter()
+        until(lambda: session.phase == "following")
+        del leader_state["gripper_opening_m"]  # A leader without a gripper leaves the jaws where they are.
+        leader_state.update(fresh=False, error="can1: missing")
+        until(lambda: session.phase == "waiting" and not np.any(arm.row["velocity_rad_s"]))
+        assert "can1: missing" in session.message
+        held = arm.row["command_rad"]
+        leader_state.update(fresh=True, joint_positions_rad=home - leader.offset_rad)
+        time.sleep(0.2)
+        assert arm.row["command_rad"] == held and arm.row["command_gripper_m"] == pytest.approx(0.08)
+        session.enter()
+        until(lambda: session.phase == "following")
+        np.testing.assert_allclose(arm.row["measured_rad"], home, atol=np.deg2rad(2.5))
+        assert arm.row["command_gripper_m"] == pytest.approx(0.08)
+    finally:
+        session.leave.set()
+        control.join()
+        arm.close()
+
+
+
+def recorded_views(now_s=time.monotonic):
+    """Provide readers of three synthetic views at the configured camera resolutions, each a constant colour."""
+    cameras, views = load("camera")["cameras"], load("recording")["images"]
+    return {view: (lambda shade=50 * index + 50, size=(cameras[camera]["height"], cameras[camera]["width"]):
+                   (np.full((*size, 3), shade, np.uint8), now_s()))
+            for index, (view, camera) in enumerate(views.items())}
+
+
+def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_path):
+    """Two episodes of one start and stop each become one LeRobot dataset that loads with its own reader."""
+    from data_collection.recorder import Recorder
+    from data_collection.robot_source import RobotSource
+    from src.robot.telemetry import ServoTelemetry
+    from lerobot.datasets import LeRobotDataset
+
+    telemetry = ServoTelemetry(tmp_path / "servo.json", 200, simulation=True)
+    source = RobotSource()
+    source.path, source.max_age_s = telemetry.path, 0.5
+    rows = 0
+
+    def read_robot():
+        """Publish a new servo row, whose command grows with every tick, and return the unread ones."""
+        nonlocal rows
+        row = servo_row()
+        row["command_rad"] = [0.2 + 0.001 * rows] * 6
+        rows += 1
+        telemetry(row)
+        return source()
+
+    settings = dict(load("recording"), fps=10)
+    recorder = Recorder(recorded_views(), read_robot, tmp_path / "data", settings)
+    assert recorder.status()["state"] == "idle" and not recorder.finish()
+    for task in ("hand over the tissue", "wait"):
+        path = recorder.begin(task)
+        assert recorder.status()["state"] == "recording"
+        with pytest.raises(ValueError, match="open"):
+            recorder.begin("again")
+        time.sleep(0.45)
+        assert recorder.finish()
+        while recorder.status()["state"] == "finalizing":
+            time.sleep(0.05)
+    recorder.close()
+    assert path == tmp_path / "data" / settings["datasets"]["simulated"] and recorder.status()["error"] is None
+
+    dataset = LeRobotDataset("simulated", root=path)
+    assert dataset.meta.robot_type == "piper_x_simulated" and dataset.fps == 10 and dataset.num_episodes == 2
+    assert dataset.meta.info.codebase_version == "v3.0"
+    cameras = load("camera")["cameras"]
+    for view, camera in settings["images"].items():
+        feature = dataset.features[f"observation.images.{view}"]
+        assert feature["dtype"] == "video"
+        height, width = cameras[camera]["height"], cameras[camera]["width"]
+        assert tuple(feature["shape"]) == ((400, 640, 3) if width == 1280 else (height, width, 3))
+    assert 8 <= dataset.num_frames <= 12
+    first, last = dataset[0], dataset[dataset.num_frames - 1]
+    assert first["task"] == "hand over the tissue" and last["task"] == "wait"
+    assert first["episode_index"] == 0 and last["episode_index"] == 1
+    np.testing.assert_allclose(first["observation.state"], [0.1] * 6 + [0.02], atol=1e-6)
+    np.testing.assert_allclose(first["action"][6], 0.01, atol=1e-6)
+    assert last["action"][0] > first["action"][0] >= 0.2  # The command of each frame's own tick.
+    # Each view keeps its own picture (constant shades 50, 100, 150 of 255) through the video codec.
+    for index, view in enumerate(settings["images"]):
+        picture = first[f"observation.images.{view}"]
+        assert picture.shape[0] == 3 and abs(float(picture.mean()) * 255 - (50 * index + 50)) < 4
+
+
+def test_recorder_discards_an_episode_when_a_view_goes_stale_and_keeps_arm_kinds_apart(tmp_path):
+    """A stale view ends the episode without saving it; a real-arm start opens the other dataset."""
+    from scripts.data_collection import recorder as service
+    from data_collection.recorder import Recorder
+
+    clock = dict(lag_s=0.0)
+    views = recorded_views(lambda: time.monotonic() - clock["lag_s"])
+    kind = dict(simulation=True)
+
+    def read_robot():
+        """Return one fresh servo row of the selected arm kind."""
+        return [dict(fresh=True, simulation=kind["simulation"], received_monotonic_s=time.monotonic(),
+                     joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
+                     command=dict(joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))]
+
+    settings = dict(load("recording"), fps=20)
+    recorder = Recorder(views, read_robot, tmp_path / "data", settings)
+    with pytest.raises(ValueError, match="task"):
+        service.handle(recorder, "POST", "/start", dict(label=" "))
+    assert service.handle(recorder, "POST", "/start", dict(label="wave"))["recording"]["state"] == "recording"
+    time.sleep(0.2)
+    clock["lag_s"] = 5.0
+    time.sleep(0.3)
+    status = service.handle(recorder, "GET", "/status", {})["recording"]
+    assert status["state"] == "idle" and "fixed view is stale" in status["error"] and status["frames"] == 0
+    assert service.handle(recorder, "POST", "/stop", {})["ok"]
+    with pytest.raises(ValueError, match="stale"):
+        recorder.begin("wave")  # A start needs every view fresh.
+    clock["lag_s"] = 0.15  # Fresh enough for a page, too old to stand beside the arm's values of this tick.
+    with pytest.raises(ValueError, match="stale"):
+        recorder.begin("wave")
+    clock["lag_s"] = 0.0
+    kind["simulation"] = False
+    path = recorder.begin("wave")
+    time.sleep(0.2)
+    assert recorder.finish()
+    recorder.close()
+    assert path.name == settings["datasets"]["real"]
+    from lerobot.datasets import LeRobotDataset
+
+    assert LeRobotDataset("real", root=path).num_episodes == 1
+    simulated = LeRobotDataset.resume("simulated", root=tmp_path / "data" / settings["datasets"]["simulated"])
+    assert simulated.meta.total_episodes == 0  # The discarded episode left nothing behind.
+
+
+def test_recorder_reports_an_episode_it_could_not_save(tmp_path, monkeypatch):
+    """A failure while saving reaches the status, and the next episode can start."""
+    from data_collection.recorder import Recorder
+
+    def read_robot():
+        """Return one fresh servo row of the simulated arm."""
+        return [dict(fresh=True, simulation=True, received_monotonic_s=time.monotonic(),
+                     joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
+                     command=dict(joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))]
+
+    recorder = Recorder(recorded_views(), read_robot, tmp_path / "data", dict(load("recording"), fps=10))
+    recorder.begin("wave")
+    time.sleep(0.25)
+
+    def fail():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(recorder.dataset, "save_episode", fail)
+    assert recorder.finish()
+    recorder.finalizer.join()
+    status = recorder.status()
+    assert status["state"] == "idle" and status["error"] == "Episode not saved: disk full"
+    monkeypatch.undo()
+    recorder.begin("wave")
+    time.sleep(0.25)
+    assert recorder.finish()
+    recorder.close()
+    assert recorder.status()["error"] is None
+    from lerobot.datasets import LeRobotDataset
+
+    assert LeRobotDataset("simulated", root=tmp_path / "data/simulated").num_episodes == 1
+
+
+def test_export_strides_a_recording_to_the_training_rate_and_keeps_each_episode_in_one_split(tmp_path):
+    """Every third frame of a 30 Hz recording becomes a 10 Hz frame with its own state, command and task."""
+    import json
+
+    from lerobot.datasets import LeRobotDataset
+
+    from data_collection.export import SCHEMA, export
+    from src.utils.dataset import features
+
+    shapes = {"fixed": (48, 64), "alternate": (48, 64), "wrist": (48, 64)}
+    recording = LeRobotDataset.create("real", 30, features(shapes), root=tmp_path / "real", robot_type="piper_x")
+    for episode, task in enumerate(("hand over the tissue", "wait", "wave back")):
+        for tick in range(9):
+            values = np.full(7, episode + 0.01 * tick, np.float32)
+            recording.add_frame({**{f"observation.images.{view}": np.full((48, 64, 3), 40 * episode + 60, np.uint8)
+                                    for view in shapes},
+                                 "observation.state": values, "action": values + 0.5, "task": task})
+        recording.save_episode()
+    recording.finalize()
+
+    with pytest.raises(ValueError, match="does not divide"):
+        export(tmp_path / "real", tmp_path / "bad", 20)
+    with pytest.raises(ValueError, match="not among the exported"):
+        export(tmp_path / "real", tmp_path / "bad", 10, test_episodes=[1], episodes=[0, 2])
+    manifest = export(tmp_path / "real", tmp_path / "set", 10, test_episodes=[1])
+    assert manifest == json.loads((tmp_path / "set/manifest.json").read_text())
+    assert manifest["schema"] == SCHEMA and manifest["source"] == str(tmp_path / "real")
+    assert (manifest["source_fps"], manifest["fps"], manifest["stride"]) == (30, 10, 3)
+    assert [(row["source_episode"], row["episode"], row["frames"], row["task"])
+            for row in manifest["splits"]["train"]] == [(0, 0, 3, "hand over the tissue"), (2, 1, 3, "wave back")]
+    assert [(row["source_episode"], row["frames"]) for row in manifest["splits"]["test"]] == [(1, 3)]
+
+    train = LeRobotDataset("set_train", root=tmp_path / "set/train")
+    test = LeRobotDataset("set_test", root=tmp_path / "set/test")
+    assert (train.fps, train.num_episodes, train.num_frames, train.meta.robot_type) == (10, 2, 6, "piper_x")
+    assert (test.fps, test.num_episodes, test.num_frames) == (10, 1, 3)
+    assert train.features["action"]["names"] == recording.features["action"]["names"]
+    # Exported frame k is recorded frame 3 k: state 0.00, 0.03, 0.06 of episode 0, then episode 2.
+    np.testing.assert_allclose([float(train[index]["observation.state"][0]) for index in range(6)],
+                               [0.0, 0.03, 0.06, 2.0, 2.03, 2.06], atol=1e-6)
+    np.testing.assert_allclose(float(train[4]["action"][6]), 2.53, atol=1e-6)
+    assert train[3]["task"] == "wave back" and test[0]["task"] == "wait"
+    picture = test[0]["observation.images.wrist"]
+    assert picture.shape == (3, 48, 64) and abs(float(picture.mean()) * 255 - 100) < 4

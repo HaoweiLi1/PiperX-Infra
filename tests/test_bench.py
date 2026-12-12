@@ -1,0 +1,508 @@
+"""Bench checks: the policy client and server, the model as a policy on the servo, and the fine-tuning recipes
+of pi0.5 and LaWAM (schedule, commands, sample starts, relative actions, restart, checkpoint contract). No
+checkpoint, no GPU, no training process.
+
+    pytest tests/test_bench.py [-k "name words"]
+"""
+
+import json
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import cv2  # noqa: F401  Loads Conda's JPEG library before LeRobot imports Pillow (install/README.md).
+import numpy as np
+import pytest
+
+from bench.server import LeRobotPolicy
+from src.policy.client import PolicyClient
+
+
+def test_model_actions_are_validated_and_the_owned_socket_is_closed(monkeypatch):
+    from openpi_client import websocket_client_policy
+
+    class Client:
+        def __init__(self, **kwargs):
+            self._ws = self
+            self.closed = False
+            self.actions = np.zeros((10, 7))
+
+        def get_server_metadata(self):
+            return {"model": "test-client"}
+
+        def infer(self, observation):
+            return {"actions": self.actions}
+
+        def close(self):
+            self.closed = True
+
+    client = Client()
+    monkeypatch.setattr(websocket_client_policy, "WebsocketClientPolicy", lambda **kwargs: client)
+    monkeypatch.setattr("src.policy.client.urllib.request.urlopen", lambda *args, **kwargs: nullcontext())
+    policy = PolicyClient()
+    assert policy.infer({}).shape == (10, 7)
+    assert policy.metadata == {"model": "test-client"}
+    for invalid in (np.zeros((0, 7)), np.zeros((2, 6)), np.full((2, 7), np.nan)):
+        client.actions = invalid
+        with pytest.raises(ValueError, match="finite"):
+            policy.infer({})
+    policy.close()
+    assert client.closed
+
+
+def test_seeded_episodes_reproduce_sampling_despite_other_client_requests(monkeypatch):
+    import torch
+    from openpi_client import websocket_client_policy
+
+    class Model:
+        def __init__(self):
+            self.resets = 0
+
+        def reset(self):
+            self.resets += 1
+
+        def predict_action_chunk(self, batch):
+            keys = {"task", "observation.images.fixed", "observation.images.wrist", "observation.state"}
+            assert set(batch) == keys and batch["task"] == ["stack"]
+            # A picture arrives height x width x 3 in 0..255 and reaches the model 3 x height x width in 0..1.
+            assert batch["observation.images.fixed"].shape == (1, 3, 4, 5)
+            assert float(batch["observation.images.fixed"].max()) == 1.0
+            assert batch["observation.state"].shape == (1, 7)
+            return torch.randn(1, 10, 7)
+
+    model = Model()
+    server = LeRobotPolicy(model, lambda batch: batch, lambda actions: actions, "chunk")
+
+    class Client:
+        def __init__(self, **kwargs):
+            self._ws = self
+
+        def get_server_metadata(self):
+            return {"sampling_protocol": "request-seed"}
+
+        def infer(self, observation):
+            return server.infer(observation)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(websocket_client_policy, "WebsocketClientPolicy", Client)
+    monkeypatch.setattr("src.policy.client.urllib.request.urlopen", lambda *args, **kwargs: nullcontext())
+    first = PolicyClient(sampling_seed=7)
+    repeat = PolicyClient(sampling_seed=7)
+    other = PolicyClient(sampling_seed=8)
+    image = np.full((4, 5, 3), 255, np.uint8)
+    observation = {"task": "stack", "observation.images.fixed": image, "observation.images.wrist": image,
+                   "observation.state": np.zeros(7, np.float32)}
+    for _ in range(3):
+        expected = first.infer(observation)
+        assert not np.array_equal(expected, other.infer(observation))
+        server.infer({k: v for k, v in observation.items()})
+        np.testing.assert_array_equal(expected, repeat.infer(observation))
+    assert "sampling_seed" not in observation
+    server.reset()
+    assert model.resets == 1
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        server.infer({**observation, "sampling_seed": -1})
+
+
+def test_select_action_inference_returns_one_action_of_the_policys_own_queue():
+    import torch
+
+    class Model:
+        def select_action(self, batch):
+            torch.testing.assert_close(batch["observation.state"], torch.arange(7.0)[None])
+            return torch.ones(1, 7)
+
+    server = LeRobotPolicy(Model(), lambda batch: batch, lambda actions: actions, "select_action")
+    response = server.infer({"task": "stack", "observation.images.fixed": np.zeros((4, 5, 3), np.uint8),
+                             "observation.state": np.arange(7, dtype=np.float32)})
+    assert response["actions"].shape == (1, 7)
+
+
+def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tmp_path):
+    """Each chunk becomes one action stamped with its observation, clipped to the limits; an older one is dropped;
+    when no new chunk arrives the arm holds."""
+    from scripts.bench.run_policy import mock_observation
+    from src.policy.model import PROTOCOL, ModelPolicy
+    from src.robot.arm import MockArm
+    from src.robot.servo import Servo
+
+    now = [100.0]
+    clock = lambda: now[0]  # noqa: E731
+    rows = []
+    arm = MockArm(np.zeros(6) + [0, 1.0, -1.0, 1.2, 0, 0], 0.05, lag_s=0.02, clock=clock)
+    servo = Servo(arm, rows.append, source="policy", clock=clock, sleep=lambda seconds: None)
+    servo.start()
+
+    class FakeModel:
+        metadata = {"protocol": PROTOCOL, "action_contract": "absolute_joint_jaw_m", "inference": "chunk", "fps": 10}
+
+        def infer(self, observation):
+            assert observation["task"] == "fist" and observation["observation.state"].shape == (7,)
+            # The simulated arm has no cameras: black views of the recorded sizes.
+            assert {key: value.shape for key, value in observation.items() if "images" in key} == {
+                "observation.images.fixed": (400, 640, 3), "observation.images.alternate": (400, 640, 3),
+                "observation.images.wrist": (480, 640, 3)}
+            start = observation["observation.state"][:6].astype(float)
+            return np.array([[*(start + 0.02 * (index + 1) * np.ones(6)), 0.02] for index in range(5)])
+
+    limits = (servo.joint_limits, servo.gripper_max_m)
+    for wrong in ({"action_contract": "native_delta"}, {"protocol": "another"}, {"inference": "queue"}):
+        with pytest.raises(ValueError, match="must speak socialarm-policy"):
+            ModelPolicy(SimpleNamespace(metadata={**FakeModel.metadata, **wrong}), mock_observation, "fist", *limits)
+    single = ModelPolicy(SimpleNamespace(metadata={**FakeModel.metadata, "inference": "select_action"}),
+                         mock_observation, "fist", *limits)
+    assert single.execute_steps == 1
+    with pytest.raises(ValueError, match="whole chunks"):  # one action per request cannot be asked back to back
+        single.infer_once()
+    policy = ModelPolicy(FakeModel(), mock_observation, "fist", *limits)
+    assert policy.action_period_s == pytest.approx(0.1) and policy.period_s == servo.period_s
+
+    def tick():
+        """Let the policy act on the latest row and tick the servo once."""
+        action = policy.act(servo.step(), now[0])
+        if action is not None:
+            servo.set_action(action)
+        now[0] += servo.period_s
+        return action
+
+    assert tick() is None
+    policy.infer_once()
+    first = policy.state["t_s"]
+    chunk = tick()
+    assert chunk.start_s == pytest.approx(first + 0.1) and len(chunk.joints_rad) == 5  # Waypoint i after i + 1 periods.
+    start = len(rows)
+    for _ in range(round(1.0 / servo.period_s)):  # 1.0 s: the 0.5 s chunk, the hold after it, then silence.
+        assert tick() is None
+    followed = rows[start:]
+    assert all(row["source"] == "policy" for row in followed)
+    assert followed[0]["hold"] is None and followed[-1]["hold"] == "expired target"
+    assert followed[-1]["command_gripper_m"] < 0.05
+    moved = np.array(followed[-1]["command_rad"]) - np.array(followed[0]["command_rad"])
+    assert np.all(moved > 0.05) and np.all(moved < 0.11)
+    speeds = np.abs(np.diff([row["command_rad"] for row in followed], axis=0)) / servo.period_s
+    assert speeds.max() <= servo.max_speed + 1e-9
+    policy.state = dict(policy.state, t_s=first - 1.0)
+    policy.infer_once()  # Observed before the chunk already handed on.
+    policy.state = rows[-1]
+    assert tick() is None
+
+
+def test_a_neutral_checkpoint_is_given_its_one_instruction_whatever_the_request_says():
+    import torch
+
+    seen = []
+
+    class Model:
+        def predict_action_chunk(self, batch):
+            seen.append(batch["task"])
+            return torch.zeros(1, 4, 7)
+
+    request = {"task": "Hand the tissue to the person.", "observation.state": np.zeros(7, np.float32)}
+    LeRobotPolicy(Model(), lambda batch: batch, lambda actions: actions, "chunk").infer(request)
+    LeRobotPolicy(Model(), lambda batch: batch, lambda actions: actions, "chunk",
+                  "Respond appropriately.").infer(request)
+    assert seen == [["Hand the tissue to the person."], ["Respond appropriately."]]
+
+
+# ---- Fine-tuning recipes (config/bench.yaml, bench), without starting LeRobot's trainer. ----
+
+
+def _training_set(root, fps=10, names=None, views=("fixed", "alternate", "wrist")):
+    """Write the metadata of a training set in the recorded layout."""
+    from src.utils.dataset import VALUE_NAMES, features
+
+    layout = features({view: (400, 640) for view in views})
+    layout["action"] = {**layout["action"], "names": names or VALUE_NAMES}
+    (root / "meta").mkdir(parents=True)
+    (root / "meta/info.json").write_text(json.dumps(
+        {"fps": fps, "features": layout, "total_frames": 1000, "robot_type": "piper_x"}))
+    return root
+
+
+def test_the_update_budget_becomes_micro_steps_with_aligned_warmup_and_two_saves():
+    """Accumulation fills the global batch; warmup, decay and saves count micro-steps, LeRobot's step unit."""
+    from bench.recipe import MODELS, schedule
+    from src.utils.config import load
+
+    config = load("bench")
+    budget, run = config["budget"], config["run"]
+    for name in MODELS:
+        plan = schedule(config, name)
+        assert plan["accumulation"] * config[name]["micro_batch"] * run["gpus"] == budget["global_batch"]
+        assert plan["optimizer_updates"] == budget["updates"]
+        assert plan["micro_steps"] == budget["updates"] * plan["accumulation"]
+        assert plan["frames"] == budget["updates"] * budget["global_batch"]
+        assert plan["warmup_micro_steps"] % plan["accumulation"] == 0
+        assert plan["save_every"] % plan["accumulation"] == 0
+        saves = [step for step in range(1, plan["micro_steps"] + 1)
+                 if step % plan["save_every"] == 0 or step == plan["micro_steps"]]
+        assert len(saves) == run["checkpoints"]
+        assert schedule(config, name, 200, smoke=True)["save_every"] == 0
+        with pytest.raises(ValueError, match="multiple of gradient accumulation"):
+            schedule(config, name, plan["accumulation"] + 1)
+        with pytest.raises(ValueError, match="multiple of micro_batch"):
+            schedule({**config, name: {**config[name], "micro_batch": 3}}, name)
+
+
+def test_the_learning_rate_reaches_each_models_floor_at_the_final_micro_step():
+    """LeRobot's own schedulers reach the requested floor at the end of the budget."""
+    import torch
+    from lerobot.policies.lawam.configuration_lawam import LaWAMConfig
+    from lerobot.policies.pi05.configuration_pi05 import PI05Config
+
+    from bench.recipe import schedule
+    from src.utils.config import load
+
+    config = load("bench")
+    for name, policy_type in (("pi05", PI05Config), ("lawam", LaWAMConfig)):
+        model, plan = config[name], schedule(config, name)
+        policy = policy_type(device="cpu", optimizer_lr=model["learning_rate"],
+                             scheduler_decay_lr=model["final_learning_rate"],
+                             scheduler_warmup_steps=plan["warmup_micro_steps"],
+                             scheduler_decay_steps=plan["micro_steps"])
+        optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=model["learning_rate"])
+        scheduler = policy.get_scheduler_preset().build(optimizer, plan["micro_steps"])
+        factor = scheduler.lr_lambdas[0]
+        assert factor(plan["micro_steps"]) * model["learning_rate"] == pytest.approx(model["final_learning_rate"])
+        assert factor(plan["micro_steps"] - 1) > factor(plan["micro_steps"])
+
+
+def test_the_lawam_command_assigns_every_view_and_uses_the_recipe(tmp_path):
+    """Every recorded view has a role, the first primary view is the predicted one, and the recipe's
+    normalization, precision, optimizer and sharding reach LeRobot."""
+    from bench.recipe import TRAINER, command, schedule
+    from src.utils.config import load
+
+    config = load("bench")
+    flags = command("lawam", tmp_path / "set/train", tmp_path / "base", tmp_path / "run", config)
+    plan = schedule(config, "lawam")
+    assert flags[-1 - flags[::-1].index("-m") + 1] == TRAINER and "--main_process_port=0" in flags
+    assert '--policy.primary_image_features=["observation.images.fixed", "observation.images.alternate"]' in flags
+    assert '--policy.wrist_image_features=["observation.images.wrist"]' in flags
+    assert "--policy.lam_image_feature=observation.images.fixed" in flags
+    assert '--policy.normalization_mapping={"VISUAL": "IDENTITY", "STATE": "QUANTILES", "ACTION": "QUANTILES"}' in flags
+    assert f"--steps={plan['micro_steps']}" in flags and f"--policy.scheduler_decay_steps={plan['micro_steps']}" in flags
+    assert "--accelerator.mixed_precision=bf16" in flags and "--policy.optimizer_lr=0.0001" in flags
+    assert "--policy.flow_use_state=true" in flags and "--parallelism.dp_shard=2" in flags
+    assert any(flag.startswith("--accelerator.fsdp.ignored_modules=") for flag in flags)
+    assert "--policy.pre_snap_gripper_action=false" in flags and "--policy.binarize_gripper_action=false" in flags
+    assert "--seed=null" in flags and "--dataset.repo_id=set_train" in flags
+    transforms = json.loads(next(flag.split("=", 1)[1] for flag in flags
+                                 if flag.startswith("--dataset.image_transforms.tfs=")))
+    assert set(transforms) == {"brightness", "contrast", "saturation", "hue", "sharpness"}
+    single = command("lawam", tmp_path / "set/train", tmp_path / "base", tmp_path / "run",
+                     {**config, "run": {**config["run"], "gpus": 1}})
+    assert single[1:3] == ["-m", TRAINER] and "--accelerator.gradient_accumulation.steps=8" in single
+
+
+def test_the_pi05_command_adapts_the_language_model_and_fully_trains_the_other_modules(tmp_path):
+    """LoRA covers the language model's attention and FFN; the listed modules are trained and saved in full."""
+    import re
+
+    from bench.recipe import command
+    from src.utils.config import load
+
+    config = load("bench")
+    flags = command("pi05", tmp_path / "set/train", tmp_path / "base", tmp_path / "run", config,
+                    tokenizer=tmp_path / "tokenizer")
+    assert "--peft.r=16" in flags and "--peft.lora_alpha=16" in flags
+    assert "--policy.use_relative_actions=true" in flags and '--policy.relative_exclude_joints=["gripper"]' in flags
+    assert f"--policy.text_tokenizer_name={tmp_path / 'tokenizer'}" in flags
+    assert "--policy.chunk_size=10" in flags and "--policy.n_action_steps=4" in flags
+    assert not any(flag.startswith("--parallelism.dp_shard=") for flag in flags)
+    target = next(flag.split("=", 1)[1] for flag in flags if flag.startswith("--peft.target_modules="))
+    assert re.fullmatch(target, "model.paligemma_with_expert.paligemma.model.language_model.layers.0.mlp.up_proj")
+    assert not re.fullmatch(target, "model.paligemma_with_expert.gemma_expert.model.layers.0.mlp.up_proj")
+    full = json.loads(next(flag.split("=", 1)[1] for flag in flags if flag.startswith("--peft.full_training_modules=")))
+    assert set(full) == set(config["pi05"]["full_training_modules"])
+    small = command("pi05", tmp_path / "set/train", tmp_path / "base", tmp_path / "run",
+                    {**config, "pi05": {**config["pi05"], "micro_batch": 4}}, 200, smoke=True,
+                    tokenizer=tmp_path / "tokenizer")
+    assert "--batch_size=4" in small and "--accelerator.gradient_accumulation.steps=8" in small
+    assert "--save_freq=0" in small
+
+
+def test_only_a_training_set_in_the_recorded_layout_at_the_recipe_rate_is_admitted(tmp_path):
+    from bench.recipe import admit_dataset
+    from src.utils.config import load
+
+    data = load("bench")["data"]
+    assert admit_dataset(_training_set(tmp_path / "good"), data)["fps"] == 10
+    with pytest.raises(ValueError, match="Hz"):
+        admit_dataset(_training_set(tmp_path / "fast", fps=30), data)
+    with pytest.raises(ValueError, match="expects"):
+        admit_dataset(_training_set(tmp_path / "two", views=("fixed", "wrist")), data)
+    with pytest.raises(ValueError, match="lack"):
+        admit_dataset(_training_set(tmp_path / "nojaw", names=[f"j{index}" for index in range(7)]), data)
+
+
+def test_sample_starts_keep_motion_and_the_time_before_it_without_crossing_episodes():
+    """Keep the transition and its lead-in, then thin each remaining stationary run on its own."""
+    from bench.sampling import selected_starts
+
+    states = np.zeros((40, 7), dtype=np.float32)
+    states[10:20, 0] = 1
+    episodes = np.repeat([0, 1], 20)
+    options = dict(joint_motion_rad=.0001, jaw_motion_m=.00005, before_motion_seconds=2, stationary_stride=5)
+    selected, report = selected_starts(states, episodes, 2, options)
+    assert selected.tolist() == [0, 5, 6, 7, 8, 9, 10, 11, 16, 20, 25, 30, 35]
+    assert report["motion_frames"] == 2 and report["lead_in_frames"] == 4
+
+
+def test_sample_starts_drive_lerobots_resumable_sampler_and_refuse_another_training_set(tmp_path):
+    """Only the selected starts are drawn, in the same order after a resume as in the unbroken epoch."""
+    import hashlib
+
+    from lerobot.datasets.sampler import EpisodeAwareSampler
+
+    from bench.sampling import install_sampler
+
+    (tmp_path / "meta").mkdir()
+    info = b'{"total_frames": 10}'
+    (tmp_path / "meta/info.json").write_bytes(info)
+    index_path = tmp_path / "selected.npz"
+    np.savez(index_path, indices=np.array([0, 2, 4, 5, 7, 9]),
+             dataset_info_sha256=np.array(hashlib.sha256(info).hexdigest()))
+    trainer = SimpleNamespace(EpisodeAwareSampler=EpisodeAwareSampler)
+    install_sampler(trainer, tmp_path, index_path)
+    sampler = trainer.EpisodeAwareSampler([0, 5], [5, 10], shuffle=True, seed=42)
+    order = list(sampler)
+    assert set(order) == {0, 2, 4, 5, 7, 9} and len(order) == 6
+    sampler.load_state_dict({"epoch": 0, "start_index": 3})
+    assert list(sampler) == order[3:]
+    (tmp_path / "meta/info.json").write_bytes(b'{"total_frames": 11}')
+    with pytest.raises(ValueError, match="different training dataset"):
+        install_sampler(SimpleNamespace(EpisodeAwareSampler=EpisodeAwareSampler), tmp_path, index_path)
+
+
+def test_instruction_modes_keep_the_task_text_or_use_the_one_neutral_instruction():
+    """The neutral instruction changes only the training batch; the stored task text is untouched."""
+    from bench.trainer import install_instruction_mode
+
+    original = {"task": ["scene one", "scene two"], "action": np.zeros((2, 7))}
+    scenario = SimpleNamespace(_preprocess_dataset_batch=lambda batch: batch)
+    install_instruction_mode(scenario, "scenario", "Respond appropriately.")
+    assert scenario._preprocess_dataset_batch(original)["task"] == ["scene one", "scene two"]
+    neutral = SimpleNamespace(_preprocess_dataset_batch=lambda batch: batch)
+    install_instruction_mode(neutral, "neutral", "Respond appropriately.")
+    assert neutral._preprocess_dataset_batch(original)["task"] == ["Respond appropriately."] * 2
+    assert original["task"] == ["scene one", "scene two"]
+
+
+def test_relative_action_statistics_read_the_selected_rows_and_keep_the_jaw_absolute():
+    """The bulk column read respects the dataset's row selection; offsets do not cross episodes."""
+    from datasets import Dataset
+    from lerobot.datasets.compute_stats import compute_relative_action_stats
+
+    from bench.trainer import numeric_statistics_inputs
+    from src.utils.dataset import VALUE_NAMES
+
+    states = np.concatenate([np.full((3, 7), value, np.float32) for value in (0., 100., 200.)])
+    actions = states + 1
+    actions[:, 6] = [-1., 1., -1.] * 3
+    episodes = np.repeat([0, 1, 2], 3)
+    data = Dataset.from_dict({"action": actions, "observation.state": states, "episode_index": episodes})
+    features = {"action": {"shape": [7], "names": VALUE_NAMES}, "observation.state": {"shape": [7]}}
+    rows = numeric_statistics_inputs(SimpleNamespace(hf_dataset=data.select(range(3, 9)),
+                                                     meta=SimpleNamespace(features=features)))
+    np.testing.assert_array_equal(rows["action"], actions[3:])
+    statistics = compute_relative_action_stats(rows, features, chunk_size=2, exclude_joints=["gripper"])
+    np.testing.assert_array_equal(statistics["min"], [1.] * 6 + [-1.])
+    np.testing.assert_array_equal(statistics["max"], [1.] * 6 + [1.])
+
+
+def test_lawam_relative_actions_round_trip_also_through_saved_processors(tmp_path):
+    """Offsets are normalized and turned back into absolute targets, also by processors loaded from disk."""
+    import torch
+    from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
+    from lerobot.processor import NormalizerProcessorStep, UnnormalizerProcessorStep
+    from lerobot.processor.factory import load_pretrained_policy_processors, make_policy_processor_pipelines
+
+    from bench.trainer import add_relative_actions
+    from src.utils.dataset import VALUE_NAMES
+
+    features = {"observation.state": PolicyFeature(type=FeatureType.STATE, shape=(7,)),
+                "action": PolicyFeature(type=FeatureType.ACTION, shape=(7,))}
+    norm = {"STATE": NormalizationMode.MIN_MAX, "ACTION": NormalizationMode.QUANTILES}
+    stats = {"action": {"q01": torch.tensor([-.4] * 6 + [0.]), "q99": torch.tensor([.4] * 6 + [.1])},
+             "observation.state": {"min": torch.zeros(7), "max": torch.ones(7)}}
+    pre, post = make_policy_processor_pipelines(
+        input_steps=[NormalizerProcessorStep(features=features, norm_map=norm, stats=stats)],
+        output_steps=[UnnormalizerProcessorStep(features={"action": features["action"]}, norm_map=norm,
+                                                stats=stats)])
+    add_relative_actions(pre, post, VALUE_NAMES, ["gripper"])
+    state = torch.tensor([[.1, 1.2, -1., .5, 0., .2, .05]])
+    action = state[:, None, :] + torch.linspace(0., .2, 8)[None, :, None]
+    action[..., 6] = .1
+    first = pre({"observation.state": state, "action": action})["action"]
+    assert torch.allclose(first[0, 0, :6], torch.zeros(6))  # The first offset is zero; the jaw stays absolute.
+    assert torch.isclose(first[0, 0, 6], torch.tensor(1.))
+    assert torch.allclose(post(first), action, atol=1e-6)
+    pre.save_pretrained(tmp_path)
+    post.save_pretrained(tmp_path)
+    loaded_pre, loaded_post = load_pretrained_policy_processors(tmp_path)
+    loaded = loaded_pre({"observation.state": state, "action": action})["action"]
+    assert torch.allclose(loaded_post(loaded), action, atol=1e-6)
+
+
+@pytest.mark.parametrize("failure", ["CUDA error: an illegal memory access was encountered", "Signal 11 (SIGSEGV)"])
+def test_a_known_transient_crash_restarts_once_per_saved_step_and_keeps_every_log(tmp_path, monkeypatch, failure):
+    """The restart is a new process from the last save; a second crash without new progress ends the run."""
+    from bench import recipe, run
+
+    output = tmp_path / "run_folder"
+    checkpoint = output / "run/checkpoints/000400"
+    commands, environments = [], []
+
+    def process(command, *, stdout, env, **kwargs):
+        """Fail after saving one checkpoint on the first attempt."""
+        commands.append(command)
+        environments.append(env)
+        if len(commands) == 1:
+            (checkpoint / "training_state").mkdir(parents=True)
+            (checkpoint / "training_state/training_step.json").write_text('{"step": 400}')
+            (checkpoint.parent / "last").symlink_to(checkpoint.name)
+        stdout.write(failure)
+        return SimpleNamespace(returncode=1)
+
+    output.mkdir()
+    monkeypatch.setattr(run.subprocess, "run", process)
+    record = dict(model="lawam", command=["python", "-m", "entry", "--steps=800"], microiterations=800, gpus=1,
+                  sample_indices="/starts.npz", instruction_mode="neutral", weights_only=False)
+    with pytest.raises(RuntimeError, match="without new progress"):
+        run.train(output, record)
+    assert commands == [record["command"], [*recipe.launcher(1),
+                        f"--config_path={checkpoint / 'pretrained_model/train_config.json'}", "--resume=true"]]
+    assert [entry["resume_step"] for entry in record["attempts"]] == [0, 400]
+    assert [entry["returncode"] for entry in record["attempts"]] == [1, 1]
+    assert (output / "train.log").read_text() == failure and (output / "train_attempt_2.log").read_text() == failure
+    assert json.loads((output / "provenance.json").read_text())["attempts"] == record["attempts"]
+    environment = environments[0]
+    assert environment["SOCIALARM_BENCH_MODEL"] == "lawam" and environment["SOCIALARM_INSTRUCTION_MODE"] == "neutral"
+    assert environment["SOCIALARM_TRAIN_INDICES"] == "/starts.npz"
+    assert "SOCIALARM_SMOKE_WEIGHTS_ONLY" not in environment
+
+
+def test_every_saved_checkpoint_declares_what_the_policy_layer_needs_to_run_it(tmp_path):
+    """The contract of a fine-tune, with the server's protocol name, is accepted by the policy on the servo."""
+    from scripts.bench.run_policy import mock_observation
+    from bench import recipe, run
+    from src.policy.model import PROTOCOL, ModelPolicy
+    from src.utils.config import load
+    from src.utils.paths import POLICY_CONTRACT
+
+    config = load("bench")
+    dataset = _training_set(tmp_path / "set/train")
+    info = recipe.admit_dataset(dataset, config["data"])
+    for step in ("008000", "016000"):
+        (tmp_path / "out/run/checkpoints" / step / "pretrained_model").mkdir(parents=True)
+    (tmp_path / "out/run/checkpoints/last").symlink_to("016000")
+    checkpoints = run.write_contracts(tmp_path / "out", recipe.contract(config, info, dataset, "neutral"))
+    assert [path.parent.name for path in checkpoints] == ["008000", "016000"]
+    contract = json.loads((checkpoints[0] / POLICY_CONTRACT).read_text())
+    assert contract["instruction_mode"] == "neutral" and contract["neutral_instruction"] == "Respond appropriately."
+    assert contract["views"] == sorted(f"observation.images.{view}" for view in ("fixed", "alternate", "wrist"))
+    served = SimpleNamespace(metadata={**contract, "protocol": PROTOCOL, "n_action_steps": 4})
+    policy = ModelPolicy(served, mock_observation, "task", np.zeros((6, 2)), 0.1)
+    assert policy.action_period_s == pytest.approx(1 / config["data"]["fps"]) and policy.execute_steps == 4

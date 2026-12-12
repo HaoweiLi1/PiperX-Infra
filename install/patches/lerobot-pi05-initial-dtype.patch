@@ -1,0 +1,9 @@
+diff --git a/src/lerobot/policies/pi05/modeling_pi05.py b/src/lerobot/policies/pi05/modeling_pi05.py
+--- a/src/lerobot/policies/pi05/modeling_pi05.py
++++ b/src/lerobot/policies/pi05/modeling_pi05.py
+@@ -423,3 +423,3 @@
+-        self.paligemma = PaliGemmaForConditionalGenerationWithPiGemma(config=vlm_config_hf)
+-        self.gemma_expert = PiGemmaForCausalLM(config=action_expert_config_hf)
++        self.paligemma = PaliGemmaForConditionalGenerationWithPiGemma._from_config(vlm_config_hf, dtype=precision)
++        self.gemma_expert = PiGemmaForCausalLM._from_config(action_expert_config_hf, dtype=precision)
+         self.gemma_expert.model.embed_tokens = None

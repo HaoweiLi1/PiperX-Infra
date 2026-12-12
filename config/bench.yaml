@@ -1,0 +1,102 @@
+# Fine-tuning of the two adapted models, pi0.5 (VLA) and LaWAM (WAM), on one training set in the recorded layout
+# (bench, scripts/bench). Read through src.utils.config.load("bench"). `data`, `budget` and `run` apply to
+# both models; a model section holds only what its architecture and its official recipe fix (initial weights,
+# frozen modules, optimizer, schedule, horizon). The values are those of the six runs of 2026-12-05 (one B200
+# per run) except `run.gpus` and the two `micro_batch`, which are set for the two 32 GB RTX 5090 of this
+# computer: 8 frames x 2 GPUs x 4 accumulated steps give the same 64 frames per update.
+
+data:
+  fps: 10  # Rate of the training set, Hz (config/recording.yaml export_fps).
+  # Views of the dataset layout (src/utils/dataset.py) by role. pi0.5 reads every view. LaWAM reads the primary
+  # views and the wrist views and predicts the future of the first primary view.
+  primary_views: [fixed, alternate]
+  wrist_views: [wrist]
+  # Action names kept absolute; every other action dimension becomes an offset from the measured state at the
+  # chunk's first frame (OpenPI DeltaActions, as in its ALOHA joint recipe). Matched by substring.
+  absolute_action_names: [gripper]
+  normalization: QUANTILES  # Relative actions mapped from [q01, q99] to [-1, 1] for both models.
+  neutral_instruction: Respond appropriately.  # The one instruction of `--instruction-mode neutral`.
+  image_transforms:
+    brightness: {weight: 1.0, type: ColorJitter, kwargs: {brightness: [0.8, 1.2]}}
+    contrast: {weight: 1.0, type: ColorJitter, kwargs: {contrast: [0.8, 1.2]}}
+    saturation: {weight: 1.0, type: ColorJitter, kwargs: {saturation: [0.5, 1.5]}}
+    hue: {weight: 1.0, type: ColorJitter, kwargs: {hue: [-0.05, 0.05]}}
+    sharpness: {weight: 1.0, type: SharpnessJitter, kwargs: {sharpness: [0.5, 1.5]}}
+  # Sample starts (scripts.bench.sample): motion and the time before it are kept, stationary runs thinned.
+  sampling:
+    joint_motion_rad: 0.0001  # A larger joint displacement between consecutive frames counts as motion.
+    jaw_motion_m: 0.00005  # A larger jaw displacement between consecutive frames counts as motion.
+    before_motion_seconds: 2.0  # Kept before each start of motion.
+    stationary_stride: 5  # One start in this many frames of a stationary run.
+
+budget:
+  global_batch: 64  # Frames per optimizer update across all GPUs.
+  # Optimizer updates per run: the six runs of 2026-12-05 were set to 4,000 by the owner (256,000 frames). The
+  # settings file of that time still said 1,000,000 frames, which is 15,625 updates.
+  updates: 4000
+
+run:
+  gpus: 2  # Processes, one per RTX 5090.
+  mixed_precision: bf16  # Official LaWAM and OpenPI training precision.
+  seed: null  # No fixed seed (requested 2026-12-04); LeRobot then keeps data-order seed 0.
+  checkpoints: 2  # Save the midpoint and the final checkpoint.
+
+pi05:
+  # weights/<base>, made by install/weights.py from the pinned release.
+  base: pi05_base
+  release: {repository: lerobot/pi05_base, revision: 22c30e5b34f9e7ab738b1b34fc2fc5ecfe2d28f0}
+  action_horizon: 10  # Predicted actions per query; one second at 10 Hz.
+  executed_actions: 4  # Actions run before the next query.
+  micro_batch: 8  # Frames per GPU per step; 16 exhausted a 32 GB RTX 5090 under data-parallel training.
+  workers: 4  # Data loader processes per GPU.
+  compile_model: false  # torch.compile; on one B200 at batch 64 it gave 55 instead of 27 frames/s (2026-12-04).
+  learning_rate: 1.0e-4
+  final_learning_rate: 1.0e-5
+  warmup_fraction: 0.03333333333333333
+  lora_rank: 16
+  lora_alpha: 16
+  # OpenPI gemma_2b_lora adapts attention and FFN; restrict these adapters to the VLM language model.
+  lora_targets: '.*\.language_model\..*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)'
+  full_training_modules:
+    - model.paligemma_with_expert.gemma_expert
+    - model.paligemma_with_expert.paligemma.model.vision_tower
+    - model.action_in_proj
+    - model.action_out_proj
+    - model.time_mlp_in
+    - model.time_mlp_out
+
+lawam:
+  # The official SFT starts from jialei02/lawam_pretrain, which has no LeRobot conversion; this is the released
+  # LeRobot LIBERO SFT policy built on that pretraining. It loads its Qwen3-VL backbone by name.
+  base: lawam_libero
+  release: {repository: jialei02/lawam-libero-sft-lerobot, revision: f3d7b131bf612127a6e384ea84f563bc23564832}
+  backbone: {repository: Qwen/Qwen3-VL-2B-Instruct, revision: 89644892e4d85e24eaac8bacfd4f463576704203}
+  action_horizon: 8  # Supervised actions per sample (official 8); 0.8 s at 10 Hz, 0.4 s at the official 20 Hz.
+  executed_actions: 4  # Actions run before the next query.
+  micro_batch: 8  # Frames per GPU per step.
+  workers: 4  # Data loader processes per GPU.
+  # Official train_libero.yaml: AdamW, peak 1e-4 for every module, cosine to 5e-7, 1,500 of 25,000 updates
+  # of warmup, weight decay 1e-8, betas (0.9, 0.95), eps 1e-8, gradient clipping 1.0.
+  learning_rate: 1.0e-4
+  final_learning_rate: 5.0e-7
+  warmup_fraction: 0.06
+  weight_decay: 1.0e-8
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  grad_clip_norm: 1.0
+  # Official freezing remains unchanged; the flow expert additionally receives robot state.
+  flow_use_state: true
+  # LAM's frozen VQ teacher explicitly casts its inputs to float32; FSDP must leave its weights float32.
+  fsdp_ignore_fp32: '.*\.lam\.vq'
+  clip_normalized_actions: false
+  # The official snap and binarize steps expect LIBERO's binary gripper in [0, 1]; the jaw here is a width in
+  # metres, normalized like the joints.
+  pre_snap_gripper_action: false
+  binarize_gripper_action: false
+
+# The PaliGemma tokenizer pi0.5 reads: converted from the public SentencePiece model, because the Hugging Face
+# repository google/paligemma-3b-pt-224 is gated. weights/<directory>.
+tokenizer:
+  directory: paligemma_tokenizer
+  url: https://storage.googleapis.com/big_vision/paligemma_tokenizer.model
+  sha256: 8986bb4f423f07f8c7f70d0dbe3526fb2316056c17bae71b1ea975e77a168fc6

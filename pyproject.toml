@@ -1,0 +1,18 @@
+# Tool configuration only: SocialArm is run from the repository root (python -m ...), not installed.
+
+# python -m pytest tests/test_<area>.py [-k "name words"]; see AGENTS.md.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+# Collection walks no folder above tests/: the data links at the root raise ENODEV while the data drive is not
+# attached, which stopped every run on 2026-12-08.
+addopts = "--confcutdir=tests"
+
+# ruff check <changed files>
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["external"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

@@ -1,0 +1,11 @@
+--- a/src/lerobot/policies/lawam/vlas/qwen3vl.py
++++ b/src/lerobot/policies/lawam/vlas/qwen3vl.py
+@@ -60,6 +60,8 @@
+                 attention_backend or "default",
+             )
+             return model, processor
++        except (MemoryError, torch.OutOfMemoryError):
++            raise
+         except Exception as exc:
+             errors.append(f"{attention_backend or 'default'}: {type(exc).__name__}: {exc}")
+ 

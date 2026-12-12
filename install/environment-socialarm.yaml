@@ -1,0 +1,65 @@
+# SocialArm environment, the only one: the control base on the arm SDK, teleoperation, cameras, recording
+# into LeRobot datasets, and fine-tuning and serving of pi0.5 and LaWAM through LeRobot.
+# Create through: bash install/setup.sh --create-env
+name: socialarm
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - numpy=2.2.6
+  - pyyaml=6.0.3
+  - packaging
+  - pip
+  - wheel
+  - setuptools<82
+  # The single headless OpenCV; no pip OpenCV may overwrite its cv2.
+  - libopencv=4.13.0=headless*
+  - py-opencv=4.13.0=headless*
+  # Keep the pip section last: setup.sh passes only the preceding Conda section to env create.
+  - pip:
+      # Direct dependencies only. pyAgxArm, the OpenPI client and LeRobot install from local source through
+      # setup.sh.
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - --extra-index-url https://download.pytorch.org/whl/cpu
+      # The arm model of the collision check (MuJoCo), pages, recording and the arm SDK's CAN layer.
+      - mujoco==3.3.7
+      - scipy==1.18.1
+      - Flask==3.1.3
+      - websockets==17.3
+      - pillow==12.3.0
+      - imageio==2.38.1
+      - imageio-ffmpeg==0.6.0
+      - av==15.1.0
+      - python-can==4.6.1
+      - requests==2.34.2
+      # Time-optimal timing of planned paths (src/robot/motion.py).
+      - toppra==0.6.11
+      # Models.
+      - torch==2.11.0+cu128
+      - torchvision==0.26.0+cu128
+      - torchcodec==0.11.0+cpu
+      # The OpenPI client's own dependencies; the client installs without its NumPy < 2 pin.
+      - dm-tree==0.1.10
+      - msgpack==1.2.3
+      # LeRobot's own dependencies for datasets, training, pi0.5 (LoRA through peft) and LaWAM (diffusers);
+      # LeRobot installs without its declared ones, because its opencv-python-headless would overwrite
+      # Conda's cv2. rerun-sdk is the viewer of lerobot-dataset-viz; sentencepiece converts and checks the
+      # pi0.5 tokenizer (install/weights.py).
+      - draccus==0.11.6
+      - einops==0.8.1
+      - datasets==4.8.5
+      - pandas==2.3.3
+      - pyarrow==26.0.1
+      - jsonlines==4.0.0
+      - gymnasium==1.4.0
+      - termcolor==3.4.0
+      - transformers==5.5.4
+      - accelerate==1.16.0
+      - peft==0.22.0
+      - diffusers==0.39.0
+      - rerun-sdk==0.33.1
+      - sentencepiece==0.2.3
+      - huggingface-hub==1.33.0
+      # Offline checks.
+      - pytest==8.4.2

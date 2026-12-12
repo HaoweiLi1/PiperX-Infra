@@ -1,0 +1,93 @@
+# bench：微调和策略服务
+
+## 作用
+
+在一个训练集上微调两个模型，把 checkpoint 起成策略服务。VLA 是 π0.5，WAM 是 LaWAM，都用 LeRobot 0.6.2 里的实现
+和它的训练程序。评测、API 模型没有。
+
+| 路径 | 内容 |
+| --- | --- |
+| `recipe.py` | 两个模型的配方：步数安排、训练命令、运行记录、checkpoint 契约。不启动任何进程 |
+| `sampling.py` | 挑训练起点：运动和运动前的一段全留，静止段抽稀 |
+| `trainer.py` | 训练进程：LeRobot 的训练程序，加上相对动作的统计、起点列表、指令方式、LaWAM 的相对动作处理 |
+| `run.py` | 启动一次微调：建运行目录、写记录、起训练进程、已知的两种崩溃后续跑、给每个 checkpoint 写契约 |
+| `server.py` | LeRobot checkpoint 的策略服务（`socialarm-policy`），只监听本机 |
+| `scripts/bench/{sample,finetune,serve,run_policy}.py` | 四个命令行入口 |
+
+把服务的应答变成机械臂动作的那一层在 `src/policy/`（[说明](../src/README.md)）。
+
+## 配方
+
+参数都在 `config/bench.yaml`，取自 2026-12-05 实际运行的六次微调；`data`、`budget`、`run` 两个模型共用。
+
+| | π0.5 | LaWAM |
+| --- | --- | --- |
+| 基座 | `lerobot/pi05_base` | `jialei02/lawam-libero-sft-lerobot`（主干 Qwen3-VL-2B） |
+| 训练的部分 | 语言模型的注意力和 FFN 加 LoRA（秩 16）；视觉塔、动作专家、动作投影、时间 MLP 全量训练 | 官方的冻结方式不变；流模型额外读机械臂状态 |
+| 读的视角 | 三路全读 | `primary_views`（`fixed`、`alternate`）和 `wrist_views`（`wrist`）；预测第一路主视角的未来 |
+| 每次预测 | 10 步（1 秒），执行 4 步后再预测 | 8 步（0.8 秒），执行 4 步后再预测 |
+| 学习率 | 1e-4 余弦降到 1e-5，预热 3.3% | 1e-4 余弦降到 5e-7，预热 6%，AdamW（0.9, 0.95） |
+| 多卡 | Accelerate 数据并行 | FSDP2（`dp_shard`），LAM 的 VQ 保持 float32 |
+
+两个模型相同的：
+
+- **动作**：模型学的是关节相对这一段第一帧实测关节的偏移，夹爪开度保持绝对值；偏移按训练集的 q01 到 q99 归一化
+  （统计在训练开始时从训练集现算）。服务时处理步骤把偏移加回实测关节，对外仍是 `absolute_joint_jaw_m`。
+- **预算**：每次更新 64 帧，4,000 次更新。本机两张 RTX 5090：每张 8 帧，累积 4 步，所以 LeRobot 的步数是 16,000；
+  预热、衰减、保存都按累积的整数倍对齐。保存中点和终点两个 checkpoint。
+- **精度**：bf16。不固定种子。画面增强是亮度、对比度、饱和度、色调、锐度的抖动。
+- **训练起点**（可选，`scripts.bench.sample`）：关节或夹爪在动的帧、每次开始动之前的 2 秒全留，其余静止帧每 5 帧留 1 帧；
+  只改从哪些帧开始取样，不改回合。不给 `--sample-indices` 时每一帧都是起点。
+- **指令**：`scenario` 用每个回合自己的指令文字；`neutral` 训练和服务时都换成同一句 `Respond appropriately.`。
+
+## 接口
+
+- 训练集：`scripts.data_collection.export` 的 `train/`。帧率不是 `data.fps`，视角不是配方里的那几路，或状态和动作不是
+  七个数，就拒绝。
+- 运行目录 `weights/finetuned/<模型>/<MMDD_HHMM>/`：`run/`（LeRobot 的输出，`run/checkpoints/<步数>/pretrained_model`，
+  `last` 指向最后一个）、`provenance.json`（命令、预算、训练集和基座的摘要、每次尝试）、`train.log`、π0.5 还有
+  `base/`（基座的设置加本地分词器的路径，权重是链接）。
+- 每个 checkpoint 里的 `policy_contract.json`：`action_contract`、`inference`（`chunk`）、`fps`、`views`、`robot_type`、
+  `instruction_mode`、`neutral_instruction`、`dataset`。服务读它，客户端 `src/policy/model.py` 不认就拒绝连接。
+- π0.5 的 checkpoint 是 LoRA 适配器，服务时加载到它记下的基座上（运行目录的 `base/`），所以运行目录和
+  `weights/pi05_base` 都要在。
+- 策略服务的请求：`observation.images.<视角>`（uint8 RGB，高×宽×3）、`observation.state`、`task`，可选 `sampling_seed`。
+  应答：`actions`，形状（步数, 7）。连接时发元数据：契约加 `protocol`、`model`、`chunk_size`、`n_action_steps`。
+  一个连接是一个回合，连接时模型状态清零。传输用 OpenPI 的 WebSocket 客户端和 msgpack。
+- 训练进程遇到两种见过的偶发崩溃（CUDA illegal memory access、SIGSEGV）时，从最后保存的步数起一个新进程续跑；
+  没有新进展就停。其他错误直接失败。
+
+## 怎么运行
+
+```bash
+python -m install.weights                                        # 基座权重和 π0.5 的分词器，一次
+python -m scripts.bench.sample datasets/refined/<名字>/train     # 可选：写 train_starts.npz
+python -m scripts.bench.finetune pi05 datasets/refined/<名字>/train --dry-run      # 只打印步数安排和命令
+python -m scripts.bench.finetune pi05 datasets/refined/<名字>/train --smoke        # 200 步，只存推理权重
+python -m scripts.bench.finetune lawam datasets/refined/<名字>/train --sample-indices datasets/refined/<名字>/train_starts.npz
+python -m scripts.bench.serve weights/finetuned/pi05/<时间>/run/checkpoints/last/pretrained_model
+python -m scripts.bench.run_policy --arm mock --task "指令文字"  # 需要已启动的服务；模拟臂没有相机，三路画面是黑图
+```
+
+显卡数是 `run.gpus`；换显卡数或每卡批量时，`global_batch` 要是两者乘积的整数倍。检查：`python -m pytest tests/test_bench.py`。
+
+## 已经验证的
+
+2026-12-12，本机：
+
+- 基座权重和分词器下载完成（`weights/pi05_base` 14 GB、`weights/lawam_libero` 6.7 GB、Qwen3-VL 在下载缓存里）；
+  分词器由公开的 SentencePiece 模型转换，逐条核对了和 SentencePiece 的编码一致。
+- 两条训练命令用 LeRobot 自己的参数解析器解析通过，各参数落在预期的字段上。
+- 合成录制上导出、挑起点、两个模型的 `--dry-run` 跑通。
+- 检查（不起训练、不用显卡）：步数安排、学习率在最后一步到达下限、两条命令、训练集准入、起点选择和续跑顺序、
+  相对动作存盘再读回、崩溃续跑、契约被 `ModelPolicy` 接受。
+
+这份配方以前的结果（2026-12-05，另一套仿真数据和评测，单张 B200）不是这个仓库现在的代码跑出来的，不在这里引用。
+
+## 没有验证过的
+
+- **这个仓库里还没有跑过一次微调**：训练进程、两张 5090 上每张 8 帧的显存、π0.5 的分词器包装、LaWAM 读两路主视角、
+  服务加载 LoRA checkpoint，都没有实际运行。先用 `--smoke` 跑一次。
+- LaWAM 以前只用一路主视角训练过；两路主视角是按它的配置接口接的。
+- 没有在真实录制上训练过。模型没有在真机上运行过，`run_policy` 只接受 `--arm mock`，接真实相机画面的那部分没有写。
+- 没有评测，所以没有成功率。

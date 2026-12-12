@@ -1,0 +1,58 @@
+# Teleoperation (src.teleop): `leader` is following the leader arm, the rest is Quest 3, the D-R2 controller: position mapping with a speed-adaptive filter,
+# grasp postures on A/B, advance on the left trigger. Values are the ones in use on the station.
+# Robot frame: +X forward, +Y left, +Z up. Read through src.utils.config.load("teleop").
+# Controller decisions per second, Hz. The servo streams at its own rate (config/robot.yaml servo.rate_hz)
+# toward the latest target; one decision solves IK (1.6 ms median, 5.5 ms at the 99th percentile), more
+# than a 200 Hz servo period allows.
+rate_hz: 50
+mapping:
+  scale: 0.8  # Robot metres per metre of controller motion.
+  rotation_scale: 0.6  # Robot rotation per unit of controller rotation.
+  max_linear_speed_m_s: 0.36  # TCP target speed limit, metres/second.
+  max_angular_speed_deg_s: 135.0  # TCP target rotation speed limit, degrees/second.
+  deadband_m: 0.003  # Controller-induced target changes below this are ignored, metres.
+  deadband_deg: 2.0  # Controller-induced target rotations below this are ignored, degrees.
+ik:
+  rotation_weight: 0.5  # Residual weight of one radian of rotation error against one metre.
+  position_tolerance_m: 0.008  # A solution farther than this from the target position is refused, metres.
+  rotation_tolerance_deg: 2.0  # A solution rotated more than this from the target is refused, degrees.
+  max_evaluations: 12  # Solver evaluations per control tick.
+  time_budget_s: 0.015  # One solve stops after this, seconds, and the arm holds.
+  regularization: 0.02  # Residual weight of one radian of joint distance from the current command.
+gripper:
+  open_m: 0.100  # Opening with the trigger released, metres.
+  close_m: 0.0  # Opening with the trigger fully pressed, metres.
+  close_speed_m_s: 0.200  # Closing speed, metres/second; the servo allows no more (config/robot.yaml jog_speed_m_s).
+  open_speed_m_s: 0.200  # Opening speed, metres/second; the same limit.
+  acceleration_m_s2: 1.440  # Gripper target acceleration, metres/second².
+  fine_close_speed_m_s: 0.025  # Closing speed below fine_below_m unless the trigger is fully pressed.
+  fine_below_m: 0.025  # Opening below which closing slows down, metres.
+  trigger_threshold: 0.5  # Trigger travel that counts as pressed for the advance and the closed flag.
+grasp:
+  adjustment_m: 0.06  # A posture change may move the TCP at most this far, metres.
+  advance_speed_m_s: 0.040  # Left-trigger advance along the gripper approach axis, metres/second.
+home:
+  joints_deg: [0.0, 62.512, -66.452, 83.0, 0.0, 0.0]  # Pose reached by left Y; gripper pointing down.
+  max_joint_speed_deg_s: 40.0  # Homing speed, degrees/second.
+  reached_tolerance_deg: 2.0  # Homing ends when every measured joint is this close, degrees.
+headset:
+  host: 10.42.0.1  # Address of the headset hotspot interface the page listens on.
+  timeout_s: 0.15  # Controller data older than this holds the arm, seconds.
+  tls_directory: ~/.cache/socialarm/vr_tls  # Self-signed certificate and key of the headset page.
+leader:
+  # The offset between the two arms' encoders (src.teleop.leader); it is measured again when an arm is moved.
+  alignment: config/calibration/leader_alignment.json
+  # The follower is aligned once every joint is this close to the leader's, degrees.
+  align_tolerance_deg: 2.0
+  # Leader feedback older than this ends the following and the arm holds, seconds.
+  timeout_s: 0.15
+  # Time constant of the low-pass filter on the leader's pose, seconds; 0 follows the pose itself. This value and
+  # velocity_gain 0 are the "smooth" following of the program the station's data was collected with: 11 of the 12
+  # recordings of 2026-12-03 with motion used it, and replaying them gives the same commands. They are about 135 ms
+  # behind the hand.
+  smoothing_s: 0.1225
+  # Share of the leader's (smoothed) speed the command keeps up with, 0 to 1. 0 brakes toward every pose as if the hand
+  # stopped there, which lags a moving hand. Without smoothing, offline on 12 recordings of 2026-12-03, the command was
+  # behind the hand by at most 4.7 degrees for 99 % of the time at 0, 1.5 at 0.5 and 1.7 at 1. The higher, the farther
+  # a hand that stops dead is overshot (at 120 degrees/second at most 10 degrees); not yet tried on the arm.
+  velocity_gain: 0.0

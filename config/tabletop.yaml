@@ -1,0 +1,12 @@
+# Station tabletop, the one source of the desk for the arm's collision check; read through
+# src.utils.tabletop.bounds. Measure it again after the desk or the
+# arm's base was moved.
+# User survey, 2026-11-07; unchanged desk/base/cameras since the November 5 recordings.
+# Base frame: +X toward the person/front edge, +Y toward photo-right, +Z up.
+width_m: 1.49  # Long side, along base Y.
+depth_m: 0.745  # Short side, along base X.
+height_m: 0.745  # Floor to upper tabletop surface.
+thickness_m: 0.03  # Tabletop slab thickness.
+axis_to_right_m: 0.325  # First rotation axis to the photo-right short edge.
+axis_to_rear_m: 0.055  # First rotation axis to the rear long edge.
+spacer_m: 0.005  # Mounting plate: table surface to the robot mounting plane (base Z=0).

@@ -1,0 +1,5 @@
+# Listening TCP ports of the workstation, each stated once. Loopback unless the reader says otherwise.
+station_page: 5001  # webpage.station.app
+recorder: 5007  # scripts.data_collection.recorder; applications use data_collection.client
+policy_server: 8000  # scripts.bench.serve; default of its clients
+quest_page: 8443  # src.teleop.vr_server: the headset page, on the headset hotspot interface only

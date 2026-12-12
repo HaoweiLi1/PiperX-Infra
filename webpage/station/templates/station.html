@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PiPER X · Workstation</title><link rel="stylesheet" href="/static/station.css"></head>
+<body><header><div class="brand"><h1>PiPER X</h1><small>Workstation · cameras, calibration, recording</small></div>
+<span id="arm-link" class="link-pill" role="status">Checking…</span>
+<span id="gripper-opening" class="link-pill" role="status" title="Measured gripper opening">Gripper · no feedback</span>
+</header>
+<main>
+<div class="column"><section class="viewer"><div class="viewbar">
+<strong id="calibration-title">Calibration</strong>
+<span id="feedback" class="hint" role="status"></span></div>
+<div id="calibration-view" class="stage" hidden>
+<canvas id="calibration-canvas" width="640" height="480" aria-label="Calibration preview with the detected board corners"></canvas>
+</div>
+<p id="calibration-frame-status" role="status"></p>
+</section></div>
+
+<aside>
+<div id="recording-panel" class="task-status" role="group" aria-label="Episode recording">
+<div class="recording-controls"><input id="recording-label" type="text" maxlength="80" placeholder="Task of the episode" aria-label="Task of the episode"><button id="recording-toggle" type="button" title="Start or stop an episode recording">Record</button></div>
+<p id="recording-status" class="hint" role="status"></p>
+<p id="recording-config" class="hint"></p>
+</div>
+
+<div id="calibration-panel" role="group" aria-label="Calibration">
+<p id="calibration-error" role="alert"></p>
+<div class="calibration-fields"><label>Camera<select id="calibration-camera"></select></label></div>
+<p id="calibration-guide" class="hint"></p>
+<div class="calibration-actions">
+<button id="calibration-start" type="button">Start</button>
+<div id="calibration-controls" hidden>
+<button id="calibration-capture" type="button">Record pose</button>
+<button id="calibration-undo" type="button">Undo</button>
+<button id="calibration-solve" type="button">Solve</button><button id="calibration-apply" type="button" disabled>Apply</button><button id="calibration-end" type="button">End</button>
+</div></div>
+<p id="calibration-next" class="calibration-next" role="status"></p>
+<p id="calibration-status" role="status"></p>
+</div>
+</aside>
+<section id="live-cameras" aria-label="Recorded camera views">
+<h2>Recorded views</h2>
+<div class="camera-grid">
+{% for view, camera in views.items() %}<figure data-camera="{{ camera }}"><figcaption><strong>{{ view }}</strong> · {{ camera }} · <span class="hint" role="status">Waiting for camera…</span></figcaption>
+<div class="camera-picture"><img alt="{{ view }} view" hidden></div></figure>
+{% endfor %}</div>
+</section>
+</main>
+<script src="/static/station.js"></script><script src="/static/calibration.js"></script><script src="/static/recording.js"></script><script src="/static/cameras.js"></script></body></html>

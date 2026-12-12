@@ -1,0 +1,99 @@
+# The station's three cameras, all Orbbec on one computer: one entry per camera under `cameras`, whose key is the
+# camera's name everywhere. Each has one capture process (src.camera.camera_worker, unit socialarm-camera-<name>),
+# which opens the colour stream of the device with `device_serial` through Orbbec SDK v1.10.37 and writes `cache`;
+# every other program reads the caches. Depth is not captured. Intrinsics come from the devices' factory colour
+# parameters.
+# Edit the stream settings by hand. `calibration` is the only program-written setting: the station page writes it
+# when the operator applies a hand-eye calibration; null means not calibrated.
+cameras:
+  fixed_gemini335l:
+    camera_id: fixed_gemini335l
+    # Shared-memory frame cache written by this camera's worker and read by every consumer.
+    cache: /dev/shm/socialarm_camera_fixed_gemini335l
+    device_pid: 2052
+    # The serial tells this camera from the other Gemini, which has the same USB PID.
+    device_serial: REPLACE_CAMERA_1
+    mount: fixed
+    width: 1280
+    height: 800
+    fps: 30
+    rotation_deg: 0
+    sdk_path: null
+    color_controls:
+      auto_exposure: true
+      white_balance: 5300
+      brightness: 1
+    calibration: null
+  dabai:
+    camera_id: dabai
+    # Shared-memory frame cache written by this camera's worker and read by every consumer.
+    cache: /dev/shm/socialarm_camera_dabai
+    device_pid: 1623
+    device_serial: REPLACE_CAMERA_2
+    mount: wrist
+    width: 640
+    height: 480
+    fps: 30
+    # Display rotation; frame_payload converts the intrinsics with it.
+    rotation_deg: 180
+    sdk_path: null
+    calibration: null
+
+  # The second fixed view. On a USB 2 link it delivered about 11 fps at 640x480 and later left the bus; 30 fps
+  # needs USB 3 (docs/MEASUREMENTS.md).
+  alternate_gemini335l:
+    camera_id: alternate_gemini335l
+    # Shared-memory frame cache written by this camera's worker and read by every consumer.
+    cache: /dev/shm/socialarm_camera_alternate_gemini335l
+    device_pid: 2052
+    device_serial: REPLACE_CAMERA_3
+    mount: fixed
+    width: 1280
+    height: 800
+    fps: 30
+    rotation_deg: 0
+    sdk_path: null
+    color_controls:
+      auto_exposure: true
+    calibration: null
+
+capture:
+  # A frame older than this is stale: a worker does not publish it and a reader refuses it. Seconds.
+  max_frame_age_s: 0.5
+  # A worker reopens its camera after this long without a published picture. Seconds.
+  frame_timeout_s: 3.0
+  # A worker exits after this many successive opens that publish nothing; its unit then starts it again.
+  max_failed_opens: 3
+  # Pause before a worker reopens its camera. Seconds.
+  reopen_delay_s: 1.0
+# Hand-eye calibration sessions of the station page (src/camera/calibration.py).
+calibration_session:
+  # Arm poses used for the fit, and poses recorded after them that only check it.
+  training_poses: 12
+  holdout_poses: 4
+  # Smallest second singular value of the fitted poses' rotation vectors, radians: the arm must turn about at least two
+  # axes.
+  min_rotation_rad: 0.5
+  # A sample needs the arm still for this long, seconds: joints within this, degrees, and the gripper
+  # within this, metres.
+  still_duration_s: 0.5
+  still_joint_deg: 0.1
+  still_gripper_m: 0.001
+  # A sample is given up when no settled picture came within this, seconds; meanwhile the arm's feedback is read
+  # every poll_s and the board is looked for every detect_interval_s, seconds.
+  sample_wait_s: 9.0
+  poll_s: 0.02
+  detect_interval_s: 0.5
+  # Reference of a good calibration: largest error of a board corner in the checking poses, metres. Reported with the
+  # result; the operator decides whether to apply it.
+  reference_point_error_m: 0.005
+
+# The printed board of the calibration, config/calibration/charuco_board_A4.pdf (written by src.camera.board); lengths in
+# metres. It is small so that it stays rigid on the gripper. In simulated pictures the fixed camera recognizes it in 9 of
+# 10 cases up to 0.55 m, so show it from closer than that.
+board:
+  squares_x: 4
+  squares_y: 3
+  square_m: 0.022
+  marker_m: 0.016
+  dictionary: DICT_4X4_50

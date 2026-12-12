@@ -1,0 +1,37 @@
+# Environments, caches and secrets.
+.venv*/
+/.conda*/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.vscode/
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*token*.json
+MUJOCO_LOG.TXT
+**/build/
+
+# Run outputs and runtime state stay local; datasets and weights are links to the data drive (AGENTS.md).
+/logs
+/datasets
+/weights
+
+# Weights belong on the data drive.
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+
+# Upstream checkouts restored by install/ (the arm model, arm SDK and camera SDK are tracked).
+/external/*
+!/external/sources.json
+!/external/README.md
+!/external/agx_arm_urdf/
+!/external/pyAgxArm/
+!/external/OrbbecSDK/

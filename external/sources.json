@@ -1,0 +1,41 @@
+{
+  "piper_x": {
+    "url": "https://github.com/agilexrobotics/agx_arm_urdf.git",
+    "revision": "f6642ce0d7872c686f29c99e9e10cd23d1d49313",
+    "path": "external/agx_arm_urdf/piper_x"
+  },
+  "pyagxarm": {
+    "url": "https://github.com/agilexrobotics/pyAgxArm.git",
+    "version": "1.0.0",
+    "revision": "not recorded when the source was added",
+    "license": "LGPL-3.0-only",
+    "path": "external/pyAgxArm"
+  },
+  "orbbec_sdk": {
+    "url": "https://github.com/orbbec/OrbbecSDK",
+    "version": "1.10.37 (x64, arm64)",
+    "revision": "not recorded; binaries and headers as shipped in OrbbecSDK_ROS2 (legacy)",
+    "license": "external/OrbbecSDK/LICENSE and NOTICE",
+    "path": "external/OrbbecSDK"
+  },
+  "openpi": {
+    "url": "https://github.com/Physical-Intelligence/openpi.git",
+    "revision": "215abfb217dbac7d5f1273282331b9b1866c0479",
+    "license": "Apache-2.0; model components also include LICENSE_GEMMA.txt",
+    "path": "external/openpi",
+    "install": "git",
+    "purpose": "client package only (external/openpi/packages/openpi-client): the WebSocket transport of src.policy.client and src.bench.server"
+  },
+  "lerobot": {
+    "url": "https://github.com/huggingface/lerobot.git",
+    "revision": "8a125584153240d7511dddfbda440bbee56b134a",
+    "version": "0.6.2",
+    "path": "external/lerobot",
+    "install": "git",
+    "patches": [
+      "install/patches/lerobot-lawam-stop-on-oom.patch",
+      "install/patches/lerobot-pi05-initial-dtype.patch"
+    ],
+    "purpose": "dataset format v3.0 (recording, export), the pi0.5 and LaWAM policies, their trainer and processors; installed editable without its declared dependencies"
+  }
+}

@@ -1,0 +1,184 @@
+# src：底层
+
+## 作用
+
+`scripts/`、`tests/`、`webpage/` 都引用这里，这里不引用它们。这份说明讲底层：三层架构里的运控（`robot/`）和 policy 层（`robot/arm.py` 的接口、`teleop/`、`policy/`），以及相机和公用工具，总图见根 README。两个应用的库各有说明：[data_collection](../data_collection/README.md)、[bench](../bench/README.md)；底层不引用它们。引用任何模块都不会启动设备、进程、线程或界面。只有 `robot/` 接触 CAN，
+机械臂和夹爪的每一条指令都从它发出。
+
+| 路径 | 内容 |
+| --- | --- |
+| `robot/` | 机械臂：`arm.py` 接口约定（`Policy`、`Action`、`Arm`）和模拟机械臂；`motion.py` 打开机械臂（`open_arm`）并执行规划好的运动；`planner.py` 规划步骤运动；`control.py` 控制进程和让 policy 控制机械臂的 `follow`；`servo.py` 限速、保持和记录；`collision.py` 碰撞检查，`model.py` 它用的机械臂 MuJoCo 模型（由官方 URDF 生成）；`ik.py` 正逆解；`agx_arm.py` 经 SDK 接 CAN；`telemetry.py` 给录制的每拍记录；`dual_feedback.py` 被动读两条臂的反馈；`can_link.py` CAN 接口状态和独占；`arm_check.py` 上真机用的测量 |
+| `teleop/` | 主臂和 quest3，各是一个 `Policy`：`leader.py` 主臂跟随（对齐补偿、平滑、限位处停）；`quest.py`、`controller.py`、`mapping.py`、`grasp_assist.py` 是 quest3 的 D-R2 控制器，`vr_server.py` 头显页面服务 |
+| `policy/` | 模型接到机械臂的那一层：`client.py` 策略服务客户端；`model.py` 的 `ModelPolicy` 把服务的应答变成 `Action`，并定义服务协议 `socialarm-policy` |
+| `camera/` | `camera_worker.py` 每台相机的唯一采集进程；`camera.py` 彩色画面采集（`ColorCamera`）和共享帧缓存；`cameras.py` 给页面提供相机画面；`calibration.py` 手眼标定，`board.py` 标定板的识别和打印 |
+| `utils/` | `config.py` 读配置；`paths.py` 路径；`recording.py` 给输出目录命名；`geometry.py` 变换；`robot_model.py` 关节名、限位和标定模型；`tabletop.py` 桌面测量；`jsonio.py`；`dataset.py` 数据集和策略观测共用的视角和字段 |
+
+站点页在 `webpage/station/`（[说明](../webpage/README.md)）。
+
+## 接口
+
+**接口约定 `robot/arm.py`。**
+
+- `Arm`：`read()` 返回 `ArmState`（关节、夹爪开度、接收时刻，可带速度、力矩和故障），`send(关节, 开度, 力)` 发一条指令。
+  真机是 `AgxArm`，模拟是 `MockArm`。
+- `Policy`：`period_s` 和 `act(state, now_s)`。主臂 `LeaderArm`、quest3 `QuestPolicy`、模型 `ModelPolicy` 都是它。
+- `Action`：一个或一串路点。第 i 个在 `start_s + i * period_s` 到期，中间插值，最后一个到期后再过 `valid_s` 就用完，机械臂停住。
+  关节或夹爪为 `None` 表示不动。`velocity_rad_s` 是单个路点自身的速度：有它时指令跟着走，没有时按“要停在这里”减速。
+  `planned` 是规划并检查过的路径，逐点照走，Stop 沿它刹停；`freeze` 先停在原地；
+  `details` 随指令入档。单个路点用 `waypoint(...)` 建。整段动作在发出前和进入 servo 时用 `check_action` 校验。
+
+**打开机械臂。** 所有程序都用 `src.robot.motion.open_arm(source, backend, start_rad, opening_m)`：
+`real` 占用 `config/robot.yaml` `can.arm`，`sim` 是从 `start_rad` 开始的模拟机械臂；两者都把每拍指令
+发布给录制服务。返回的 `ArmMotion`：
+
+- `src.robot.control.follow(arm, policy, leave)` 让 policy 控制它。
+- `arm.planner` 规划，`arm.execute` 把路径作为一个 `planned` 动作发出并等它走完；`arm.move_joints(goal, profile, interrupted)`
+  从实测位置规划并走到一个关节位姿（主从示教开始前的对齐、模型开始前回 ready）。
+
+**servo。** `robot/servo.py` 按 `config/robot.yaml` `servo.rate_hz` 的固定频率发关节目标。
+它跟随当前的 `Action`，新的顶掉旧的；每条发出的指令连同动作的来源（`teleop`、`policy`、`program`、`check`；`program` 是按步骤规划运动的程序，`check` 是上机测量 `arm_check`）、目标、实测值
+交给调用方给的记录函数。指令受 `limits` 的关节速度和加速度约束，到静止的目标点刚好停住，对移动的目标按它的速度跟随。下面任一情况都刹停并保持位姿和夹持，同时继续发送
+保持指令：没有动作、动作用完、反馈过期（`protection.feedback_max_age_s`）、操作员 Stop、关节驱动器或夹爪报故障
+（记为故障，夹爪指令不变，Resume 时故障仍在就再次停下）、指令与实测偏差超过
+`protection.tracking_tolerance_deg`（记为故障，指令当拍退回实测位置，不再顶着挡住它的东西；Resume 之后从实测位置重新开始；
+规划运动、遥操和模型都按这一条判）。`freeze` 让指令当拍停在原地，
+遥操松开握键时用。所有控制循环和决策循环都用 `Pacer` 定时：某一拍迟到时下一周期从当前时刻算起，漏掉的拍不补发。退出时刹停、停止发送、电机保持使能；
+下一个程序从实测关节和实测夹爪开度开始，不沿用上一个程序的任何东西。
+一个 CAN 接口同一时刻只有一个写者：`claim_can` 是本仓库程序之间的文件锁；`can_link.require_exclusive` 读内核的
+CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这个接口上（包括空闲、不发帧的程序）就拒绝，
+`AgxArm` 在连接之前调用它。单位：关节弧度、弧度每秒，夹爪开度米、力牛顿，
+主机单调时钟的秒。
+
+- `robot/agx_arm.py`：真机，经厂商 SDK `pyAgxArm`。启动时占用 CAN 接口、要求机械臂在 CAN 控制模式并有新鲜反馈、
+  在实测位姿使能、设为 MOVE J 模式和 `driver.speed_percent` 的固件速度；退出不下使能、不松夹爪。
+  反馈带上关节驱动器的故障位（欠压、电机或驱动器过温、过流、驱动错误、碰撞保护、堵转、驱动器失能）和夹爪的故障位
+  （欠压、过温、过流、驱动错误；传感器和回零位不算）。
+- `robot/arm.py` 的 `MockArm`：不接 CAN 的模拟机械臂，实测关节按一阶滞后跟随指令。
+- `robot/arm_check.py`：上真机用的测量（目标来源 `check`）。`hold` 在实测位姿使能并只发这个位姿，
+  报告周期、反馈间隔和指令与实测的最大偏差，`--abort` 不走退出流程直接结束进程，用来观察程序异常退出后机械臂
+  的表现；`step` 让一个关节慢速走出去再回来，报告滞后（指令对齐实测的最佳时移）、最大跟踪偏差和停稳时间。
+  报告和每拍记录写到 `logs/arm_check/<MMDD_HHMM>/`。真机要加 `--confirm-clear`。
+- `robot/ik.py`：标定后的 TCP 模型（URDF 加 `pose_calibration` 的关节原点修正和 `tcp_offset`）的正解、
+  6×6 雅可比和带限位的逆解；`Chain.station()` 与 `utils.robot_model.tcp_kinematics` 是同一个模型。
+- `robot/telemetry.py`：把每拍的记录写成一个原子文件（最近一秒的全部记录），录制服务每条只取一次。
+- `robot/collision.py`：在标定后的 MuJoCo 机械臂和夹爪模型上检查一个位姿是否撞到测绘的桌面或机械臂自身。
+  servo 不走会让接触更深的那一步，所以总能退出来；
+  `protection.collision_tolerance_m` 以内的接触不算碰撞（`table` 是碰桌面，`self` 是机械臂和夹爪之间），两个指尖互相接触（夹爪闭合）也不算。
+  程序用 `servo.watch_collisions(...)` 打开检查。
+- `robot/control.py`：一个机械臂的控制进程（`python -m src.robot.control`，由 `ArmLink.start` 启动），只加载 servo、
+  碰撞模型和机械臂 SDK，所以程序里的规划不会拖慢控制周期（同一进程时规划占住 GIL，真机上出现过 109 ms 的周期）。
+  `ArmLink` 是程序这一侧：启动控制进程、发命令、保留最新一拍的记录。程序经一条
+  管道发命令（动作、Stop、Resume、离开）。移动机械臂只有一条命令 `act`：规划好的动作和只动夹爪的动作有应答，
+  其余不应答，所以程序卡住时机械臂停下而不是控制周期变长；规划好的动作走的时候拒绝别的动作。
+  夹爪报未使能时拒绝夹爪命令。每拍的记录经另一条管道送回，收发各用一个线程，控制循环从不等程序。Stop 让正在走的路径沿
+  自身的采样点以 servo 的保持减速度刹停：和直接丢掉路径一样快停下，但不离开检查过的路径（仿真里丢掉路径会偏离
+  3 到 5 mm），夹爪保持当前指令。程序结束（包括被杀掉）时命令管道关闭，控制进程同样沿路径刹停再退出；
+  控制进程忽略 SIGINT 和 SIGTERM，由程序决定何时离开。录制用的每拍记录（`robot/telemetry.py`）由控制进程写。
+- `robot/dual_feedback.py`：被动读从臂和主臂的关节、速度、电流推算力矩和夹爪（`can.arm`、`can.leader`），不发指令；
+  录制用两臂一起的状态，主从示教只读主臂。主臂没有夹爪时发全零的夹爪帧，这时不给开度。
+- `robot/planner.py`：`Planner` 只规划，不需要机械臂。`plan` 把 `PTP`（关节空间直达
+  逆解）和 `LIN`（TCP 直线）步骤规划成关节路径；路径先过
+  碰撞检查（桌面、自身），再用 TOPP-RA 在 `limits` 乘以步骤档位的范围内定时，按 servo 频率采样。
+  一批步骤里，带过渡半径（`blend_radius_m`，不超过 `limits.max_blend_radius_m`）的步骤不在目标点停下：TCP 进入
+  目标点的半径后下一步就开始，两段运动叠加，机械臂在半径以内经过目标点；重叠部分仍在站点限位以内
+  （取两步档位中较大的一档：关节速度和加速度，两段都是直线时还有 TCP 限位），并重新过碰撞检查。拐角处
+  叠加超出加速度限位时，这两步改用略低的加速度定时（不低于档位的 75%）；仍放不下的（例如在目标点掉头）
+  照旧停稳。半径为 0 的步骤和每批的最后一步都停稳。
+- `robot/motion.py`：`ArmMotion`（在 `ArmLink` 上加执行）。`execute` 把采样点交给控制进程，每拍下发一个，走的就是检查过的路径；起点必须等于 servo 保持的指令，开始和到位都用
+  实测关节核对（`servo.position_tolerance_deg`；开始时的容差可以由调用方给）。实测离起点
+  超过开始容差时控制进程拒绝这次运动，程序收到 `StartDrifted`，可以从实测关节重新接续。超出 URDF 关节限位的计划（包括起点已在限位外）在规划时就拒绝。控制循环里某一拍出错或控制进程退出时，机械臂保持最后的指令，`status` 报告原因
+  并且不再新鲜，之后的运动和 Resume 都拒绝。`stop` 沿路径刹停并保持夹爪，
+  被打断的 `execute` 等指令静止后才返回；`resume` 清除故障并从实测关节接续；`status` 给出当前保持的指令（下一次
+  规划的起点）和实测值。只动夹爪就发一个关节为 `None` 的 `Action`。位姿是 `base_link` 下的米和 xyzw 四元数。
+
+**Stop。** Stop 保持夹爪，并让正在走的路径沿检查过的采样点刹停。“轨迹走完”“接触估计”“人已确认接收”是
+三件分开的事实。
+
+**限值和档位。** 都写在 `config/robot.yaml`，代码里没有第二份。
+
+- `limits`：关节速度和加速度、夹爪力，对所有 policy 相同；`protection`：偏差停止和碰撞容差；另有规划直线用的 TCP 速度、加速度和转动速度，
+  以及过渡半径上限 `max_blend_radius_m`。改动需要真机的跟踪证据。
+- 档位 `motion.profiles`：`joint` 和 `tcp` 各是 `[速度比例, 加速度比例]`，都在 (0, 1]。每个步骤同时受两者约束的
+  只有直线和路径，PTP 只取 `joint`。有 `free`（夹爪空、附近无物）和 `object`（持物、靠近物体、接触物体或人）两档。
+  比例是调节值，可按要求修改；代码里没有针对某一档的规则。
+
+**标定模型。** `robot.yaml` `pose_calibration` 是编码器到模型的关节原点修正：有效关节角等于
+编码器读数加修正，只用在模型里（MuJoCo、IK、FK），从不加到下发的目标上；厂商 URDF 不改。
+现在用的是 2026-11-17 操作员示教水平 Reset 得到的映射（[测量记录](../docs/MEASUREMENTS.md)），
+READY 和实时指令都用它。
+录制的数据集存编码器读数，不存标定：换标定不改已录的数据。
+`src.utils.robot_model` 提供 `JOINTS`、`joint_position_limits()` 和标定后的 TCP 运动学 `tcp_kinematics()`。
+
+**相机。**
+
+- 三台相机（两台 Gemini 335L 和腕部 DaBai，都是 Orbbec）接在同一台电脑上：`camera.yaml` `cameras` 里一项，对应一个采集进程（`camera_worker.py`）。
+  它只打开 `device_serial` 指的设备的彩色流（不采深度），持有独占锁 `logs/runtime/camera_<id>.lock`，把画面写进共享内存缓存
+  （`cameras.<id>.cache`）。录制、页面等任意多个进程同时读缓存，从不打开设备。
+- 设备断开或不出帧时，缓存里写明原因，进程重新打开设备；连续 `capture.max_failed_opens` 次打开都没有一帧就退出，
+  由 systemd 再启动。各相机互不影响。
+- 帧龄超过 `capture.max_frame_age_s` 的帧不发布也不读取，超过 `capture.frame_timeout_s` 没有新帧算断开。
+  每帧带主机时间戳和设备时间戳，内参是设备出厂的彩色内参。
+- 页面画面：`src.camera.cameras.install_camera_routes` 提供 `GET /camera/<camera>/frame`，相机名就是 `camera.yaml` 里的键，
+  返回 JPEG 和帧龄秒数。
+- 标定只有一种：手眼标定（`calibration.py`），三台相机都用它，在站点页操作，程序不动机械臂。
+  - 标定板是一张小 ChArUco 板（`camera.yaml` `board`，4×3 格，88×66 mm）。打印 `config/calibration/charuco_board_A4.pdf`，
+    按 100% 比例，量一下页上的 100 mm 线，剪下来贴在硬板上。改了 `board` 后用 `python -m src.camera.board` 重新生成。
+  - 固定相机：板牢固地装在夹爪上，不能滑动，离相机 0.3 到 0.55 m。腕部相机：板平放在桌上不动。
+  - 人把机械臂拖到不同姿态，每个姿态松手后记录一次：前 12 个用来解，后 4 个只用来检验。每次记录是一张静止画面和同一时刻的
+    编码器角。检验姿态上板角点的最大误差不超过 5 mm 算通过，由操作员决定是否应用；应用只改 `config/camera.yaml` 里该相机的
+    `calibration` 块，各程序启动时读取它。
+  - 同一批采样还检查关节零位：结果里的 `joint_check` 是 J2 到 J5 各要再加多少度才最吻合。J1 的误差和相机转了分不开，
+    J6 的误差和板贴歪了分不开。关节零位不对时不要应用相机结果：先把 `robot.yaml` `pose_calibration` 的偏置加上这个数，再用
+    `python -m src.camera.calibration logs/calibration/<相机>/<会话> [--apply]` 重解同一批采样，不用重拍。固定相机的采样
+    定关节更准，腕部相机的 J2 定得差。
+  - 变换记作 `T_parent_child`（子坐标到父坐标），单位米，固定相机的父坐标系是 `base_link`，腕部相机是 `link6`。
+    会话目录在 `logs/calibration/<相机>/<会话>/`；要留的会话存到 `datasets/original/calibration/`。
+- 三台同时采彩色加深度时至少需要 128 MB 的 USBFS 缓冲；只采彩色需要多少没有测过。工位电脑在开机参数里设 `usbcore.usbfs_memory_mb=256`（本机是默认的 16 MB，没有接相机）。
+
+
+**配置和路径。** `src.utils.config.load(name)` 读 `config/<name>.yaml`，结果有缓存，当只读用。参数都在
+`config/` 顶层，每个键带单位注释。`config/tabletop.yaml` 是实测的桌面，碰撞模型读它（`src.utils.tabletop`）。路径取自 `src.utils.paths`：
+`REPO_ROOT`、`CONFIG_DIR`、`LOGS_DIR`（运行输出，`RUNTIME_DIR` 在其下）、`DATASETS_DIR` 下的 `ORIGINAL_DIR`（录制）和
+`REFINED_DIR`（导出和处理后的数据）、`WEIGHTS_DIR`（权重，其下 `HF_HOME` 是下载缓存，`FINETUNED_DIR` 是微调结果）。
+`src.utils.recording.record_path` 生成 `MMDD_HHMM` 命名的新目录或文件。`utils/` 只依赖标准库、NumPy 和 PyYAML。
+
+## 怎么运行
+
+在仓库根目录、Conda 环境 `socialarm` 下运行。`scripts/station.sh` 把每个部件作为 systemd 用户单元启动，
+它本身不让机械臂运动；启动、停止服务和真机操作都需要负责人授权。
+
+```bash
+scripts/station.sh start                   # 整个站点：相机、录制服务、站点页
+scripts/station.sh start cameras           # 每台相机一个 socialarm-camera-<id>
+scripts/station.sh start recorder|page     # socialarm-recorder、socialarm-page
+scripts/station.sh stop [cameras|recorder|page] | status   # stop 不带部件名则全部停止
+# 诊断和工具
+python -m src.robot.arm_check hold|step --arm mock|real [--joint N]   # 保持位姿、单关节测滞后
+python -m src.robot.can_link [--exclusive]     # CAN 接口是否可用、有没有别的程序占用
+```
+
+- 机械臂不是站点的部件：让它运动的程序（采集 `scripts.data_collection.collect`）自己驱动它。录制要三台相机、
+  录制服务和 servo 发布的记录（`socialarm-servo`）；相机标定也用这份记录里的关节角。
+
+检查：`python -m pytest tests/test_infra.py -k "<关键词>"`，修改时只跑相关的关键词。
+
+## 没有验证过的
+
+本机没有机械臂和相机。真机上的测量是 2026-11-20 到 12-03 做的，记录和数字在
+[docs/MEASUREMENTS.md](../docs/MEASUREMENTS.md)；那之后改过的部分都只在模拟机械臂上跑过：
+
+- 2026-12-03 的统一限值（170 度/秒、720 度/秒²、偏差停止 30 度、夹爪力 5 N、固件速度 100%）。
+- 经控制进程的主从示教和 quest3 遥操；MOVE J 下的手感；夹爪设 5 N 时真实的力。
+- 规划运动的 Stop 按 720 度/秒² 刹停，持物时会不会滑脱；`free` 和 `object` 两档带实物的验收。
+- 手眼标定没有用真实相机和机械臂做过（模拟结果见测量记录）。
+- 只开彩色流的采集没有在任何一台相机上跑过；不开深度对齐时 SDK 给的彩色内参是否对应所开的分辨率也没有验证（尺寸不符时采集进程拒绝启动）；三台相机同时采集加录制的 USB 带宽、掉帧和 CPU 占用；第二台 Gemini 335L 要接 USB 3 才能跑满 30 帧。
+
+已知的问题和没定的事：
+
+- **桌面碰撞容差是 50 mm，保护很弱。** 原因是 J4 零位修正（`robot.yaml` `pose_calibration`）差约 10 度，模型里的指尖比真实位置低
+  约 3 cm。修正值还没有改，它同时决定 READY 和桌面坐标，要先在真机上重测：用固定相机做一次手眼标定，按 `joint_check` 改
+  修正值，用同一批采样重解；之后量手指长度，容差收回 5 mm，重做腕部相机标定。`tests/test_infra.py` 里按 5 mm 写的两条检查
+  用自己的 5 mm 设置运行。
+- 固定相机在 2026-11-16 标定之后很可能动过，要重新标定。
+- TCP 限位是否也应该约束 PTP 运动，还没有决定；现在 PTP 只受关节限位约束。
+- 是否给控制进程实时优先级（需要 sudo 配置用户的实时优先级上限），还没有决定。
