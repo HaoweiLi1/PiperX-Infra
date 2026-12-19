@@ -19,8 +19,8 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Callable, cast
 
 import cv2
@@ -30,6 +30,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from src.camera.board import Board, observe_board
+from src.camera.camera import rotate_180
 from src.robot.ik import Chain
 from src.utils.config import load
 from src.utils.paths import LOGS_DIR, REPO_ROOT, atomic_write_json, record_path
@@ -55,26 +56,12 @@ WRIST_STARTS_DEG = ((0, -10, 10), (-15, -5, 5, 15))
 MAX_WRONG_RMS_PX = 5.0
 
 
-def rigid_transform(value) -> np.ndarray:
-    """Return value as a float 4x4 matrix after checking that it is a finite rigid transform."""
-    matrix = np.asarray(value, dtype=float)
-    if (
-        matrix.shape != (4, 4)
-        or not np.isfinite(matrix).all()
-        or not np.allclose(matrix[3], [0, 0, 0, 1], atol=1e-7)
-        or not np.allclose(matrix[:3, :3].T @ matrix[:3, :3], np.eye(3), atol=1e-5)
-        or not np.isclose(np.linalg.det(matrix[:3, :3]), 1.0, atol=1e-5)
-    ):
-        raise ValueError("Expected a finite rigid 4x4 transform in metres")
-    return matrix
-
-
 def homogeneous(rotation, translation) -> np.ndarray:
     """Return the rigid 4x4 transform of a 3x3 rotation and a translation vector."""
     matrix = np.eye(4)
     matrix[:3, :3] = rotation
     matrix[:3, 3] = np.asarray(translation).reshape(3)
-    return rigid_transform(matrix)
+    return matrix
 
 
 class CalibrationDumper(yaml.SafeDumper):
@@ -115,56 +102,55 @@ class HandEye:
         base_link6 = self.chain.fk(np.asarray(joints_rad, float) + correction_rad) @ self.link6_tcp_inverse
         return base_link6 if self.fixed else np.linalg.inv(base_link6)
 
-    def board_points(self, samples, camera, board, correction_rad) -> list[np.ndarray]:
-        """Return the seen corners of every sample in camera coordinates, metres."""
-        camera_inverse, points = np.linalg.inv(camera), []
-        for sample in samples:
-            pose = camera_inverse @ self.arm(sample["joint_positions_rad"], correction_rad) @ board
-            points.append(self.board.points[sample["ids"]] @ pose[:3, :3].T + pose[:3, 3])
-        return points
+    def observations(self, samples):
+        """Keep the same per-picture corner order for fitting and held-out errors."""
+        return [self.board.points[s["ids"]] for s in samples], np.concatenate([s["corners"] for s in samples])
 
-    def pixel_errors(self, samples, camera, board, correction_rad) -> list[np.ndarray]:
-        """Return predicted minus seen corner pixels of every sample (N x 2)."""
-        return [cv2.projectPoints(points, np.zeros(3), np.zeros(3), self.k, self.distortion)[0].reshape(-1, 2)
-                - np.asarray(sample["corners"], float)
-                for sample, points in zip(samples, self.board_points(samples, camera, board, correction_rad))]
+    def reprojection(self, arms, points, corners, camera, board):
+        """Project all visible corners together, preserving their sample order and depths."""
+        poses = np.linalg.inv(camera) @ arms @ board
+        xyz = np.concatenate([p @ pose[:3, :3].T + pose[:3, 3] for p, pose in zip(points, poses)])
+        pixels = cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), self.k, self.distortion)[0]
+        return pixels.reshape(-1, 2) - corners, xyz[:, 2]
 
-    def start(self, samples, correction_rad) -> list[tuple[np.ndarray, np.ndarray]]:
-        """Return first estimates of the camera and the board, one per closed-form method that has a solution.
-
-        A small flat board seen from afar has two possible poses in one picture; the poses of the other pictures tell
-        which one is right.
-        """
-        arms, seen = [], []
+    def board_poses(self, samples):
+        """Planar pose candidates depend only on image observations, across all joint corrections."""
+        seen = []
         for sample in samples:
             _, rotations, translations, _ = cv2.solvePnPGeneric(
                 self.board.points[sample["ids"]], np.asarray(sample["corners"], float), self.k, self.distortion,
                 flags=cv2.SOLVEPNP_IPPE)
             seen.append([homogeneous(cv2.Rodrigues(rotation)[0], translation.ravel())
                          for rotation, translation in zip(rotations, translations)])
-            arms.append(np.linalg.inv(self.arm(sample["joint_positions_rad"], correction_rad)))
+        return seen
+
+    @staticmethod
+    def start(arm_poses, seen):
+        """Resolve the two planar poses per picture with each closed-form hand-eye method."""
+        arms = np.linalg.inv(arm_poses)
         estimates = []
         for method in (cv2.CALIB_HAND_EYE_PARK, cv2.CALIB_HAND_EYE_TSAI, cv2.CALIB_HAND_EYE_DANIILIDIS):
             chosen = [poses[0] for poses in seen]
-            for _ in range(5):
+            for iteration in range(5):
                 rotation, translation = cv2.calibrateHandEye(
-                    [arm[:3, :3] for arm in arms], [arm[:3, 3] for arm in arms],
+                    arms[:, :3, :3], arms[:, :3, 3],
                     [pose[:3, :3] for pose in chosen], [pose[:3, 3] for pose in chosen], method=method)
                 if not np.isfinite(rotation).all() or not np.isfinite(translation).all():
                     break
                 camera = homogeneous(_rotation(rotation), translation)
-                boards = [arm @ camera @ pose for arm, pose in zip(arms, chosen)]
                 # The median of each matrix entry ignores mirrored pictures.
-                middle = np.median(boards, axis=0)
+                middle = np.median(arms @ camera @ chosen, axis=0)
                 board = homogeneous(_rotation(middle[:3, :3]), middle[:3, 3])
-                expected = [np.linalg.inv(arm @ camera) @ board for arm in arms]
-                chosen = [min(poses, key=lambda pose: np.linalg.norm(pose[:3, :3] - target[:3, :3]))
-                          for poses, target in zip(seen, expected)]
-            else:
-                estimates.append((camera, board))
+                expected = np.linalg.inv(arms @ camera) @ board
+                updated = [min(poses, key=lambda pose: np.linalg.norm(pose[:3, :3] - target[:3, :3]))
+                           for poses, target in zip(seen, expected)]
+                if iteration == 4 or all(a is b for a, b in zip(chosen, updated)):
+                    estimates.append((camera, board))
+                    break
+                chosen = updated
         return estimates
 
-    def fit(self, samples, joints: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def fit(self, samples, seen, starts, *, joints: bool):
         """Return the camera, the board, the joint corrections and their standard errors (radians).
 
         With joints False the corrections stay zero.
@@ -176,27 +162,38 @@ class HandEye:
                 correction[list(CHECKED_JOINTS)] = x[12:]
             return _matrix(x[:6]), _matrix(x[6:12]), correction
 
+        points, corners = self.observations(samples)
+
+        # Finite differences of camera and board pose share the same joint correction.
+        @lru_cache(maxsize=1)
+        def corrected_arms(correction):
+            return np.array([self.arm(s["joint_positions_rad"], correction) for s in samples])
+
         def residuals(x):
-            """Return all pixel errors."""
-            return np.concatenate(self.pixel_errors(samples, *unpack(x))).ravel()
+            camera, board, correction = unpack(x)
+            poses = corrected_arms(tuple(correction))
+            return self.reprojection(poses, points, corners, camera, board)[0].ravel()
 
         limit = np.full(12 + (len(CHECKED_JOINTS) if joints else 0), np.inf)
         limit[12:] = MAX_CORRECTION_RAD
-        solutions = []
+        solution = None
         for group in WRIST_STARTS_DEG if joints else ((0,),):
             for wrist_deg in group:
                 correction = np.zeros(6)
                 correction[3] = np.deg2rad(wrist_deg)
-                solutions += [least_squares(residuals, np.r_[_vector(camera), _vector(board),
-                                                             correction[list(CHECKED_JOINTS)] if joints else []],
-                                            x_scale="jac", bounds=(-limit, limit), max_nfev=100)
-                              for camera, board in self.start(samples, correction)]
-            if joints and solutions and min(np.sqrt(2 * np.mean(found.fun ** 2)) for found in solutions) < MAX_WRONG_RMS_PX:
-                break
-        if not solutions:
+                seeds = self.start(corrected_arms(tuple(correction)), seen) if wrist_deg else starts
+                for camera, board in seeds:
+                    x = np.r_[_vector(camera), _vector(board), correction[list(CHECKED_JOINTS)] if joints else []]
+                    fit = least_squares(residuals, x, x_scale="jac", bounds=(-limit, limit), max_nfev=100)
+                    if solution is None or fit.cost < solution.cost:
+                        solution = fit
+            if solution is not None:
+                rms_px = np.sqrt(2 * np.mean(solution.fun ** 2))
+                if rms_px < MAX_WRONG_RMS_PX:
+                    break
+        if solution is None:
             raise ValueError("The poses do not determine the camera; record more varied ones")
-        solution = min(solutions, key=lambda found: found.cost)
-        if joints and np.sqrt(2 * np.mean(solution.fun ** 2)) > MAX_WRONG_RMS_PX:
+        if joints and rms_px > MAX_WRONG_RMS_PX:
             raise ValueError("The pictures and the joints do not fit together: did the board or the camera move?")
         camera, board, correction = unpack(solution.x)
         errors = np.zeros(6)
@@ -207,9 +204,12 @@ class HandEye:
 
     def point_errors(self, samples, camera, board, correction_rad) -> list[float]:
         """Return each sample's largest corner error across the line of sight, metres at the board."""
-        return [float((np.linalg.norm(pixels, axis=1) * points[:, 2]).max() / self.k[0, 0]) for pixels, points in zip(
-            self.pixel_errors(samples, camera, board, correction_rad),
-            self.board_points(samples, camera, board, correction_rad))]
+        points, corners = self.observations(samples)
+        arms = np.array([self.arm(s["joint_positions_rad"], correction_rad) for s in samples])
+        pixels, depth = self.reprojection(arms, points, corners, camera, board)
+        errors = np.linalg.norm(pixels, axis=1) * depth / self.k[0, 0]
+        offsets = np.cumsum([len(p) for p in points[:-1]])
+        return [float(view.max()) for view in np.split(errors, offsets)]
 
     def solve(self, samples) -> dict:
         """Return the camera's place, the errors of every pose and the check of the joint origins."""
@@ -217,15 +217,17 @@ class HandEye:
         holdout = [sample for sample in samples if sample["split"] == "holdout"]
         if len(train) < SESSION["training_poses"] or len(holdout) < SESSION["holdout_poses"]:
             raise ValueError(f"Record {SESSION['training_poses']} poses to fit and {SESSION['holdout_poses']} to check")
-        arms = [self.arm(sample["joint_positions_rad"], np.zeros(6)) for sample in train]
-        turns = [Rotation.from_matrix(arms[0][:3, :3].T @ arm[:3, :3]).as_rotvec() for arm in arms[1:]]
+        arms = np.array([self.arm(s["joint_positions_rad"], np.zeros(6)) for s in train])
+        turns = Rotation.from_matrix(arms[0, :3, :3].T @ arms[1:, :3, :3]).as_rotvec()
         excitation = np.linalg.svd(turns, compute_uv=False)
         if excitation[1] < SESSION["min_rotation_rad"]:
             raise ValueError("The poses are too alike: turn the gripper about at least two different axes")
-        camera, board, zero, _ = self.fit(train, joints=False)
+        seen = self.board_poses(train)
+        starts = self.start(arms, seen)
+        camera, board, zero, _ = self.fit(train, seen, starts, joints=False)
         errors = self.point_errors(samples, camera, board, zero)
         checked = [error for sample, error in zip(samples, errors) if sample["split"] == "holdout"]
-        corrected_camera, corrected_board, correction, uncertainty = self.fit(train, joints=True)
+        corrected_camera, corrected_board, correction, uncertainty = self.fit(train, seen, starts, joints=True)
         return dict(
             method="hand-eye",
             parent_frame="base_link" if self.fixed else "link6",
@@ -249,22 +251,6 @@ class HandEye:
                 heldout_max_error_m=max(self.point_errors(holdout, corrected_camera, corrected_board, correction)),
             ),
         )
-
-
-def start_profile(camera, settings) -> dict:
-    """Read live SDK parameters for every new calibration session."""
-    return dict(
-        schema="socialarm-camera-calibration",
-        camera_id=settings["camera_id"],
-        mount="fixed",
-        device_info=dict(getattr(camera, "device_info", {})),
-        recorded_at=datetime.now(timezone.utc).isoformat(),
-        intrinsics=dict(camera.intrinsics, width=settings["width"], height=settings["height"]),
-        distortion=list(camera.distortion),
-        intrinsic_source="Orbbec SDK factory color parameters",
-        optical_frame="camera_color_optical",
-        extrinsics=None,
-    )
 
 
 class FeedbackStability:
@@ -387,7 +373,7 @@ class SharedCalibrationCapture:
         self.signature = None
 
     def read(self):
-        """Return a fresh shared RGB frame, factory intrinsics and capture metadata."""
+        """Return a fresh sensor-frame RGB picture and check it against the session's optical parameters."""
         image, meta = self.read_frame()
         if not 0 <= time.monotonic() - meta["received_monotonic_s"] <= MAX_IMAGE_AGE_S:
             raise TimeoutError("Calibration requires a fresh shared camera frame")
@@ -395,29 +381,24 @@ class SharedCalibrationCapture:
         distortion = list(meta["calibration"]["rgb_distortion"])
         rotation = meta.get("rotation_deg", 0)
         if rotation == 180:
-            image = np.rot90(image, 2)
-            intr["cx"], intr["cy"] = intr["width"] - 1 - intr["cx"], intr["height"] - 1 - intr["cy"]
-            distortion[2], distortion[3] = -distortion[2], -distortion[3]
+            image = rotate_180(image, intr, distortion)
         elif rotation != 0:
             raise ValueError("Unsupported camera rotation")
         signature = (meta["camera_id"], meta.get("device_info"), intr, distortion)
-        if self.signature is not None and signature != self.signature:
+        if self.signature is None:
+            self.signature = signature
+        elif signature != self.signature:
             raise ValueError("Camera device or parameters changed; start a new calibration session")
-        self.signature = signature
-        camera = SimpleNamespace(
-            intrinsics=intr, distortion=distortion, device_info=meta.get("device_info", {})
-        )
-        frame = dict(
+        return dict(
             rgb=np.ascontiguousarray(image[..., ::-1]),
             frame_index=meta["sequence"],
             color_stamp_us=meta["sdk_timestamp_us"],
         )
-        return frame, camera, meta
 
     def latest(self, last_index):
         """Return a new frame after the given index, or None when no new sample is available."""
         try:
-            frame, _, _ = self.read()
+            frame = self.read()
         except TimeoutError:
             return None
         return frame if frame["frame_index"] != last_index else None
@@ -425,7 +406,7 @@ class SharedCalibrationCapture:
 
 class CalibrationSession:
     """One operator calibration session of the page: capture, solve, validate and apply."""
-    def __init__(self, frames: Callable[[str], Callable[[], tuple]], root=REPO_ROOT, reader=None):
+    def __init__(self, frames: Callable[[str], Callable[[], tuple]] | None, root=REPO_ROOT, reader=None):
         """`frames` returns the call that reads a camera's shared picture; `reader` the arm's joints. Start inactive."""
         self.root = Path(root)
         self.config_path = self.root / "config/camera.yaml"
@@ -464,18 +445,19 @@ class CalibrationSession:
         settings = yaml.safe_load(self.config_path.read_text())["cameras"].get(camera_id, {})
         if "mount" not in settings:
             raise ValueError("Choose a camera of camera.yaml")
-        board = load("camera")["board"]
         capture = SharedCalibrationCapture(self.frames(camera_id))
-        _, camera, meta = capture.read()
-        if meta["camera_id"] != camera_id:
+        capture.read()
+        name, device, intrinsics, distortion = capture.signature
+        if name != camera_id:
             raise ValueError("Shared camera does not match camera.yaml")
-        profile = start_profile(
-            camera, dict(settings, width=camera.intrinsics["width"], height=camera.intrinsics["height"])
+        profile = dict(
+            schema="socialarm-camera-calibration", camera_id=name, mount=settings["mount"],
+            device_info=dict(device or {}), recorded_at=datetime.now(timezone.utc).isoformat(),
+            intrinsics=intrinsics, distortion=distortion, intrinsic_source="Orbbec SDK factory color parameters",
+            optical_frame="camera_color_optical", extrinsics=None, board=load("camera")["board"],
         )
         if settings["mount"] == "wrist":
-            profile.update(mount="wrist", parent_frame="link6",
-                           child_frame="camera_color_optical", source="hand_eye")
-        profile["board"] = board
+            profile.update(parent_frame="link6", child_frame="camera_color_optical", source="hand_eye")
         self.camera_id, self.capture = camera_id, capture
         self._prepare(profile, [])
         self.output = record_path(self.root / LOGS_DIR.relative_to(REPO_ROOT) / "calibration" / camera_id)
@@ -495,7 +477,7 @@ class CalibrationSession:
     def recorded(cls, directory: Path) -> "CalibrationSession":
         """Return a recorded session, to solve it again with the joint calibration in force now."""
         saved = json.loads((directory / "session.json").read_text())
-        session = cls(lambda camera: SimpleNamespace())
+        session = cls(None)
         session.camera_id, session.output = saved["profile"]["camera_id"], directory
         session._prepare(saved["profile"], saved["samples"])
         return session
@@ -508,7 +490,7 @@ class CalibrationSession:
         """Return the live picture with the detected board corners."""
         if not self.active:
             raise ValueError("Start a calibration session first")
-        frame, _, _ = self.capture.read()
+        frame = self.capture.read()
         return frame, observe_board(frame["rgb"], self.board)
 
     def sample(self):

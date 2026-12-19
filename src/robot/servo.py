@@ -13,18 +13,21 @@ The arm is any `src.robot.arm.Arm`. Units: joint radians and radians/second, gri
 the host monotonic clock.
 """
 
-import threading
 import time
 from typing import Callable, Protocol
 
 import numpy as np
 
-from src.robot.arm import SOURCES, Action, Arm, ArmState, check_action
+from src.robot.arm import SOURCES, Action, Arm, ArmState, Setpoint, check_action
 from src.robot.model import joint_position_limits
 from src.utils.config import load
 
 COLLISION_EPSILON_M = 1e-6  # Numerical slack when comparing two penetration depths, metres.
 FEASIBLE_MARGIN = 1.001  # Rounding slack of a planned waypoint against the streaming limits.
+
+
+class StaleFeedback(RuntimeError):
+    """An arm cannot start or resume from an old measurement."""
 
 
 class Pacer:
@@ -121,7 +124,6 @@ class Servo:
         self.feedback_max_age_s = settings["protection"]["feedback_max_age_s"]
         self.path_tolerance = float(np.deg2rad(settings["protection"]["tracking_tolerance_deg"]))
         self.joint_limits = np.array(joint_position_limits())
-        self.lock = threading.Lock()
         self.source = source  # Of the latest action.
         self.action: Action | None = None
         self.stopped = False  # Set when the program leaves (`finish`).
@@ -132,7 +134,7 @@ class Servo:
 
     def start(self) -> None:
         """Begin at the measured joints and the measured jaw opening."""
-        state = self._fresh_state()
+        self.feedback = state = self._fresh_state()
         self.command, self.velocity = state.joints_rad.copy(), np.zeros(6)
         # The open jaws can read slightly past the commanded maximum; the command stays inside its range.
         self.gripper_command = min(max(float(state.gripper_m), 0.0), self.gripper_max_m)
@@ -147,26 +149,29 @@ class Servo:
     def set_action(self, action: Action) -> None:
         """Follow this action from now on; ValueError when a waypoint is outside the joint or jaw limits."""
         check_action(action, self.joint_limits, self.gripper_max_m)
-        with self.lock:
-            self.action, self.source = action, action.source
+        self.action, self.source = action, action.source
         if action.freeze:
             self.velocity = np.zeros(6)
 
     def resume(self) -> None:
         """Clear a fault and continue from the measured joints, waiting for a new action."""
         state = self._fresh_state()
-        with self.lock:
-            self.action = None
+        self.action = None
         self.command, self.velocity = state.joints_rad.copy(), np.zeros(6)
         self.fault = None
 
-    def step(self) -> dict:
-        """Run one tick: read feedback, advance or hold the command, send it and record it."""
+    def step(self, *, plan_index: int | None = None, opening_m: float | None = None) -> dict:
+        """Tick the current action. A planned path advances by sample index, independent of wall-clock jitter."""
+        self.feedback = state = self.arm.read()
         now = self.clock()
-        state = self.arm.read()
-        with self.lock:
-            action, source = self.action, self.source
-        due = None if action is None else action.at(now)
+        action = self.action
+        if action is None:
+            # Between plans the jaws may still be moving toward the previous goal.
+            due = None if opening_m is None else Setpoint(None, opening_m, None)
+        elif action.planned and plan_index is not None:
+            due = Setpoint(action.joints_rad[plan_index], opening_m, None)
+        else:
+            due = action.at(now)
         stale = now - state.stamp_s > self.feedback_max_age_s
         error = float(np.max(np.abs(self.command - state.joints_rad)))
         if self.fault is None and state.fault is not None:
@@ -181,9 +186,9 @@ class Servo:
             self.fault
             or ("stopped" if self.stopped else None)
             or ("stale feedback" if stale else None)
-            or ("no target" if action is None else None)
-            or ("expired target" if due is None else None)
         )
+        if hold is None and due is None:
+            hold = "no target" if action is None else "expired target"
         previous_command, previous_gripper = self.command, self.gripper_command
         goal = None if hold is not None or due is None else due.joints_rad
         if hold is None and due is not None and due.gripper_m is not None:
@@ -231,7 +236,7 @@ class Servo:
         self.arm.send(self.command, self.gripper_command, self.gripper_force_n)
         row = dict(
             t_s=now,
-            source=source,
+            source=self.source,
             hold=hold,
             command_rad=self.command.tolist(),
             command_gripper_m=self.gripper_command,
@@ -262,5 +267,5 @@ class Servo:
         """Read feedback and require it to be fresh."""
         state = self.arm.read()
         if self.clock() - state.stamp_s > self.feedback_max_age_s:
-            raise RuntimeError("Arm feedback is stale; the servo did not start")
+            raise StaleFeedback("Arm feedback is stale; the servo did not start")
         return state

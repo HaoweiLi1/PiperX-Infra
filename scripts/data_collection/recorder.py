@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from data_collection.recorder import Recorder
 from src.camera.cameras import cache_readers
-from src.robot.telemetry import RobotSource
+from src.robot.telemetry import read_state
 from src.utils.config import load
 from src.utils.paths import ORIGINAL_DIR
 
@@ -36,7 +36,7 @@ def handle(recorder: Recorder, method: str, path: str, payload: dict) -> dict:
 
 def main():
     """Serve the recording routes until SIGINT, then save an open episode and close the dataset."""
-    recorder = Recorder(cache_readers(), RobotSource(), ORIGINAL_DIR)
+    recorder = Recorder(cache_readers(), read_state, ORIGINAL_DIR)
 
     class Handler(BaseHTTPRequestHandler):
         """HTTP handler passing each request to handle() and replying with its JSON."""
@@ -69,7 +69,9 @@ def main():
     # Station units stop with SIGINT, which ends serve_forever through KeyboardInterrupt.
     server = ThreadingHTTPServer(("127.0.0.1", load("ports")["recorder"]), Handler)
     try:
-        server.serve_forever()
+        with server:
+            server.daemon_threads = False  # Drain active start/stop requests before closing the writer.
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:

@@ -150,34 +150,36 @@ def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tm
     for wrong in ({"action_contract": "native_delta"}, {"protocol": "another"}, {"inference": "queue"}):
         with pytest.raises(ValueError, match="must speak socialarm-policy"):
             ModelPolicy(SimpleNamespace(metadata={**FakeModel.metadata, **wrong}), mock_observation, "fist", *limits)
+    for key, value in (("fps", 0), ("fps", float("nan")), ("n_action_steps", -1), ("n_action_steps", 1.5)):
+        with pytest.raises(ValueError, match=key):
+            ModelPolicy(SimpleNamespace(metadata={**FakeModel.metadata, key: value}), mock_observation, "fist", *limits)
     single = ModelPolicy(SimpleNamespace(metadata={**FakeModel.metadata, "inference": "select_action"}),
                          mock_observation, "fist", *limits)
     assert single.execute_steps == 1
+    single.model.infer = FakeModel().infer
+    assert len(single.predict(servo.step()).joints_rad) == 1
     from scripts.bench.run_policy import run
 
     with pytest.raises(ValueError, match="whole chunks"):
         run(single, SimpleNamespace(move_joints=lambda *args: pytest.fail("unexpected motion")), np.zeros(6), None)
     with pytest.raises(ValueError, match="whole chunks"):
-        single.infer_once()
+        single.act({}, now[0])
     policy = ModelPolicy(FakeModel(), mock_observation, "fist", *limits)
     assert policy.action_period_s == pytest.approx(0.1) and policy.period_s == servo.period_s
 
-    def tick():
-        """Let the policy act on the latest row and tick the servo once."""
-        action = policy.act(servo.step(), now[0])
-        if action is not None:
-            servo.set_action(action)
-        now[0] += servo.period_s
-        return action
-
-    assert tick() is None
-    first = policy.state["t_s"]
-    assert policy.infer_once() == pytest.approx(first + 0.5)  # No declared number: all five run before the next.
-    chunk = tick()
+    state = servo.step()
+    first = state["t_s"]
+    chunk = policy.act(state, first)
+    assert policy.next_s == pytest.approx(first + 0.5)  # All five run before the next observation.
+    assert policy.act(state, first) is None
+    servo.set_action(chunk)
     assert chunk.start_s == pytest.approx(first + 0.1) and len(chunk.joints_rad) == 5  # Waypoint i after i + 1 periods.
     start = len(rows)
     for _ in range(round(1.0 / servo.period_s)):  # 1.0 s: the 0.5 s chunk, the hold after it, then silence.
-        assert tick() is None
+        now[0] += servo.period_s
+        row = servo.step()
+        if row["t_s"] < policy.next_s:
+            assert policy.act(row, now[0]) is None
     followed = rows[start:]
     assert all(row["source"] == "policy" for row in followed)
     assert followed[0]["hold"] is None and followed[-1]["hold"] == "expired target"
@@ -186,26 +188,25 @@ def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tm
     assert np.all(moved > 0.05) and np.all(moved < 0.11)
     speeds = np.abs(np.diff([row["command_rad"] for row in followed], axis=0)) / servo.period_s
     assert speeds.max() <= servo.max_speed + 1e-9
-    policy.state = dict(policy.state, t_s=first - 1.0)
-    policy.infer_once()  # Observed before the chunk already handed on.
-    policy.state = rows[-1]
-    assert tick() is None
+    assert policy.act(dict(state, t_s=first - 1.0), now[0]) is None
+    assert policy.chunks == 1
+    assert policy.act(rows[-1], now[0]) is not None
     # A checkpoint that runs two actions per prediction: only they reach the arm, and the next prediction is due
     # with the second, not when the reply comes.
     two = FakeModel()
     two.metadata = {**FakeModel.metadata, "n_action_steps": 2}
     paced = ModelPolicy(two, mock_observation, "fist", *limits)
-    paced.state = rows[-1]
-    assert paced.infer_once() == pytest.approx(rows[-1]["t_s"] + 0.2)
     executed = paced.act(rows[-1], now[0])
+    assert paced.next_s == pytest.approx(rows[-1]["t_s"] + 0.2)
+    assert paced.act(rows[-1], paced.next_s + 1.0) is None  # A late caller still needs a new row.
+    assert paced.act(dict(rows[-1], t_s=paced.next_s), paced.next_s) is not None
     assert len(executed.joints_rad) == len(executed.gripper_m) == 2 and len(paced.raw) == 5
     # A regressed jaw value half a millimetre below zero ended the run: the arm refuses it. It is clipped.
     from src.robot.arm import check_action
 
     low = SimpleNamespace(metadata=FakeModel.metadata, infer=lambda observation: np.full((2, 7), -0.0005))
     clipped = ModelPolicy(low, mock_observation, "fist", *limits)
-    clipped.state = rows[-1]
-    action = clipped.predict()
+    action = clipped.predict(rows[-1])
     check_action(action, *limits)
     assert action.gripper_m.tolist() == [0.0, 0.0] and clipped.raw[0, 6] == -0.0005
 
@@ -578,11 +579,11 @@ def test_failed_inference_ends_follow_and_reaches_the_caller():
     import threading
     from scripts.bench.run_policy import run
 
-    def fail():
+    def fail(state, now_s):
         raise RuntimeError("model failed")
 
     arm = SimpleNamespace(row={}, move_joints=lambda *args: None, require_running=lambda: None)
-    policy = SimpleNamespace(require_chunk=lambda: None, period_s=0.005, act=lambda *args: None, infer_once=fail)
+    policy = SimpleNamespace(require_chunk=lambda: None, period_s=0.005, act=fail)
     leave = threading.Event()
     with pytest.raises(RuntimeError, match="model failed"):
         run(policy, arm, np.zeros(6), leave)

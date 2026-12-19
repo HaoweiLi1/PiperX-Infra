@@ -10,11 +10,12 @@ frame. Station processes read frames only from this cache.
 
 import ctypes as ct
 import json
+import math
 import os
 import platform
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -100,14 +101,9 @@ _SIGNATURES = {
     "ob_delete_device": (None, [P]),
     "ob_create_config": (P, []),
     "ob_pipeline_get_stream_profile_list": (P, [P, INT]),
-    "ob_stream_profile_list_count": (U, [P]),
-    "ob_stream_profile_list_get_profile": (P, [P, INT]),
+    "ob_stream_profile_list_get_video_stream_profile": (P, [P, INT, INT, INT, INT]),
     "ob_delete_stream_profile_list": (None, [P]),
     "ob_delete_stream_profile": (None, [P]),
-    "ob_stream_profile_format": (INT, [P]),
-    "ob_video_stream_profile_width": (U, [P]),
-    "ob_video_stream_profile_height": (U, [P]),
-    "ob_video_stream_profile_fps": (U, [P]),
     "ob_config_enable_stream": (None, [P, P]),
     "ob_pipeline_start_with_config": (None, [P, P]),
     "ob_pipeline_get_camera_param": (_CameraParam, [P]),
@@ -158,24 +154,28 @@ class ColorCamera:
             version.append(str(function()))
         self.sdk_version = ".".join(version)
         self.shape = (height, width)
-        self.pipeline = self.config = None
-        self.running = False
         self.color_controls = None
-        with ExitStack() as unopened:
-            # A camera that fails to open or configure releases its SDK objects.
-            unopened.callback(self.close)
-            self._open(width, height, fps, device_pid, device_serial)
+        with ExitStack() as resources:
+            self._open(resources, width, height, fps, device_pid, device_serial)
             if color_controls is not None:
                 self.configure_color(color_controls)
-            unopened.pop_all()
+            self._resources = resources.pop_all()
+
+    @contextmanager
+    def _handle(self, kind, handle):
+        """Release each SDK reference after its last use, including on a failed open."""
+        try:
+            yield handle
+        finally:
+            if handle:
+                self._call(f"ob_delete_{kind}", handle)
 
     def configure_color(self, controls):
         """Apply RGB lighting controls and retain actual device readback.
 
         White balance is in kelvin; other values use SDK device control units.
         """
-        device = self._call("ob_pipeline_get_device", self.pipeline)
-        try:
+        with self._handle("device", self._call("ob_pipeline_get_device", self.pipeline)) as device:
             auto_exposure = controls.get("auto_exposure", False)
             self._call("ob_device_set_bool_property", device, COLOR_AUTO_EXPOSURE, auto_exposure)
             if "white_balance" in controls:
@@ -193,181 +193,113 @@ class ColorCamera:
                     "ob_device_get_bool_property", device, COLOR_AUTO_WHITE_BALANCE
                 ),
             )
-        finally:
-            self._call("ob_delete_device", device)
 
     def _selected_pipeline(self, device_pid, device_serial=None):
         """Open the requested product/serial without opening another connected camera."""
-        context = self._call("ob_create_context")
-        try:
-            devices = self._call("ob_query_device_list", context)
-            try:
-                candidates = [
-                    i
-                    for i in range(self._call("ob_device_list_device_count", devices))
-                    if device_pid is None or self._call("ob_device_list_get_device_pid", devices, i) == device_pid
-                ]
-                matches = candidates
-                verify_serial = False
-                if device_serial is not None:
-                    serials = {
-                        i: self._call("ob_device_list_get_device_serial_number", devices, i).decode()
-                        for i in candidates
-                    }
-                    matches = [i for i, serial in serials.items() if serial == device_serial]
-                    # The DaBai DC1 can report an empty USB list serial but a valid device-info serial.
-                    if device_pid is not None and len(candidates) == 1 and not serials[candidates[0]]:
-                        matches = candidates
-                        verify_serial = True
-                if len(matches) != 1:
-                    raise ValueError(
-                        f"Expected one camera with USB PID {device_pid!r} and serial {device_serial!r}, "
-                        f"found {len(matches)}"
-                    )
-                device = self._call("ob_device_list_get_device", devices, matches[0])
-                try:
-                    if verify_serial:
-                        info = self._call("ob_device_get_device_info", device)
-                        try:
-                            actual = self._call("ob_device_info_serial_number", info).decode()
-                        finally:
-                            self._call("ob_delete_device_info", info)
-                        if actual != device_serial:
-                            raise ValueError(f"Expected camera serial {device_serial!r}, found {actual!r}")
-                    return self._call("ob_create_pipeline_with_device", device)
-                finally:
-                    self._call("ob_delete_device", device)
-            finally:
-                self._call("ob_delete_device_list", devices)
-        finally:
-            self._call("ob_delete_context", context)
+        with ExitStack() as stack:
+            context = stack.enter_context(self._handle("context", self._call("ob_create_context")))
+            devices = stack.enter_context(self._handle("device_list", self._call("ob_query_device_list", context)))
+            candidates = [
+                i for i in range(self._call("ob_device_list_device_count", devices))
+                if device_pid is None or self._call("ob_device_list_get_device_pid", devices, i) == device_pid
+            ]
+            verify_serial = False
+            if device_serial is not None:
+                serials = {i: self._call("ob_device_list_get_device_serial_number", devices, i).decode()
+                           for i in candidates}
+                # A single DaBai DC1 can report its serial only in the device info.
+                verify_serial = device_pid is not None and len(serials) == 1 and not serials[candidates[0]]
+                if not verify_serial:
+                    candidates = [i for i, serial in serials.items() if serial == device_serial]
+            if len(candidates) != 1:
+                raise ValueError(f"Expected one camera with USB PID {device_pid!r} and serial {device_serial!r}, "
+                                 f"found {len(candidates)}")
+            selected = self._call("ob_device_list_get_device", devices, candidates[0])
+            device = stack.enter_context(self._handle("device", selected))
+            if verify_serial:
+                with self._handle("device_info", self._call("ob_device_get_device_info", device)) as info:
+                    actual = self._call("ob_device_info_serial_number", info).decode()
+                if actual != device_serial:
+                    raise ValueError(f"Expected camera serial {device_serial!r}, found {actual!r}")
+            return self._call("ob_create_pipeline_with_device", device)
 
-    def _open(self, width, height, fps, device_pid=None, device_serial=None):
-        """Start the pipeline with the colour profile of this size and rate; read device info and intrinsics."""
+    def _open(self, resources, width, height, fps, device_pid, device_serial):
+        """Start one RGB stream and read its factory parameters."""
         # SDK v1 OFF disables the file sink before any context or pipeline can create a log.
         self._call("ob_set_logger_to_file", 5, b"")
         self._call("ob_set_logger_to_console", 3)  # ERROR; worker stderr remains visible.
+        config = resources.enter_context(self._handle("config", self._call("ob_create_config")))
         self.pipeline = (
             self._call("ob_create_pipeline")
             if device_pid is None and device_serial is None
             else self._selected_pipeline(device_pid, device_serial)
         )
-        device = self._call("ob_pipeline_get_device", self.pipeline)
-        try:
-            info = self._call("ob_device_get_device_info", device)
-            try:
+        resources.callback(self._call, "ob_delete_pipeline", self.pipeline)
+        with self._handle("device", self._call("ob_pipeline_get_device", self.pipeline)) as device:
+            with self._handle("device_info", self._call("ob_device_get_device_info", device)) as info:
                 self.device_info = {
                     key: self._call("ob_device_info_" + key, info).decode()
                     for key in ("name", "serial_number", "firmware_version", "usb_type")
                 }
-            finally:
-                self._call("ob_delete_device_info", info)
-        finally:
-            self._call("ob_delete_device", device)
-        self.config = self._call("ob_create_config")
-        color = self._profile(
-            self._call("ob_pipeline_get_stream_profile_list", self.pipeline, SENSOR_COLOR),
-            FORMAT_RGB,
-            width,
-            height,
-            fps,
-        )
-        try:
-            self._call("ob_config_enable_stream", self.config, color)
-        finally:
-            self._call("ob_delete_stream_profile", color)
-        self._call("ob_pipeline_start_with_config", self.pipeline, self.config)
-        self.running = True
+        profiles = self._call("ob_pipeline_get_stream_profile_list", self.pipeline, SENSOR_COLOR)
+        with self._handle("stream_profile_list", profiles):
+            color = self._call("ob_stream_profile_list_get_video_stream_profile", profiles, width, height,
+                               FORMAT_RGB, fps, error_type=ValueError)
+            with self._handle("stream_profile", color):
+                self._call("ob_config_enable_stream", config, color)
+        self._call("ob_pipeline_start_with_config", self.pipeline, config)
+        resources.callback(self._call, "ob_pipeline_stop", self.pipeline)
         # Without depth alignment the SDK documents these as its default parameters. Whether they are the colour
         # intrinsics of this stream on the station's devices is not verified; another size is refused here.
         param = self._call("ob_pipeline_get_camera_param", self.pipeline)
         c, d = param.rgbIntrinsic, param.rgbDistortion
         if (c.width, c.height) != (width, height):
             raise ValueError(f"Color intrinsics are for {c.width}x{c.height}, stream is {width}x{height}")
-        self.intrinsics = {
-            "fx": c.fx,
-            "fy": c.fy,
-            "cx": c.cx,
-            "cy": c.cy,
-            "width": c.width,
-            "height": c.height,
-        }
+        self.intrinsics = {name: getattr(c, name) for name, _ in _Intrinsic._fields_}
         # ROS plumb_bob / OpenCV order: k1, k2, p1, p2, k3.
         self.distortion = [d.k1, d.k2, d.p1, d.p2, d.k3]
 
-    def _call(self, name, *args):
-        """Call an SDK function and raise its error message as RuntimeError."""
+    def _call(self, name, *args, error_type=RuntimeError):
+        """Propagate SDK errors, including unsupported stream settings as ValueError."""
         error = P()
         result = getattr(self.lib, name)(*args, ct.byref(error))
         if error.value:
             message = self.lib.ob_error_message(error).decode(errors="replace")
             self.lib.ob_delete_error(error)
-            raise RuntimeError(f"{name}: {message}")
+            raise error_type(f"{name}: {message}")
         return result
 
-    def _profile(self, profiles, fmt, width, height, fps):
-        """Return the stream profile of the list with this format, size and rate; delete the others."""
-        selected = None
-        try:
-            for index in range(self._call("ob_stream_profile_list_count", profiles)):
-                profile = self._call("ob_stream_profile_list_get_profile", profiles, index)
-                if selected is None and (
-                    self._call("ob_stream_profile_format", profile) == fmt
-                    and self._call("ob_video_stream_profile_fps", profile) == fps
-                    and self._call("ob_video_stream_profile_width", profile) == width
-                    and self._call("ob_video_stream_profile_height", profile) == height
-                ):
-                    selected = profile
-                else:
-                    self._call("ob_delete_stream_profile", profile)
-        finally:
-            self._call("ob_delete_stream_profile_list", profiles)
-        if selected is None:
-            raise ValueError(f"No Orbbec stream profile format={fmt} {width}x{height}@{fps}")
-        return selected
-
-    def _array(self, frame, dtype, shape):
-        """Copy a frame's data into a NumPy array of the given type and shape, checking its byte size."""
-        expected = int(np.prod(shape)) * np.dtype(dtype).itemsize
-        size = self._call("ob_frame_data_size", frame)
-        if size != expected:
-            raise ValueError(f"Orbbec frame has {size} bytes, expected {expected} for {shape}")
-        pointer = ct.cast(self._call("ob_frame_data", frame), ct.POINTER(np.ctypeslib.as_ctypes_type(dtype)))
-        return np.ctypeslib.as_array(pointer, shape=shape).copy()
-
     def read(self, timeout_ms=100):
-        """Return one RGB frame with its host and device timestamps in µs, or None when none arrived in time."""
+        """Return owned RGB pixels and host/device timestamps in µs, or None on timeout."""
         frameset = self._call("ob_pipeline_wait_for_frameset", self.pipeline, timeout_ms)
         if not frameset:
             return None
-        color = self._call("ob_frameset_color_frame", frameset)
-        try:
-            if color:
+        with self._handle("frame", frameset):
+            with self._handle("frame", self._call("ob_frameset_color_frame", frameset)) as color:
+                if not color:
+                    return None
+                size = self._call("ob_frame_data_size", color)
+                if size != math.prod(self.shape) * 3:
+                    raise ValueError(f"Orbbec frame has {size} bytes, expected RGB for {self.shape}")
+                pointer = ct.cast(self._call("ob_frame_data", color), ct.POINTER(ct.c_uint8))
                 return {
-                    "rgb": self._array(color, np.uint8, (*self.shape, 3)),
+                    "rgb": np.ctypeslib.as_array(pointer, shape=(*self.shape, 3)).copy(),
                     "color_stamp_us": self._call("ob_frame_system_time_stamp_us", color),
                     "color_device_stamp_us": self._call("ob_frame_time_stamp_us", color),
                 }
-        finally:
-            for frame in (color, frameset):
-                if frame:
-                    self._call("ob_delete_frame", frame)
 
     def close(self):
-        """Release the SDK camera and its capture resources."""
-        try:
-            if self.pipeline is not None:
-                try:
-                    if self.running:
-                        self._call("ob_pipeline_stop", self.pipeline)
-                finally:
-                    self._call("ob_delete_pipeline", self.pipeline)
-                    self.pipeline = None
-                    self.running = False
-        finally:
-            if self.config is not None:
-                self._call("ob_delete_config", self.config)
-                self.config = None
+        """Stop the stream and release all SDK references."""
+        self._resources.close()
+        self.pipeline = None
+
+
+def rotate_180(image, intrinsic, distortion):
+    """Turn the picture and its optical parameters together, in either direction."""
+    intrinsic["cx"] = intrinsic["width"] - 1 - intrinsic["cx"]
+    intrinsic["cy"] = intrinsic["height"] - 1 - intrinsic["cy"]
+    distortion[2], distortion[3] = -distortion[2], -distortion[3]
+    return image[::-1, ::-1]
 
 
 def frame_payload(frame, camera, settings, clock_offset, stream_id) -> tuple[np.ndarray, dict]:
@@ -378,10 +310,7 @@ def frame_payload(frame, camera, settings, clock_offset, stream_id) -> tuple[np.
     distortion = list(camera.distortion)
     device_info = dict(getattr(camera, "device_info", {}))
     if settings["rotation_deg"] == 180:
-        bgr = np.rot90(bgr, 2)
-        intrinsic["cx"] = width - 1 - intrinsic["cx"]
-        intrinsic["cy"] = height - 1 - intrinsic["cy"]
-        distortion[2], distortion[3] = -distortion[2], -distortion[3]
+        bgr = rotate_180(bgr, intrinsic, distortion)
     meta = dict(
         ok=True,
         sequence=frame["frame_index"],

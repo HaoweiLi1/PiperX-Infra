@@ -25,7 +25,8 @@
 - `Action`：一个或一串路点。第 i 个在 `start_s + i * period_s` 到期，中间插值，最后一个到期后再过 `valid_s` 就用完，机械臂停住。
   关节或夹爪为 `None` 表示不动。`velocity_rad_s` 是单个路点自身的速度：有它时指令跟着走，没有时按“要停在这里”减速。
   `planned` 是规划并检查过的路径，逐点照走，Stop 沿它刹停；`freeze` 先停在原地；
-  `details` 随指令入档。单个路点用 `waypoint(...)` 建。整段动作在发出前和进入 servo 时用 `check_action` 校验。
+  `details` 随指令入档。单个路点用 `waypoint(...)` 建。servo 接收动作时用 `check_action` 校验整段。
+  规划路径按控制拍逐点读取，模型动作按观测时间插值。规划时钟不会因某拍迟到而跳过路径上的点。
 
 **打开机械臂。** 所有程序都用 `src.robot.motion.open_arm(source, backend, start_rad, opening_m)`：
 `real` 占用 `config/robot.yaml` `can.arm`，`sim` 是从 `start_rad` 开始的模拟机械臂；两者都把每拍指令
@@ -63,22 +64,24 @@ CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这
   报告和每拍记录写到 `logs/arm_check/<MMDD_HHMM>/`。真机要加 `--confirm-clear`。
 - `robot/ik.py`：标定后的 TCP 模型（URDF 加 `pose_calibration` 的关节原点修正和 `tcp_offset`）的正解、
   6×6 雅可比和带限位的逆解；`Chain.station()` 复用 MuJoCo 的 TCP 位姿和雅可比计算。各线程独立保存关节状态，标定拟合时在输入角上应用零位修正。
-- `robot/telemetry.py`：把每拍的记录写成一个原子文件（最近一秒的全部记录），录制服务每条只取一次。
+- `robot/telemetry.py`：原子更新最近一秒的记录。录制、页面和标定用 `read_state()` 取最新反馈与同拍指令。
+  要逐拍分析时用 `read_servo_rows(path, max_age_s, last)`，用上一条的 `(stream_id, sequence)` 读取窗口中的后续记录。
 - `robot/model.py`：在标定后的 MuJoCo 机械臂和夹爪模型上检查一个位姿是否撞到测绘的桌面或机械臂自身。
   servo 不走会让接触更深的那一步，所以总能退出来；
   `protection.collision_tolerance_m` 以内的接触不算碰撞（`table` 是碰桌面，`self` 是机械臂和夹爪之间），两个指尖互相接触（夹爪闭合）也不算。
   程序用 `servo.watch_collisions(...)` 打开检查。
 - `robot/control.py`：一个机械臂的控制进程（`python -m src.robot.control`，由 `ArmLink.start` 启动），只加载 servo、
   碰撞模型和机械臂 SDK，所以程序里的规划不会拖慢控制周期（同一进程时规划占住 GIL，真机上出现过 109 ms 的周期）。
-  `ArmLink` 是程序这一侧：启动控制进程、发命令、保留最新一拍的记录。程序经一条
-  管道发命令（动作、Stop、Resume、离开）。移动机械臂只有一条命令 `act`：规划好的动作和只动夹爪的动作有应答，
-  其余不应答，所以程序卡住时机械臂停下而不是控制周期变长；规划好的动作走的时候拒绝别的动作。
-  夹爪报未使能时拒绝夹爪命令。每拍的记录经另一条管道送回，收发各用一个线程，控制循环从不等程序。Stop 让正在走的路径沿
+  `ArmLink` 通过管道发动作、Stop、Resume 和退出命令。控制进程在 `/dev/shm` 的私有临时目录中原子替换最新状态，
+  应用按需读 `row`，等待运动结束时按控制周期检查实测反馈。逐拍历史只由遥测保留。
+  规划动作、单独控制夹爪、Stop 和 Resume 按编号应答，流式动作没有应答。控制进程先发布状态，再按批保存应答，
+  只在首拍和有应答时通过 Linux `eventfd` 通知应用。应用取走应答后删除该批，控制进程退出无需等待读取。
+  规划执行期间拒绝其他动作，夹爪未使能时拒绝单独控制夹爪。Stop 让正在走的路径沿
   自身的采样点以 servo 的保持减速度刹停：和直接丢掉路径一样快停下，但不离开检查过的路径（仿真里丢掉路径会偏离
-  3 到 5 mm），夹爪保持当前指令。程序结束（包括被杀掉）时命令管道关闭，控制进程同样沿路径刹停再退出；
+  3 到 5 mm），夹爪保持当前指令。程序结束（包括被杀掉）时连接关闭，控制进程同样沿路径刹停再退出；
   控制进程忽略 SIGINT 和 SIGTERM，由程序决定何时离开。录制用的每拍记录（`robot/telemetry.py`）由控制进程写。
 - `robot/dual_feedback.py`：被动读从臂和主臂的关节、速度、电流推算力矩和夹爪（`can.arm`、`can.leader`），不发指令；
-  录制用两臂一起的状态，主从示教只读主臂。主臂没有夹爪时发全零的夹爪帧，这时不给开度。
+  主从示教只读主臂，录制读取控制进程的遥测。主臂没有夹爪时发全零的夹爪帧，这时不给开度。
 - `robot/planner.py`：`Planner` 只规划，不需要机械臂。`plan` 把 `PTP`（关节空间直达
   逆解）和 `LIN`（TCP 直线）步骤规划成关节路径；路径先过
   碰撞检查（桌面、自身），再用 TOPP-RA 在 `limits` 乘以步骤档位的范围内定时，按 servo 频率采样。

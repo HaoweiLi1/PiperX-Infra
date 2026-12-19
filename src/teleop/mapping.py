@@ -38,12 +38,12 @@ def limit_pose_step(
     current: np.ndarray, target: np.ndarray, max_step_m: float, max_step_rad: float
 ) -> np.ndarray:
     """Move from current toward target by at most one translation step and one rotation step."""
-    linear, angular = pose_distance(current, target)
+    delta = target[:3, 3] - current[:3, 3]
     pose = current.copy()
-    pose[:3, 3] += min(1.0, max_step_m / max(linear, 1e-12)) * (target[:3, 3] - current[:3, 3])
+    pose[:3, 3] += min(1.0, max_step_m / max(np.linalg.norm(delta), 1e-12)) * delta
     rotation = Rotation.from_matrix(target[:3, :3] @ current[:3, :3].T).as_rotvec()
     pose[:3, :3] = (
-        Rotation.from_rotvec(rotation * min(1.0, max_step_rad / max(angular, 1e-12))).as_matrix()
+        Rotation.from_rotvec(rotation * min(1.0, max_step_rad / max(np.linalg.norm(rotation), 1e-12))).as_matrix()
         @ current[:3, :3]
     )
     return pose
@@ -52,17 +52,16 @@ def limit_pose_step(
 class ControllerMapper:
     """Hold the anchor of one relative-motion segment and filter the mapped TCP target."""
 
-    def __init__(self, settings: dict, home: np.ndarray, period_s: float):
+    def __init__(self, settings: dict, home: np.ndarray):
         self.scale = settings["scale"]
         self.rotation_scale = settings["rotation_scale"]
         self.max_linear_speed = settings["max_linear_speed_m_s"]
         self.max_angular_speed = math.radians(settings["max_angular_speed_deg_s"])
         self.deadband_m = settings["deadband_m"]
         self.deadband_rad = math.radians(settings["deadband_deg"])
-        self.period_s = period_s
-        self.vr_yaw_rad = 0.0
+        self.to_robot = Rotation.from_matrix(VR_TO_ROBOT)
         self.anchor_position: np.ndarray | None = None
-        self.anchor_quaternion: np.ndarray | None = None
+        self.anchor_inverse: Rotation | None = None
         self.pose_origin = home
         self.current_target = home
         self._accepted = home
@@ -73,48 +72,39 @@ class ControllerMapper:
     def calibrate_frame_from_headset(self, quaternion: np.ndarray) -> bool:
         """Take the headset's horizontal forward as robot +X; refuse when the operator looks up or down."""
         forward = Rotation.from_quat(quaternion).apply([0.0, 0.0, -1.0])
-        horizontal = np.array([forward[0], 0.0, forward[2]])
-        norm = np.linalg.norm(horizontal)
-        if norm < 0.2:
+        if math.hypot(forward[0], forward[2]) < 0.2:
             return False
-        horizontal /= norm
-        self.vr_yaw_rad = math.atan2(horizontal[2], horizontal[0]) + math.pi / 2
+        yaw = math.atan2(forward[2], forward[0]) + math.pi / 2
+        self.to_robot = Rotation.from_matrix(VR_TO_ROBOT) * Rotation.from_euler("y", yaw)
         return True
 
     def anchor(self, position: np.ndarray, quaternion: np.ndarray, pose_origin: np.ndarray) -> None:
         """Start a new relative-motion segment at the current controller pose and TCP pose."""
         self.anchor_position = np.asarray(position, float).copy()
-        self.anchor_quaternion = np.asarray(quaternion, float).copy()
+        self.anchor_inverse = Rotation.from_quat(quaternion).inv()
         self.pose_origin = self.current_target = self._accepted = self._filtered = pose_origin
         self._previous_hand = self.anchor_position.copy()
         self._hand_speed = 0.0
 
     def reset(self, pose: np.ndarray) -> None:
         """Forget the controller anchor and rest at this TCP pose; the next map anchors again."""
-        self.anchor_position = self.anchor_quaternion = None
+        self.anchor_position = self.anchor_inverse = None
         self.pose_origin = self.current_target = pose
 
     def map(self, position: np.ndarray, quaternion: np.ndarray, dt: float) -> np.ndarray:
         """Return the filtered, speed-limited TCP target for the current controller pose."""
-        if self.anchor_position is None or self.anchor_quaternion is None:
+        if self.anchor_position is None:
             self.anchor(position, quaternion, self.pose_origin)
-        assert self.anchor_position is not None and self.anchor_quaternion is not None
-        dt = min(max(dt, 1e-4), 2 * self.period_s)
         position = np.asarray(position, float)
         speed = float(np.linalg.norm(position - self._previous_hand)) / dt
         self._hand_speed += (1 - math.exp(-dt / HAND_SPEED_TIME_S)) * (speed - self._hand_speed)
         self._previous_hand = position.copy()
-        yaw = Rotation.from_euler("y", self.vr_yaw_rad)
         raw = self.pose_origin.copy()
-        raw[:3, 3] += VR_TO_ROBOT @ yaw.apply(position - self.anchor_position) * self.scale
-        relative = (
-            yaw
-            * (Rotation.from_quat(quaternion) * Rotation.from_quat(self.anchor_quaternion).inv())
-            * yaw.inv()
-        )
-        robot_relative = Rotation.from_matrix(VR_TO_ROBOT @ relative.as_matrix() @ VR_TO_ROBOT.T)
-        robot_relative = Rotation.from_rotvec(robot_relative.as_rotvec() * self.rotation_scale)
-        raw[:3, :3] = robot_relative.as_matrix() @ self.pose_origin[:3, :3]
+        raw[:3, 3] += self.to_robot.apply(position - self.anchor_position) * self.scale
+        relative = Rotation.from_quat(quaternion) * self.anchor_inverse
+        # A change of basis rotates the axis of the relative rotation, preserving its angle.
+        rotation = self.to_robot.apply(relative.as_rotvec()) * self.rotation_scale
+        raw[:3, :3] = Rotation.from_rotvec(rotation).as_matrix() @ self.pose_origin[:3, :3]
         # The deadband applies to input changes, never to the already rate-limited step.
         linear, angular = pose_distance(self._accepted, raw)
         accepted = self._accepted.copy()
@@ -134,7 +124,7 @@ class ControllerMapper:
 
     def frames_in_vr(self, flange_rotation: np.ndarray) -> tuple[list[float], list[float]]:
         """Return the robot base frame and a robot-frame rotation as WebXR quaternions (x, y, z, w)."""
-        robot_in_vr = Rotation.from_euler("y", self.vr_yaw_rad).inv() * Rotation.from_matrix(VR_TO_ROBOT.T)
+        robot_in_vr = self.to_robot.inv()
         return robot_in_vr.as_quat().tolist(), (
             robot_in_vr * Rotation.from_matrix(flange_rotation)
         ).as_quat().tolist()

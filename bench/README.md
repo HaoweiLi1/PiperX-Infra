@@ -59,7 +59,8 @@
   应答：`actions`，形状（步数, 7）。连接时发元数据：契约加 `protocol`、`model`、`chunk_size`、`n_action_steps`。
   客户端每次预测只把前 `n_action_steps` 步交给机械臂，最后一步到点时再取观测做下一次预测；这个数是 checkpoint 训练时的
   设置，`serve --execute-steps` 可以换。路点按观测时刻计时。模型的动作先裁到关节限位和夹爪量程内再交给机械臂。
-  `run_policy` 退出时报告平均推理耗时；推理或控制线程出错时结束本次运行并向调用方抛出异常。
+  `run_policy` 通过 `follow` 调用 `ModelPolicy.act`。到期后用第一条满足时间要求的反馈做预测，推理期间由独立控制进程继续执行当前动作。
+  `predict(row)` 只做单次预测，可用于 `select_action`。实时运行要求 `chunk`。推理或控制出错时向调用方抛出异常，退出时报告平均推理耗时。
   一个连接是一个回合，连接时模型状态清零。同一模型一次只接一个回合，防止相对动作引用另一条连接的关节状态。传输用 OpenPI 的 WebSocket 客户端和 msgpack。
 - 训练进程遇到两种见过的偶发崩溃（CUDA illegal memory access、SIGSEGV）时，从最后保存的步数起一个新进程续跑；
   没有新进展就停。其他错误直接失败。

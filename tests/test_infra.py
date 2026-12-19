@@ -262,6 +262,18 @@ class ServoClock:
         self.now += seconds
 
 
+class RecordingArm(MockArm):
+    """Keep the commands only for assertions on individual servo ticks."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sent = []
+
+    def send(self, joints_rad, gripper_m, gripper_force_n):
+        super().send(joints_rad, gripper_m, gripper_force_n)
+        self.sent.append((self.command.copy(), self.gripper_command, gripper_force_n))
+
+
 def servo_on_mock(monkeypatch, tmp_path, *, lag_s=0.02):
     """Return a started servo on a simulated arm at a pose inside the limits, with its clock and rows."""
     from src.robot import servo as module
@@ -269,7 +281,7 @@ def servo_on_mock(monkeypatch, tmp_path, *, lag_s=0.02):
     clock = ServoClock()
     limits = np.array(module.joint_position_limits())
     home = limits.mean(axis=1)
-    arm = MockArm(home, 0.02, lag_s=lag_s, clock=clock)
+    arm = RecordingArm(home, 0.02, lag_s=lag_s, clock=clock)
     rows = []
     servo = module.Servo(arm, rows.append, source="teleop", clock=clock, sleep=clock.sleep)
     servo.start()
@@ -371,6 +383,20 @@ def test_action_interpolates_its_waypoints_runs_out_and_is_validated_as_a_whole(
         with pytest.raises(ValueError, match=reason):
             servo.set_action(dataclasses.replace(chunk, **wrong))
     assert servo.action is None
+
+
+def test_servo_timestamps_the_command_after_the_feedback_it_uses(monkeypatch, tmp_path):
+    """A feedback timestamp obtained during read() cannot be in the command's future."""
+    _, servo, arm, clock, _, _ = servo_on_mock(monkeypatch, tmp_path)
+    read = arm.read
+
+    def delayed_read():
+        clock.sleep(0.001)
+        return read()
+
+    monkeypatch.setattr(arm, "read", delayed_read)
+    row = servo.step()
+    assert row["t_s"] == row["feedback_stamp_s"] == clock()
 
 
 def test_servo_follows_the_latest_action_and_records_its_source(monkeypatch, tmp_path):
@@ -488,8 +514,6 @@ def test_servo_exit_brakes_to_rest_and_the_next_program_starts_at_the_measured_s
 def test_control_starts_a_motion_within_its_start_tolerance_and_names_a_drifted_start(monkeypatch, tmp_path):
     """A motion starts while the measured joints are within the start tolerance the program gives; farther
     the caller gets StartDrifted. Other refusals raise ActionRejected."""
-    import threading
-
     from src.robot import control
     from src.robot.arm import Action, ActionRejected
 
@@ -498,24 +522,31 @@ def test_control_starts_a_motion_within_its_start_tolerance_and_names_a_drifted_
     positions = np.array([servo.command, servo.command + 0.001])
 
     def execute(offset_deg, tolerance_deg):
-        ctl.replies.clear()
-        ctl.trajectory = None
-        ctl.measured = servo.command + np.radians([offset_deg, 0.0, 0.0, 0.0, 0.0, 0.0])
+        ctl.stop()
+        measured = servo.command + np.radians([offset_deg, 0.0, 0.0, 0.0, 0.0, 0.0])
+        servo.feedback = dataclasses.replace(servo.feedback, joints_rad=measured)
         action = Action(positions, None, "program", 0.0, 0.1, period_s=servo.period_s, planned=True)
-        ctl.handle(dict(kind="act", id=1, action=action, start_tolerance_rad=np.radians(tolerance_deg)))
-        return ctl.replies[-1]["refusal"]
+        return ctl.handle(dict(kind="act", id=1, action=action, start_tolerance_rad=np.radians(tolerance_deg)))
 
     assert execute(0.7, 1.0) is None and ctl.trajectory is not None
-    ctl.handle(dict(kind="act", id=2, action=waypoint(None, 0.03, "program", 0.0, 0.1)))
-    assert ctl.replies[-1]["refusal"] == "A planned motion is running"
+    reason = ctl.handle(dict(kind="act", id=2, action=waypoint(None, 0.03, "program", 0.0, 0.1)))
+    assert reason == "A planned motion is running"
     assert execute(0.7, 0.5) == control.START_REFUSAL and ctl.trajectory is None
-    link = control.ArmLink.__new__(control.ArmLink)
-    link.changed, link.replies, link.sequence, link.stopped = threading.Condition(), {}, 0, None
+    link = control.ArmLink(control.ControlSpec(MockArm, "program", None, True))
     for refusal, error in ((control.START_REFUSAL, control.StartDrifted), ("The servo holds a fault", ActionRejected)):
-        link.commands = S(send=lambda message, refusal=refusal: link.replies.__setitem__(message["id"], refusal))
+        link.connection = S(send=lambda message, refusal=refusal: link.replies.__setitem__(message["id"], refusal))
         with pytest.raises(ValueError) as raised:
             link.request("act")
         assert type(raised.value) is error
+
+    def last_tick(message):
+        link.replies[message["id"]] = None
+        link.stopped = "closed"
+
+    link.connection = S(send=last_tick)
+    assert link.request("stop") == 3 and not link.replies
+    with pytest.raises(ValueError, match="closed"):
+        link.request("resume")
 
 
 def test_servo_can_interface_has_one_writer(monkeypatch, tmp_path):
@@ -860,6 +891,23 @@ def test_quest_teleop_holds_on_lost_tracking_and_resumes_without_the_lost_displa
     np.testing.assert_allclose(follow.joints_rad, command, atol=1e-6)
 
 
+def test_quest_held_buttons_do_not_toggle_recording_or_grip_again_after_left_tracking_drops():
+    teleop, joints, _ = quest_teleop()
+    pressed = quest_hand(thumbstick=True, squeeze=True)
+
+    def tick(left):
+        step = teleop.step(joints, 0.1, joints, left, quest_hand(), Rotation.identity().as_quat(), 0.02)
+        return step.events, teleop.gripper_hold
+
+    assert tick(quest_hand(x=True, thumbstick=True)) == ({"left_x"}, False)
+    tick(quest_hand())
+    assert tick(pressed) == ({"left_grip"}, True)
+    assert tick(None) == (set(), True)
+    assert tick(pressed) == (set(), True)
+    tick(quest_hand())
+    assert tick(pressed) == ({"left_grip"}, False)
+
+
 def test_quest_teleop_buttons_gripper_and_homing():
     """A/B and Y stay local, left grip reaches the program, the trigger closes progressively, Y homes at its own speed
     and B or a silent headset cancels it."""
@@ -1011,19 +1059,11 @@ def test_servo_stops_short_of_a_collision_and_can_move_back_out(monkeypatch, tmp
 # ---- Step motions on the servo (src.robot.motion) with the simulated arm; real time, no CAN. ----
 
 
-class RowLog:
-    """Keep every row an ArmMotion receives from its control process, for checks of the commanded path."""
-
-    def __init__(self, motion):
-        self.connection, self.rows = motion.rows, []
-        motion.rows = self  # The receiver looks the pipe up for every message.
-
-    def recv(self) -> dict:
-        """Receive one message of the control process and keep it when it is a row."""
-        message = self.connection.recv()
-        if "t_s" in message:
-            self.rows.append(message)
-        return message
+def recorded_commands(path, first):
+    """Read every command since the start of a move, with no gap in the telemetry window."""
+    rows = [row for row in json.loads(path.read_text())["rows"] if row["sequence"] >= first]
+    assert [row["sequence"] for row in rows] == list(range(first, rows[-1]["sequence"] + 1))
+    return np.array([row["command"]["joint_positions_rad"] for row in rows])
 
 
 class FailingArm(MockArm):
@@ -1073,9 +1113,8 @@ def motion_rig(tmp_path_factory):
     home = READY_JOINTS_RAD
     telemetry = tmp_path_factory.mktemp("servo") / "servo.json"
     motion = start_motion(functools.partial(MockArm, home, 0.05, lag_s=0.03), telemetry)
-    log = RowLog(motion)
     time.sleep(0.1)
-    yield S(motion=motion, chain=motion.planner.chain, home=home, rows=log.rows, telemetry=telemetry)
+    yield S(motion=motion, chain=motion.planner.chain, home=home, telemetry=telemetry)
     motion.close()
 
 
@@ -1194,13 +1233,14 @@ def test_motion_runs_a_plan_to_measured_arrival_and_stops_on_interruption(motion
         rig.motion.execute(plan, lambda: False)  # The arm is no longer at the start of this plan.
     back = rig.motion.planner.plan(plan["end_rad"], [motion_step("Back", pose["position_m"], pose["quaternion_xyzw"], "PTP")],
                            0.05)
-    begun, first = time.monotonic(), len(rig.rows)
+    first = json.loads(rig.telemetry.read_text())["rows"][-1]["sequence"]
+    begun = time.monotonic()
     rig.motion.execute(back, lambda: time.monotonic() - begun > 0.3)
     # Execute returns with the command at rest, short of the end, on the planned path.
     stopped = rig.motion.status()
     assert not np.any(rig.motion.row["velocity_rad_s"])
     assert not np.allclose(stopped["joint_positions_rad"], back["end_rad"], atol=1e-3)
-    commands = np.array([row["command_rad"] for row in rig.rows[first:]])
+    commands = recorded_commands(rig.telemetry, first)
     path = back["positions"]
     for command in commands[np.flatnonzero(np.any(np.diff(commands, axis=0), axis=1)) + 1]:
         segment = np.diff(path, axis=0)
@@ -1215,6 +1255,25 @@ def test_motion_runs_a_plan_to_measured_arrival_and_stops_on_interruption(motion
     rig.motion.execute(rest, lambda: False)
     np.testing.assert_allclose(rig.chain.fk(np.array(rig.motion.status()["joint_positions_rad"]))[:3, 3],
                                pose["position_m"], atol=1e-3)
+
+
+def test_motion_waits_for_braking_after_a_single_interrupt_pulse(motion_rig):
+    motion = motion_rig.motion
+    start = np.array(motion.row["command_rad"])
+    goal = start + [0.15, 0, 0, 0, 0, 0]
+    sent = False
+
+    def pulse():
+        nonlocal sent
+        if sent or abs(motion.row["velocity_rad_s"][0]) < 0.08:
+            return False
+        sent = True
+        return True
+
+    motion.move_joints(goal, "free", pulse)
+    assert sent and motion.row["plan_state"] == "stopped"
+    assert not np.any(motion.row["velocity_rad_s"])
+    assert start[0] < motion.row["command_rad"][0] < goal[0]
 
 
 def test_brake_along_stays_on_the_path_inside_the_acceleration_limit_and_ends_at_rest():
@@ -1284,15 +1343,15 @@ def test_motion_status_right_after_resume_is_the_command_the_next_plan_starts_fr
     rig.motion.execute(back, lambda: False)
 
 
-def test_control_process_follows_actions_within_the_limits_and_holds_when_they_run_out():
+def test_control_process_follows_actions_within_the_limits_and_holds_when_they_run_out(tmp_path):
     """Waypoints and chunks are followed inside the servo limits; one that ran out holds; a bad one is refused."""
     from src.robot.arm import Action
     from src.robot.control import ArmLink, ControlSpec
 
     home = READY_JOINTS_RAD
-    link = ArmLink(ControlSpec(functools.partial(MockArm, home, 0.05, lag_s=0.03), "teleop", None, True))
+    telemetry = tmp_path / "servo.json"
+    link = ArmLink(ControlSpec(functools.partial(MockArm, home, 0.05, lag_s=0.03), "teleop", telemetry, True))
     link.start()
-    log = RowLog(link)
     try:
         goal = home + np.deg2rad([5.0, 0, 0, 0, 0, 0])
         end = time.monotonic() + 0.8
@@ -1302,7 +1361,7 @@ def test_control_process_follows_actions_within_the_limits_and_holds_when_they_r
         np.testing.assert_allclose(link.row["command_rad"], goal, atol=1e-9)
         assert link.row["source"] == "teleop" and link.row["hold"] is None
         assert abs(link.row["command_gripper_m"] - 0.04) < 1e-9
-        commands = np.array([row["command_rad"] for row in log.rows])
+        commands = recorded_commands(telemetry, 0)
         velocity = np.diff(commands, axis=0) / link.period_s
         assert np.abs(velocity).max() <= link.max_speed * 1.001
         assert np.abs(np.diff(velocity, axis=0)).max() / link.period_s <= link.max_acceleration * 1.001
@@ -1340,6 +1399,48 @@ def test_motion_refuses_the_gripper_while_it_reports_itself_disabled():
         motion.close()
 
 
+def test_control_exits_with_an_unread_connection_and_preserves_the_last_reply(tmp_path):
+    """A stalled receiver must neither delay braking and exit nor lose the final acknowledgement."""
+    telemetry = tmp_path / "servo.json"
+    motion = start_motion(functools.partial(MockArm, READY_JOINTS_RAD, 0.05), telemetry)
+    try:
+        with motion.changed:
+            # Keep the receiver from consuming updates for longer than the former socket buffer held.
+            time.sleep(1.3)
+            motion.connection.send(dict(kind="stop", id=44))
+            motion.connection.send(None)
+            assert motion.process.wait(timeout=3) == 0
+            rows = json.loads(telemetry.read_text())["rows"]
+            assert rows[-1]["sequence"] > 0
+            assert motion.row["t_s"] == rows[-1]["command"]["monotonic_s"]
+        motion.receiver.join(3)
+        assert motion.replies == {44: None}
+        assert motion.stopped == "The arm control has been closed"
+    finally:
+        motion.close()
+
+
+def test_concurrent_requests_get_their_own_reply_and_close_releases_the_connection():
+    from concurrent.futures import ThreadPoolExecutor
+
+    motion = start_motion(functools.partial(DisabledGripperArm, READY_JOINTS_RAD, 0.05))
+
+    def request(i):
+        if i % 2:
+            with pytest.raises(ValueError, match="disabled"):
+                motion.request("act", action=waypoint(None, 0.03, "program", time.monotonic(), float("inf")))
+        else:
+            motion.resume()
+
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(request, range(24)))
+        assert not motion.replies and motion.row["command_gripper_m"] == pytest.approx(0.05)
+    finally:
+        motion.close()
+    assert motion.connection.closed and motion.process.returncode == 0
+
+
 def test_collision_model_arm_matches_the_station_kinematics():
     """The calibrated MuJoCo arm puts the TCP where the station kinematics do."""
 
@@ -1366,7 +1467,7 @@ def test_servo_brakes_a_moving_target_at_the_urdf_boundary(monkeypatch, tmp_path
     bound = servo.joint_limits[0, int(direction > 0)]
     start = home.copy()
     start[0] = bound - direction * 0.15
-    arm = MockArm(start, 0.02, lag_s=0.02, clock=clock)
+    arm = RecordingArm(start, 0.02, lag_s=0.02, clock=clock)
     servo = module.Servo(arm, rows.append, source="teleop", clock=clock)
     servo.start()
     for tick in range(180):

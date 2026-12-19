@@ -88,7 +88,7 @@ class Planner:
             if step["planner"] == "PTP":
                 path = self._joint_path(joints, self._solve(target, joints))
             elif step["planner"] == "LIN":
-                path = self._line_path(joints, [target])
+                path = self._line_path(joints, target)
             else:
                 raise ValueError(f"Unknown planner {step['planner']}")
             paths.append(self._checked(path, opening_m, step["name"]))
@@ -121,7 +121,7 @@ class Planner:
                 overlap = self._blend(positions[-1 - free:], motion, steps[index - 1], step, opening_m)[0]
             positions = self._joined(positions, motion, overlap)
             free = len(motion) - 1 - overlap
-        return self._plan([positions], start_rad, opening_m)
+        return self._plan(positions, opening_m)
 
     @staticmethod
     def _joined(before: np.ndarray, after: np.ndarray, overlap: int) -> np.ndarray:
@@ -179,27 +179,29 @@ class Planner:
         acceleration = (float(np.max(np.abs(np.diff(velocity, axis=0)))) / period
                         / (self.max_acceleration * fractions["joint"][1]))
         if cartesian:
-            fractions = fractions["tcp"]
-            poses = [self.chain.fk(joints) for joints in samples]
-            linear = np.diff([pose[:3, 3] for pose in poses], axis=0) / period
-            rotations = Rotation.from_matrix([pose[:3, :3] for pose in poses])
-            turning = (rotations[:-1].inv() * rotations[1:]).magnitude() / period
-            change = np.linalg.norm(np.diff(linear, axis=0), axis=1) / period
-            speed = max(speed,
-                        float(np.max(np.linalg.norm(linear, axis=1))) / (self.tcp_speed * fractions[0]),
-                        float(np.max(turning)) / (self.tcp_rotation_speed * fractions[0]))
-            acceleration = max(acceleration, float(np.max(change)) / (self.tcp_acceleration * fractions[1]))
+            translation, turning, change = self._tcp_rates(samples, period)
+            speed = max(speed, translation / fractions["tcp"][0], turning / fractions["tcp"][0])
+            acceleration = max(acceleration, change / fractions["tcp"][1])
         return speed, acceleration
+
+    def _tcp_rates(self, samples: np.ndarray, dt: float) -> tuple[float, float, float]:
+        """Peak linear speed, angular speed and linear acceleration as fractions of the station limits."""
+        poses = np.array([self.chain.fk(joints) for joints in samples])
+        linear = np.diff(poses[:, :3, 3], axis=0) / dt
+        rotations = Rotation.from_matrix(poses[:, :3, :3])
+        turning = (rotations[:-1].inv() * rotations[1:]).magnitude() / dt
+        change = np.linalg.norm(np.diff(linear, axis=0), axis=1) / dt
+        return (np.max(np.linalg.norm(linear, axis=1)) / self.tcp_speed,
+                np.max(turning) / self.tcp_rotation_speed, change.max(initial=0) / self.tcp_acceleration)
 
     def plan_joints(self, start_rad, goal_rad, profile: str, opening_m: float) -> dict:
         """Plan a straight joint-space motion to the goal joints, ending at rest."""
         path = self._joint_path(np.asarray(start_rad, float), np.asarray(goal_rad, float))
         timed = self._timed(self._checked(path, opening_m, "joint motion"), profile, cartesian=False)
-        return self._plan([timed], start_rad, opening_m)
+        return self._plan(timed, opening_m)
 
-    def _plan(self, samples: list[np.ndarray], start_rad, opening_m) -> dict:
+    def _plan(self, positions: np.ndarray, opening_m: float) -> dict:
         """Assemble the per-tick samples of a plan; ValueError when a sample leaves the URDF joint limits."""
-        positions = np.concatenate(samples)
         low, high = self.joint_limits[:, 0], self.joint_limits[:, 1]
         outside = np.flatnonzero(np.any((positions < low) | (positions > high), axis=0))
         if outside.size:
@@ -208,23 +210,23 @@ class Planner:
             raise ActionRejected(f"The arm {where} outside the URDF joint limits ({joints})")
         return dict(
             positions=positions,
-            start_rad=list(start_rad),
+            start_rad=positions[0].tolist(),
             end_rad=positions[-1].tolist(),
             duration_s=(len(positions) - 1) * self.period_s,
             opening_m=opening_m,
         )
 
-    def _solve(self, target: np.ndarray, seed: np.ndarray, *, evaluations: int = 200) -> np.ndarray:
-        """Return joints that reach the target pose, preferring the solution nearest the seed."""
-        for start in (seed, *(np.asarray(other) for other in SEEDS_RAD)):
-            result = self.chain.solve(target, start, rotation_weight=1.0, max_evaluations=evaluations)
-            reached = self.chain.fk(result.x)
-            if (
-                np.linalg.norm(reached[:3, 3] - target[:3, 3]) <= POSITION_TOLERANCE_M
-                and Rotation.from_matrix(reached[:3, :3] @ target[:3, :3].T).magnitude()
-                <= ROTATION_TOLERANCE_RAD
-            ):
+    def _solve(self, target: np.ndarray, seed: np.ndarray, *, line: bool = False) -> np.ndarray:
+        """Keep the current IK branch on a line. A point move can use alternate seeds."""
+        starts = (seed,) if line else (seed, *SEEDS_RAD)
+        for start in starts:
+            result = self.chain.solve(target, start, rotation_weight=1.0, max_evaluations=60 if line else 200)
+            if (np.linalg.norm(result.fun[:3]) <= POSITION_TOLERANCE_M
+                    and np.linalg.norm(result.fun[3:6]) <= ROTATION_TOLERANCE_RAD
+                    and (not line or np.max(np.abs(result.x - seed)) <= BRANCH_STEP_RAD)):
                 return result.x
+        if line:
+            raise ValueError("The straight line leaves the arm's reach")
         raise ValueError("The target pose is outside the arm's reach")
 
     def _joint_path(self, start: np.ndarray, goal: np.ndarray) -> np.ndarray:
@@ -232,36 +234,21 @@ class Planner:
         count = max(1, math.ceil(float(np.max(np.abs(goal - start))) / JOINT_STEP_RAD))
         return start + np.linspace(0.0, 1.0, count + 1)[:, None] * (goal - start)
 
-    def _line_path(self, start: np.ndarray, targets: list[np.ndarray]) -> np.ndarray:
-        """Return joints along straight TCP lines from the start pose through the targets."""
-        path = [start]
+    def _line_path(self, start: np.ndarray, target: np.ndarray) -> np.ndarray:
+        """Interpolate one straight TCP segment, solving from the previous sample."""
         pose = self.chain.fk(start)
-        for target in targets:
-            linear = float(np.linalg.norm(target[:3, 3] - pose[:3, 3]))
-            rotations = Rotation.from_matrix([pose[:3, :3], target[:3, :3]])
-            angular = float((rotations[0].inv() * rotations[1]).magnitude())
-            count = max(1, math.ceil(max(linear / LINE_STEP_M, angular / LINE_STEP_RAD)))
-            slerp = Slerp([0.0, 1.0], rotations)
-            for fraction in np.linspace(0.0, 1.0, count + 1)[1:]:
-                sample = np.eye(4)
-                sample[:3, 3] = pose[:3, 3] + fraction * (target[:3, 3] - pose[:3, 3])
-                sample[:3, :3] = slerp(fraction).as_matrix()
-                joints = self._solve_near(sample, path[-1])
-                path.append(joints)
-            pose = target
+        delta = target[:3, 3] - pose[:3, 3]
+        rotations = Rotation.from_matrix([pose[:3, :3], target[:3, :3]])
+        angular = (rotations[0].inv() * rotations[1]).magnitude()
+        count = max(1, math.ceil(max(np.linalg.norm(delta) / LINE_STEP_M, angular / LINE_STEP_RAD)))
+        fractions = np.linspace(0.0, 1.0, count + 1)[1:]
+        path = [start]
+        for fraction, rotation in zip(fractions, Slerp([0.0, 1.0], rotations)(fractions).as_matrix()):
+            sample = np.eye(4)
+            sample[:3, 3] = pose[:3, 3] + fraction * delta
+            sample[:3, :3] = rotation
+            path.append(self._solve(sample, path[-1], line=True))
         return np.array(path)
-
-    def _solve_near(self, target: np.ndarray, previous: np.ndarray) -> np.ndarray:
-        """Return the joints of one line sample continuing from the previous sample's solution."""
-        result = self.chain.solve(target, previous, rotation_weight=1.0, max_evaluations=60)
-        reached = self.chain.fk(result.x)
-        if (
-            np.linalg.norm(reached[:3, 3] - target[:3, 3]) > POSITION_TOLERANCE_M
-            or Rotation.from_matrix(reached[:3, :3] @ target[:3, :3].T).magnitude() > ROTATION_TOLERANCE_RAD
-            or float(np.max(np.abs(result.x - previous))) > BRANCH_STEP_RAD
-        ):
-            raise ValueError("The straight line leaves the arm's reach")
-        return result.x
 
     def _checked(self, path: np.ndarray, opening_m: float, name: str) -> np.ndarray:
         """Return the path when no sample goes deeper into contact than its start; else ValueError."""
@@ -307,18 +294,9 @@ class Planner:
         if cartesian:
             # Stretch the timing until the TCP stays inside the profile's translation and rotation limits.
             times = np.linspace(0.0, duration, max(2, math.ceil(duration / period) + 1))
-            poses = [self.chain.fk(joints) for joints in trajectory(times)]
-            dt = times[1] - times[0]
-            linear = np.diff([pose[:3, 3] for pose in poses], axis=0) / dt
-            rotations = Rotation.from_matrix([pose[:3, :3] for pose in poses])
-            turning = (rotations[:-1].inv() * rotations[1:]).magnitude() / dt
-            change = np.linalg.norm(np.diff(linear, axis=0), axis=1) / dt if len(linear) > 1 else np.zeros(1)
-            duration *= max(
-                1.0,
-                float(np.max(np.linalg.norm(linear, axis=1))) / (self.tcp_speed * tcp[0]),
-                float(np.max(turning)) / (self.tcp_rotation_speed * tcp[0]),
-                math.sqrt(float(np.max(change)) / (self.tcp_acceleration * tcp[1] * acceleration_share)),
-            )
+            translation, turning, change = self._tcp_rates(trajectory(times), times[1] - times[0])
+            duration *= max(1.0, translation / tcp[0], turning / tcp[0],
+                            math.sqrt(change / (tcp[1] * acceleration_share)))
         ticks = max(1, math.ceil(duration / period))
         timed = trajectory(np.linspace(0.0, float(trajectory.duration), ticks + 1))
         timed[0], timed[-1] = path[0], path[-1]

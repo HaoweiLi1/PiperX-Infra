@@ -26,8 +26,6 @@ from src.robot.ik import Chain
 from src.robot.planner import Planner
 from src.utils.config import load
 
-WAIT_POLL_S = 0.005  # Polling period of a caller waiting for a motion, seconds.
-
 
 def station_arm() -> Callable[[], Arm]:
     """Return the factory of the station arm's driver; another driver is named here."""
@@ -112,25 +110,22 @@ class ArmMotion(ArmLink):
                         planned=True)
         number = self.request("act", action=action, start_tolerance_rad=tolerance)
 
-        def ended() -> bool:
-            """Return whether this plan's motion has ended."""
-            row = self.row
+        def ended(row):
             return row["plan"] == number and row["plan_state"] != "running"
 
-        self._wait(ended, interrupted, plan["duration_s"] + self.arrival_timeout_s, "The motion did not finish in time")
-        if interrupted():
-            # Stop brakes along the planned path; the caller gets the arm back at rest.
+        def arrived(row):
+            return np.max(np.abs(np.asarray(row["measured_rad"]) - positions[-1])) <= self.planner.position_tolerance
+
+        result = self._wait(ended, interrupted, plan["duration_s"] + self.arrival_timeout_s,
+                            "The motion did not finish in time")
+        if result is None:
+            # An interrupt can be a pulse. Once Stop was sent, wait for braking even if it clears.
             self._wait(ended, lambda: False, self.arrival_timeout_s, "The motion did not brake to rest in time")
-            return
-        if self.row["plan_state"] != "done":
-            raise ActionRejected(self.row["plan_state"])
-        goal = positions[-1]
-        self._wait(
-            lambda: self._error(goal) <= self.planner.position_tolerance,
-            interrupted,
-            self.arrival_timeout_s,
-            "The measured joints did not arrive at the end of the motion",
-        )
+        elif result["plan_state"] != "done":
+            raise ActionRejected(result["plan_state"])
+        else:
+            self._wait(arrived, interrupted, self.arrival_timeout_s,
+                       "The measured joints did not arrive at the end of the motion")
 
     def move_joints(self, goal_rad, profile: str, interrupted: Callable[[], bool]) -> None:
         """Plan and execute from the held command. Only an explicit resume clears a servo fault."""
@@ -147,21 +142,22 @@ class ArmMotion(ArmLink):
         """Clear a servo fault and continue from the measured joints."""
         self.request("resume")
 
-    def _error(self, goal: np.ndarray) -> float:
-        """Return the largest measured joint distance from goal."""
-        return float(np.max(np.abs(np.asarray(self.row["measured_rad"]) - goal)))
-
-    def _wait(
-        self, done: Callable[[], bool], interrupted: Callable[[], bool], timeout_s: float, reason: str
-    ) -> None:
-        """Wait for done; an interruption stops the motion and returns, the timeout stops it and raises."""
+    def _wait(self, done: Callable[[dict], bool], interrupted: Callable[[], bool], timeout_s: float,
+              reason: str) -> dict | None:
+        """Return the row that satisfied the condition, or None when interrupted."""
         deadline = time.monotonic() + timeout_s
-        while not done():
+        while True:
+            with self.changed:
+                row = self.row
+                if done(row):
+                    return row
+                self.require_running()
             if interrupted():
                 self.stop()
-                return
-            self.require_running()
+                return None
             if time.monotonic() > deadline:
                 self.stop()
                 raise ActionRejected(reason)
-            time.sleep(WAIT_POLL_S)
+            with self.changed:
+                # External interruption and timeout remain observable if the driver stalls.
+                self.changed.wait(self.period_s)

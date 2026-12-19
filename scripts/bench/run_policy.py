@@ -7,14 +7,13 @@ Each prediction runs alongside the servo and is timed from the observed state in
 
 import argparse
 import threading
-import time
 from contextlib import closing, nullcontext
 
 import numpy as np
 
 from src.camera.cameras import CameraViews, cache_readers, rendered_views
 from src.policy.model import ModelPolicy, PolicyClient
-from src.robot.control import following
+from src.robot.control import follow
 from src.robot.motion import ArmMotion, open_arm
 from src.utils.config import load
 from src.utils.dataset import observation, view_shapes
@@ -39,12 +38,11 @@ def observations(source: str):
 def run(policy: ModelPolicy, arm: ArmMotion, ready: np.ndarray, leave: threading.Event) -> None:
     """Bring the arm to the ready joints (rad) by a planned motion, then follow the policy until asked to leave."""
     policy.require_chunk()
-    arm.move_joints(ready, "free", leave.is_set)
-    policy.state = arm.row
-
-    with following(arm, policy, leave):
-        while not leave.is_set():
-            leave.wait(max(0.0, policy.infer_once() - time.monotonic()))
+    try:
+        arm.move_joints(ready, "free", leave.is_set)
+        follow(arm, policy, leave)
+    finally:
+        leave.set()
 
 
 def main() -> None:
@@ -56,7 +54,7 @@ def main() -> None:
     parser.add_argument("--images", choices=("black", "mujoco", "cameras"), default="black",
                         help="black test frames, rendered arm, or station camera caches")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=load("ports")["policy_server"])
+    parser.add_argument("--port", type=int)
     parser.add_argument("--task", required=True, help="instruction text given to the model")
     args = parser.parse_args()
     ready = np.deg2rad(np.asarray(load("policy")["ready_joints_deg"], float))

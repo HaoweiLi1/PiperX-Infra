@@ -110,8 +110,7 @@ class GraspAssist:
         except TimeoutError:
             self.message = "Posture solver busy; release and select again."
             return False
-        goal = chain.fk(result.x)
-        if Rotation.from_matrix(self.rotation @ goal[:3, :3].T).magnitude() > POSTURE_TOLERANCE_RAD:
+        if np.linalg.norm(result.fun[3:6]) > POSTURE_TOLERANCE_RAD:
             self.message = "Move inward, then select the posture again."
             return False
         delta = result.x - joints_rad

@@ -92,7 +92,10 @@ class Action:
         last = 0 if rows is None else len(rows) - 1
         if now_s - self.start_s > last * self.period_s + self.valid_s:
             return None
-        place = 0.0 if last == 0 else min(max((now_s - self.start_s) / self.period_s, 0.0), float(last))
+        if last == 0:
+            return Setpoint(None if self.joints_rad is None else self.joints_rad[0],
+                            None if self.gripper_m is None else float(self.gripper_m[0]), self.velocity_rad_s)
+        place = min(max((now_s - self.start_s) / self.period_s, 0.0), float(last))
         lower = int(place)
         upper, share = min(lower + 1, last), place - lower
 
@@ -178,24 +181,24 @@ class MockArm:
         self.command = self.joints_rad.copy()
         self.gripper_command = self.gripper_m
         self.updated_s = clock()
-        self.sent: list[tuple[np.ndarray, float, float]] = []
+
+    def _advance(self, now: float) -> None:
+        """Integrate the previous command until a read or a change of command."""
+        gain = 1 - np.exp(-(now - self.updated_s) / self.lag_s)
+        self.joints_rad = self.joints_rad + gain * (self.command - self.joints_rad)
+        self.gripper_m += gain * (self.gripper_command - self.gripper_m)
+        self.updated_s = now
 
     def read(self) -> ArmState:
         """Advance the simulated joints to now and return them as fresh feedback."""
         now = self.clock()
-        gain = 1 - np.exp(-(now - self.updated_s) / self.lag_s)
-        previous = self.joints_rad
-        self.joints_rad = self.joints_rad + gain * (self.command - self.joints_rad)
-        self.gripper_m += gain * (self.gripper_command - self.gripper_m)
-        velocity = (
-            (self.joints_rad - previous) / (now - self.updated_s) if now > self.updated_s else np.zeros(6)
-        )
-        self.updated_s = now
+        previous, elapsed = self.joints_rad, now - self.updated_s
+        self._advance(now)
+        velocity = (self.joints_rad - previous) / elapsed if elapsed > 0 else np.zeros(6)
         return ArmState(self.joints_rad.copy(), float(self.gripper_m), now, velocity, np.zeros(6), 0.0, True)
 
     def send(self, joints_rad: np.ndarray, gripper_m: float, gripper_force_n: float) -> None:
         """Accept one command as the new setpoint."""
-        self.read()
+        self._advance(self.clock())
         self.command = np.asarray(joints_rad, float).copy()
         self.gripper_command = float(gripper_m)
-        self.sent.append((self.command.copy(), self.gripper_command, float(gripper_force_n)))

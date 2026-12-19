@@ -7,6 +7,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = REPO_ROOT / "config"
+SHARED_MEMORY_DIR = Path("/dev/shm")
 # Run outputs, diagnostics and runtime state (not tracked); conclusions go to the owning README.
 LOGS_DIR = REPO_ROOT / "logs"
 RUNTIME_DIR = LOGS_DIR / "runtime"

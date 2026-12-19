@@ -22,14 +22,12 @@ import queue
 import time
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from src.robot.arm import Action, waypoint
 from src.robot.ik import Chain
 from src.teleop.grasp_assist import GraspAssist
 from src.teleop.mapping import ControllerMapper, blend_pose, pose_distance
 from src.teleop.vr_server import ControllerState, VRServer
-from src.utils.config import load
 
 FOLLOW_EPSILON_M = 1e-7  # A target closer than this to the last sent pose needs no new solve, metres.
 FOLLOW_EPSILON_RAD = math.radians(1e-4)  # The same for rotation, radians.
@@ -49,8 +47,8 @@ class TeleopStep:
     tracking: bool  # Right controller pose received.
     deadman: bool
     ik_ok: bool
-    homing: bool
-    home_reached: bool  # True only on the tick the home pose is reached.
+    homing: bool = False
+    home_reached: bool = False  # True only on the tick the home pose is reached.
 
 
 class QuestTeleop:
@@ -70,22 +68,18 @@ class QuestTeleop:
         self.max_joint_speed, self.max_joint_acceleration = max_joint_speed, max_joint_acceleration
         self.home_joints = np.deg2rad(np.asarray(settings["home"]["joints_deg"], float))
         self.home_pose = chain.fk(self.home_joints)
-        self.mapper = ControllerMapper(settings["mapping"], self.home_pose, period_s)
+        self.mapper = ControllerMapper(settings["mapping"], self.home_pose)
         self.grasp = GraspAssist()
         self.joint_target: np.ndarray | None = None
         self.last_sent_pose = self.home_pose
         self.homing = False
-        self._home_target: np.ndarray | None = None
         self.ik_ok = True
         self.ik_failure_kind = ""
         self.ik_failure_reason = ""
-        self.ik_position_error_m: float | None = None
-        self.ik_rotation_error_rad: float | None = None
         self.ik_solve_s = 0.0
         self._gripper_velocity = 0.0
         self.gripper_hold = False
-        self._hold_button_ready = False
-        self._buttons_previous: dict[str, bool] = {}
+        self._buttons_previous = {"left_stick"}  # Require one observed release before the first toggle.
         self.advancing = False
         self._advance_origin = self.home_pose
         self._advance_distance_m = 0.0
@@ -101,7 +95,7 @@ class QuestTeleop:
         self.grasp = GraspAssist()
         self.advancing = False
         self.homing = True
-        self._home_target = None
+        self.joint_target = None
 
     def step(
         self,
@@ -115,9 +109,9 @@ class QuestTeleop:
     ) -> TeleopStep:
         """Decide this tick's joint and gripper targets from the controllers and the current command."""
         settings = self.settings
-        command = np.asarray(command_rad, float).copy()
+        command = np.asarray(command_rad, float)
         dt = min(max(dt, 1e-4), 2 * self.period_s)
-        if self.joint_target is None:
+        if self.joint_target is None and not self.homing:
             self._hold_at(command)
             self.mapper.reset(self.last_sent_pose)
         events = self._button_events(left, right)
@@ -129,28 +123,25 @@ class QuestTeleop:
         elif left is not None and not advance_pressed:
             self._advance_tracking_lost = False
 
-        def hold(gripper: float, *, tracking: bool, deadman: bool, ik_ok: bool) -> TeleopStep:
-            """Keep the joints at the current command."""
-            return TeleopStep(None, gripper, True, events, tracking, deadman, ik_ok, False, False)
+        def hold(gripper: float, *, deadman=False, ik_ok=True) -> TeleopStep:
+            return TeleopStep(None, gripper, True, events, right is not None, deadman, ik_ok)
 
         # A held enable resumes from fresh poses, without carrying lost hand displacement.
         tracking_missing = right is None or (self._advance_tracking_lost and left is None)
         recovered = self._tracking_interrupted and not tracking_missing
-        if tracking_missing:
-            self._tracking_interrupted = True
-        if recovered and right is not None:
-            self._tracking_interrupted = self._advance_tracking_lost = False
+        self._tracking_interrupted = tracking_missing
+        if recovered:
+            self._advance_tracking_lost = False
             self.needs_release = False
             self.input_message = ""
             self.advancing = False
             self.ik_ok = True
             self._gripper_velocity = 0.0
-            self._hold_at(command)
-            self.mapper.anchor(right.position, right.quaternion, self.last_sent_pose)
             # Held A/B/Y/stick buttons are not new actions after a missing packet.
             events.clear()
             if not self.homing:
-                return hold(gripper_m, tracking=True, deadman=False, ik_ok=True)
+                self._anchor(command, right)
+                return hold(gripper_m)
 
         if "left_x" in events:
             if grip_pressed or advance_pressed or self.homing:
@@ -168,10 +159,11 @@ class QuestTeleop:
         if tracking_missing:
             self.needs_release = True
             self.input_message = "Tracking interrupted. Holding; held enable resumes when tracking returns."
-        elif not grip_pressed and not advance_pressed and not self._advance_tracking_lost:
+        elif not grip_pressed and not advance_pressed:
             self.needs_release = False
             self.input_message = ""
-        deadman = (grip_pressed or advance_pressed) and self.frame_calibrated and not self.needs_release
+        enabled = self.frame_calibrated and not self.needs_release
+        deadman = enabled and (grip_pressed or advance_pressed)
 
         if "left_y" in events:
             events.remove("left_y")
@@ -181,78 +173,53 @@ class QuestTeleop:
         if self.homing and ("right_b" in events or right is None):
             # Without the right controller (also a silent headset) B could not cancel: the home motion ends, and
             # left Y starts it again. Observed on stale headset data: the home target kept advancing.
-            self.homing, self._home_target = False, None
+            self.homing = False
             self._hold_at(command)
             events.discard("right_b")
             events.add("home_cancelled")
-            return hold(gripper_m, tracking=right is not None, deadman=False, ik_ok=True)
+            return hold(gripper_m)
 
         # A and B select grasp postures; they are consumed here and never reach the program.
         for button, mode in (("right_a", "vertical"), ("right_b", "parallel")):
-            if (
-                button in events
-                and right is not None
-                and self.frame_calibrated
-                and not self.needs_release
-                and not self.homing
-            ):
-                self._hold_at(command)
+            if button in events and enabled and not self.homing:
+                self._anchor(command, right)
                 self.grasp.select(mode, self.last_sent_pose, self.chain.tool[:3, :3])
-                self.mapper.anchor(right.position, right.quaternion, self.last_sent_pose)
                 self.advancing = False
         events.difference_update({"right_a", "right_b"})
 
         if "left_stick" in events:
-            if self.gripper_hold:
-                self.gripper_hold = False
-            elif right is not None and self.frame_calibrated and not self.needs_release and not self.homing:
-                self.gripper_hold = True
-        events.discard("left_stick")
+            events.remove("left_stick")
+            self.gripper_hold = not self.gripper_hold and enabled and not self.homing
 
-        gripper_target = gripper_m
-        if right is not None and not self.needs_release and self.frame_calibrated:
-            gripper_target = self._soft_gripper(gripper_m, 1.0 if self.gripper_hold else right.trigger, dt)
+        gripper = gripper_m
+        if enabled:
+            gripper = self._soft_gripper(gripper_m, 1.0 if self.gripper_hold else right.trigger, dt)
         else:
             self._gripper_velocity = 0.0
 
         if self.homing:
             self.needs_release = True
             reached = self._home_step(np.asarray(measured_rad, float), dt)
-            target = self.home_joints if reached or self._home_target is None else self._home_target
-            return TeleopStep(
-                target.copy(),
-                gripper_target,
-                False,
-                events,
-                right is not None,
-                deadman,
-                True,
-                not reached,
-                reached,
-            )
+            return TeleopStep(self.joint_target.copy(), gripper, False, events, True, deadman, True,
+                              homing=self.homing, home_reached=reached)
 
         if not self.frame_calibrated:
-            return hold(gripper_m, tracking=right is not None, deadman=False, ik_ok=self.ik_ok)
-        gripper = gripper_target if right is not None and not self.needs_release else gripper_m
-        if right is None:
-            self.grasp.interrupt()
-            self.advancing = False
-            self.joint_target = command.copy()
-            return hold(gripper, tracking=False, deadman=False, ik_ok=self.ik_ok)
-
+            return hold(gripper_m, ik_ok=self.ik_ok)
         if not deadman:
-            # Clutch released: re-anchor so the next grip continues from the current command.
             self.grasp.interrupt()
             self.advancing = False
-            self._hold_at(command)
-            self.mapper.anchor(right.position, right.quaternion, self.last_sent_pose)
-            if not grip_pressed:
-                self.ik_ok = True
-            return hold(gripper, tracking=True, deadman=False, ik_ok=self.ik_ok)
+            if right is None:
+                self.joint_target = command.copy()
+            else:
+                # Clutch released: continue the next grip from the current command.
+                self._anchor(command, right)
+                if not grip_pressed:
+                    self.ik_ok = True
+            return hold(gripper, ik_ok=self.ik_ok)
 
         if not grip_pressed:
             self.grasp.interrupt()
-        if self.grasp.pending and grip_pressed:
+        elif self.grasp.pending:
             self.ik_ok = self.grasp.plan(
                 self.chain,
                 command,
@@ -267,14 +234,12 @@ class QuestTeleop:
             if not self.ik_ok:
                 self.grasp.mode, self.grasp.rotation = "free", None
                 self.ik_failure_reason, self.ik_failure_kind = self.grasp.message, "grasp_posture"
-                return hold(gripper, tracking=True, deadman=True, ik_ok=False)
+                return hold(gripper, deadman=True, ik_ok=False)
         if self.grasp.path is not None:
             joints = self.grasp.advance(dt)
-            self.joint_target = joints.copy()
-            self.last_sent_pose = self.chain.fk(joints)
-            self.mapper.anchor(right.position, right.quaternion, self.last_sent_pose)
+            self._anchor(joints, right)
             self.advancing = False
-            return TeleopStep(joints, gripper, False, events, True, True, True, False, False)
+            return TeleopStep(joints, gripper, False, events, True, True, True)
 
         freeze = False
         if advance_pressed or self.advancing:
@@ -312,27 +277,15 @@ class QuestTeleop:
             if joints is None:
                 # Discard the unreachable displacement as a complete hand and robot anchor pair. Reach limits
                 # do not latch the release interlock: moving back or sideways works without letting go.
-                self._hold_at(command)
-                self.mapper.anchor(right.position, right.quaternion, self.last_sent_pose)
+                self._anchor(command, right)
                 self.ik_ok = False
             else:
                 self.joint_target = joints
                 self.last_sent_pose = target
                 self.ik_ok = True
-        assert self.joint_target is not None
         if not self.ik_ok:
-            return hold(gripper, tracking=True, deadman=not self.needs_release, ik_ok=False)
-        return TeleopStep(
-            self.joint_target.copy(),
-            gripper,
-            freeze,
-            events,
-            True,
-            not self.needs_release,
-            True,
-            False,
-            False,
-        )
+            return hold(gripper, deadman=True, ik_ok=False)
+        return TeleopStep(self.joint_target.copy(), gripper, freeze, events, True, True, True)
 
     def flange_rotation(self, joints_rad: np.ndarray) -> np.ndarray:
         """Return the flange (link6) rotation in `base_link` for the headset's gripper axes."""
@@ -347,12 +300,16 @@ class QuestTeleop:
         self.joint_target = command.copy()
         self.last_sent_pose = self.chain.fk(command)
 
+    def _anchor(self, joints: np.ndarray, right: ControllerState) -> None:
+        """Reset the joint and controller references to the same instant."""
+        self._hold_at(joints)
+        self.mapper.anchor(right.position, right.quaternion, self.last_sent_pose)
+
     def _solve(self, target: np.ndarray, seed: np.ndarray) -> np.ndarray | None:
         """Solve one continuous local IK step inside the tolerances and the time budget, else None."""
         settings = self.settings["ik"]
         started = time.perf_counter()
         self.ik_failure_kind = self.ik_failure_reason = ""
-        self.ik_position_error_m = self.ik_rotation_error_rad = None
         try:
             result = self.chain.solve(
                 target,
@@ -362,15 +319,10 @@ class QuestTeleop:
                 regularization=settings["regularization"],
                 deadline_s=started + settings["time_budget_s"],
             )
-            reached = self.chain.fk(result.x)
-            self.ik_position_error_m = float(np.linalg.norm(reached[:3, 3] - target[:3, 3]))
-            self.ik_rotation_error_rad = float(
-                Rotation.from_matrix(target[:3, :3] @ reached[:3, :3].T).magnitude()
-            )
-            # An iteration limit is no failure when the bounded solution already meets the tolerances.
-            if self.ik_position_error_m <= settings[
-                "position_tolerance_m"
-            ] and self.ik_rotation_error_rad <= math.radians(settings["rotation_tolerance_deg"]):
+            # The solver already returned the position and weighted rotation residuals.
+            rotation_limit = math.radians(settings["rotation_tolerance_deg"]) * settings["rotation_weight"]
+            if (np.linalg.norm(result.fun[:3]) <= settings["position_tolerance_m"]
+                    and np.linalg.norm(result.fun[3:6]) <= rotation_limit):
                 return result.x
             self.ik_failure_kind = "iteration_limit" if result.status == 0 else "pose_limit"
             self.ik_failure_reason = "Movement limited. Move back or sideways to continue."
@@ -407,42 +359,32 @@ class QuestTeleop:
     def _home_step(self, measured: np.ndarray, dt: float) -> bool:
         """Step the home target at the homing speed; return True once the measured joints reach home."""
         settings = self.settings["home"]
-        if self._home_target is None:
-            self._home_target = measured.copy()
-        reached = float(np.max(np.abs(self.home_joints - measured))) <= math.radians(
-            settings["reached_tolerance_deg"]
-        )
+        reached = self.home_remaining_rad(measured) <= math.radians(settings["reached_tolerance_deg"])
         if reached:
             self.homing = False
-            self._home_target = None
             self.joint_target = self.home_joints.copy()
         else:
+            previous = measured if self.joint_target is None else self.joint_target
             step = math.radians(settings["max_joint_speed_deg_s"]) * dt
-            self._home_target = self._home_target + np.clip(self.home_joints - self._home_target, -step, step)
+            self.joint_target = previous + np.clip(self.home_joints - previous, -step, step)
         self.last_sent_pose = self.home_pose
         self.mapper.reset(self.home_pose)
         return reached
 
     def _button_events(self, left: ControllerState | None, right: ControllerState | None) -> set[str]:
         """Return the buttons that went down since the last tick."""
-        current = {
-            # Some WebXR runtimes report the left face buttons as a/b instead of x/y.
-            "left_x": left is not None and (left.pressed("x") or left.pressed("b")),
-            "left_y": left is not None and (left.pressed("y") or left.pressed("a")),
-            "left_grip": left is not None and left.squeeze,
-            "right_a": right is not None and right.pressed("a"),
-            "right_b": right is not None and right.pressed("b"),
-        }
-        events = {
-            name for name, down in current.items() if down and not self._buttons_previous.get(name, False)
-        }
-        # A lost left pose must not turn a still-held stick into a second toggle.
-        if left is not None:
-            if not left.pressed("thumbstick"):
-                self._hold_button_ready = True
-            elif self._hold_button_ready:
-                events.add("left_stick")
-                self._hold_button_ready = False
+        # A missing left pose cannot release a held button and create a second recording or home event.
+        if left is None:
+            current = self._buttons_previous - {"right_a", "right_b"}
+        else:
+            # Some WebXR runtimes report x/y as b/a.
+            down = {"left_x": left.pressed("x") or left.pressed("b"),
+                    "left_y": left.pressed("y") or left.pressed("a"),
+                    "left_grip": left.squeeze, "left_stick": left.pressed("thumbstick")}
+            current = {name for name, pressed in down.items() if pressed}
+        if right is not None:
+            current.update(f"right_{key}" for key in ("a", "b") if right.pressed(key))
+        events = current - self._buttons_previous
         self._buttons_previous = current
         return events
 
@@ -451,15 +393,12 @@ class QuestPolicy:
     """Let the controller decide one waypoint per period from the headset; a `src.robot.arm.Policy`."""
 
     def __init__(self, teleop: QuestTeleop, vr: VRServer):
-        settings = load("teleop")
         self.teleop, self.vr = teleop, vr
-        self.period_s = 1 / settings["rate_hz"]
-        self.timeout_s = settings["headset"]["timeout_s"]
+        self.period_s = teleop.period_s
+        self.timeout_s = teleop.settings["headset"]["timeout_s"]
         self.events: queue.Queue[str] = queue.Queue()
         self.step: TeleopStep | None = None  # The last decision, for the operator's status.
         self._last_s: float | None = None
-        self._last_deadman = False
-        self._last_ik_ok = True
 
     def act(self, state: dict, now_s: float) -> Action:
         """Read the headset and the arm's state and let the controller decide."""
@@ -472,16 +411,15 @@ class QuestPolicy:
             np.asarray(state["command_rad"]), state["command_gripper_m"], np.asarray(state["measured_rad"]),
             left, right, head_quaternion, elapsed,
         )
-        self.step = step
+        previous, self.step = self.step, step
         for name in step.events:
             self.events.put(name)
         if step.home_reached:
             self.events.put("home_reached")
-        if step.deadman and not self._last_deadman:
+        if step.deadman and (previous is None or not previous.deadman):
             self.vr.haptic("right", 0.25, 30)
-        if not step.ik_ok and self._last_ik_ok:
+        if not step.ik_ok and (previous is None or previous.ik_ok):
             self.vr.haptic("right", 0.8, 120)
-        self._last_deadman, self._last_ik_ok = step.deadman, step.ik_ok
         return waypoint(
             step.joints_rad, step.gripper_m, "teleop", now_s, self.timeout_s, freeze=step.freeze,
             details=dict(

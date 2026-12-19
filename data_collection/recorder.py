@@ -67,7 +67,7 @@ def check_recording(path: Path, info: dict) -> set[Path]:
 class Recorder:
     """Open and close episodes of one dataset; one episode at a time."""
 
-    def __init__(self, readers: dict[str, Reader], read_robot: Callable[[], list[dict]], root: Path,
+    def __init__(self, readers: dict[str, Reader], read_robot: Callable[[], dict], root: Path,
                  settings: dict | None = None):
         """Bind the view readers and the arm reader to the recording and camera settings."""
         self.settings = dict(settings or load("recording"))
@@ -82,7 +82,6 @@ class Recorder:
         self.failed: str | None = None  # Why no further episode is recorded: a save failed.
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None  # Records the open episode.
-        self.finalizer: threading.Thread | None = None  # Encodes and saves the closed episode.
         self.task: str | None = None
         self.frames = 0
         self.last_path: str | None = None
@@ -90,16 +89,19 @@ class Recorder:
 
     def status(self) -> dict:
         """Return the state (idle, recording or finalizing), the dataset, its episode count and the last error."""
-        thread, finalizer = self.thread, self.finalizer
-        state = ("recording" if thread and thread.is_alive() else
-                 "finalizing" if finalizer and finalizer.is_alive() else "idle")
+        state = "idle"
+        if self.thread and self.thread.is_alive():
+            state = "finalizing" if self.stop.is_set() else "recording"
         return dict(state=state, path=self.last_path, error=self.last_error, task=self.task, frames=self.frames,
                     episodes=self.episodes, fps=self.fps,
                     views=dict(self.settings["images"]))
 
-    def _rows(self) -> list[dict]:
-        """Return the fresh servo rows that arrived since the last call."""
-        return [row for row in self.read_robot() if row.get("fresh")]
+    def _row(self) -> dict:
+        """Read the latest sample. An unavailable source cannot contribute a frame."""
+        row = self.read_robot()
+        if not row["fresh"]:
+            raise StaleObservation(row["error"])
+        return row
 
     def _frame(self, row: dict, stream: str) -> dict:
         """Return one dataset frame from the newest pictures and one servo row of the control process `stream`.
@@ -146,24 +148,21 @@ class Recorder:
                 raise ValueError("A recording is open or being saved")
             if self.failed is not None:
                 raise ValueError(self.failed)
-            rows = self._rows()
-            if not rows:
-                raise ValueError("No fresh feedback of the arm; start the program that drives it first")
-            stream = rows[-1]["command"]["stream_id"]
-            self._frame(rows[-1], stream)  # Refuse before a dataset is opened.
-            dataset = self._open(rows[-1]["simulation"])
-            # Opening the dataset takes time; the first frame is taken after it, when the frame clock starts.
-            row = (self._rows() or rows)[-1]
-            first = self._frame(row, stream)
+            row = self._row()
+            stream = row["command"]["stream_id"]
+            self._frame(row, stream)  # Refuse before a dataset is opened.
+            dataset = self._open(row["simulation"])
+            # Opening the dataset takes time. Start the frame clock with a fresh sample.
+            first = self._frame(self._row(), stream)
             self.task, self.frames, self.last_error = task, 0, None
             self.last_path = str(dataset.root)
             self.stop.clear()
-            self.thread = threading.Thread(target=self._record, args=(dataset, row, first, stream), daemon=True,
+            self.thread = threading.Thread(target=self._record, args=(dataset, first, stream),
                                            name="episode-recorder")
             self.thread.start()
             return Path(dataset.root)
 
-    def _record(self, dataset, row: dict, frame: dict, stream: str) -> None:
+    def _record(self, dataset, frame: dict, stream: str) -> None:
         """Add one frame per tick until asked to stop; stale data, a late tick or any error discards the episode."""
         start_s = time.monotonic()
         try:
@@ -175,9 +174,8 @@ class Recorder:
                     raise StaleObservation(f"Frame {self.frames} started {-1000 * wait_s:.0f} ms late; "
                                            f"this computer does not keep {self.fps} frames per second")
                 if self.stop.wait(max(0.0, wait_s)):
-                    return
-                row = (self._rows() or [row])[-1]
-                frame = self._frame(row, stream)
+                    break
+                frame = self._frame(self._row(), stream)
         except Exception as error:
             # A failed camera read once left a prefix that finish() then saved as a complete episode.
             self.last_error = f"Episode discarded: {error}"
@@ -185,23 +183,8 @@ class Recorder:
             dataset.clear_episode_buffer()
             if not isinstance(error, StaleObservation):
                 raise
+            return
 
-    def finish(self) -> bool:
-        """Close the open episode and save it in the background; return whether one was open."""
-        with self.lock:
-            thread = self.thread
-            if thread is None:
-                return False
-            self.stop.set()
-            thread.join()
-            self.thread = None
-            if self.frames:
-                self.finalizer = threading.Thread(target=self._save, args=(self.dataset,), name="episode-save")
-                self.finalizer.start()
-            return True
-
-    def _save(self, dataset) -> None:
-        """Encode and save the closed episode and close the dataset's files; a failure ends the recording."""
         try:
             dataset.save_episode()
             dataset.finalize()
@@ -216,11 +199,19 @@ class Recorder:
             dataset.clear_episode_buffer()
             raise
 
+    def finish(self) -> bool:
+        """Signal the recording worker to finish its last frame and save exactly once."""
+        with self.lock:
+            if self.thread is None or self.stop.is_set():
+                return False
+            self.stop.set()
+            return True
+
     def close(self) -> None:
-        """Save an open episode and close the dataset's files."""
+        """Wait for the last save and close any writer left by a discarded episode."""
         self.finish()
-        if self.finalizer is not None:
-            self.finalizer.join()
+        if self.thread is not None:
+            self.thread.join()
         if self.dataset is not None:
             self.dataset.finalize()
             self.dataset = None

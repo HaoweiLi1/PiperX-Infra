@@ -122,7 +122,23 @@
 3. 按[仿真数据接入](data_collection/README.md#仿真数据接入)写入或读取 LeRobot，按回合导出，再做采样和训练命令预检。
    外部仿真可直接按数据格式或策略协议对接。任务和评测由使用平台的项目定义。
 
-无设备闭环检查用进程内测试策略，启动独立模拟控制进程，无需启动模型服务、连接相机或写数据盘。
+接入自己的分段模型时，按下面的形式提供 `metadata` 和 `infer`。这里的示例保持当前关节和夹爪位置。
+把 `infer` 换成模型前向计算，返回形状为 `(步数, 7)` 的绝对动作。三路图像和状态的单位、顺序见[数据](#数据)。
+
+```python
+import numpy as np
+from src.policy.model import PROTOCOL
+from src.utils.dataset import ACTION_CONTRACT
+
+class HoldModel:
+    metadata = dict(protocol=PROTOCOL, action_contract=ACTION_CONTRACT, inference="chunk", fps=10)
+
+    def infer(self, observation):
+        return np.tile(observation["observation.state"], (4, 1))
+```
+
+[无设备闭环示例](tests/test_bench.py)中的 `test_rendered_policy_closes_the_loop_through_the_simulated_arm`
+展示了如何组合模型、渲染器和模拟臂。下面两条命令无需启动模型服务、连接相机或写数据盘。
 
 ```bash
 MUJOCO_GL=egl python -m pytest tests/test_bench.py -k rendered_policy
