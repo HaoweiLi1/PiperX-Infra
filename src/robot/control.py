@@ -42,19 +42,20 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from pathlib import Path
 
 import numpy as np
 
-from src.robot.collision import station_model
 from src.robot.arm import Action, ActionRejected, Arm, Policy, check_action
+from src.robot.model import joint_position_limits, station_model
 from src.robot.servo import Pacer, Servo
 from src.robot.telemetry import ServoTelemetry
 from src.utils.config import load
 from src.utils.paths import REPO_ROOT
-from src.utils.robot_model import joint_position_limits
 
 # The braking ramp starts at the shortest one the acceleration limit allows and grows by this factor until
 # its samples, which follow the path's curvature, also stay inside the limit.
@@ -219,8 +220,7 @@ class Control:
             else:
                 self.trajectory, self.plan_state = None, "stopped" if self.stopping else "done"
                 self.rest()
-        return dict(row, stream_id=self.telemetry.stream_id if self.telemetry else None, plan=self.plan,
-                    plan_state=self.plan_state, fault=servo.fault,
+        return dict(row, plan=self.plan, plan_state=self.plan_state, fault=servo.fault,
                     velocity_rad_s=servo.velocity.tolist())
 
 
@@ -345,6 +345,20 @@ def follow(link: ArmLink, policy: Policy, leave: threading.Event,
                 raise
             on_error(error)
         pacer.wait()
+
+
+@contextmanager
+def following(link: ArmLink, policy: Policy, leave: threading.Event,
+              on_error: Callable[[ActionRejected], None] | None = None):
+    """Run the policy beside inference or operator input. Surface worker failures before releasing the arm."""
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        control = worker.submit(follow, link, policy, leave, on_error)
+        control.add_done_callback(lambda _: leave.set())
+        try:
+            yield
+        finally:
+            leave.set()
+            control.result()
 
 
 def serve(spec: ControlSpec, commands: Connection, rows: Connection) -> None:

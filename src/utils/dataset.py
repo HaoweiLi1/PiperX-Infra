@@ -5,9 +5,13 @@ config/recording.yaml, `observation.state` and `action`: six joint angles in rad
 opening in metres, measured for the state and commanded for the action (`absolute_joint_jaw_m`).
 """
 
-from src.utils.config import load
-from src.utils.robot_model import JOINTS
+import numpy as np
 
+from src.robot.arm import JOINTS
+from src.utils.config import load
+
+ACTION_CONTRACT = "absolute_joint_jaw_m"
+ACTION_SOURCES = ("servo_command", "policy_target")
 TRAINING_SCHEMA = "socialarm-training-set"
 VALUE_NAMES = [*JOINTS, "gripper"]  # Names of the seven values of `observation.state` and `action`.
 
@@ -38,21 +42,26 @@ def features(shapes: dict[str, tuple[int, int]]) -> dict:
     }
 
 
-def validate_layout(info: dict, fps: int, views: list[str]) -> None:
-    """Check the LeRobot metadata before interpreting any values or assigning field names."""
-    if info["fps"] != fps:
+def validate_layout(info: dict, views: list[str], *, fps: int | None = None) -> None:
+    """ValueError unless a dataset's metadata has this rate, these views and the seven value names in order."""
+    if fps is not None and info["fps"] != fps:
         raise ValueError(f"The dataset is {info['fps']} Hz; expected {fps} Hz")
     layout = info["features"]
     images = sorted(key for key in layout if key.startswith("observation.images."))
     if images != sorted(views):
         raise ValueError(f"The dataset has {images}; this layout expects {views}")
-    for key in images:
-        image = layout[key]
-        if image["dtype"] != "video" or len(image["shape"]) != 3 or image["shape"][-1] != 3:
-            raise ValueError(f"{key} must be a three-channel video")
+    for key in views:
+        spec = layout[key]
+        if spec["dtype"] != "video" or len(spec["shape"]) != 3 or spec["shape"][-1] != 3:
+            raise ValueError(f"{key} must be an RGB video")
     for key in ("observation.state", "action"):
-        field = layout[key]
-        if field["names"] != VALUE_NAMES:
-            raise ValueError(f"{key} must be {VALUE_NAMES} in this order")
-        if field["dtype"] != "float32" or tuple(field["shape"]) != (len(VALUE_NAMES),):
+        if layout[key]["dtype"] != "float32" or tuple(layout[key]["shape"]) != (len(VALUE_NAMES),):
             raise ValueError(f"{key} must be a float32 vector of length {len(VALUE_NAMES)}")
+        if layout[key]["names"] != VALUE_NAMES:
+            raise ValueError(f"{key} must be {VALUE_NAMES} in this order")
+
+
+def observation(images: dict, joints_rad, opening_m: float) -> dict:
+    """Pack RGB views by short name and the measured encoder angles and total jaw opening."""
+    return {**{f"observation.images.{view}": image for view, image in images.items()},
+            "observation.state": np.array([*joints_rad, opening_m], np.float32)}

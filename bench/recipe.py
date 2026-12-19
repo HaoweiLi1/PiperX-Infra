@@ -15,8 +15,7 @@ import json
 import sys
 from pathlib import Path
 
-from src.policy.model import ACTION_CONTRACT
-from src.utils.dataset import TRAINING_SCHEMA, validate_layout
+from src.utils.dataset import ACTION_CONTRACT, ACTION_SOURCES, TRAINING_SCHEMA, validate_layout
 
 MODELS = ("pi05", "lawam")
 TRAINER = "bench.trainer"  # The module every training process runs.
@@ -30,26 +29,26 @@ def view_keys(data: dict) -> tuple[list[str], list[str]]:
 
 
 def admit_dataset(root: Path, data: dict) -> dict:
-    """Check the training set's rate, views and the names and order of its state and action; return its info."""
+    """Check that this is the train split of an export with the recipe's rate, views and value names; return its
+    info."""
     root = root.resolve()
+    if root.name != "train" or not (root.parent / "manifest.json").is_file():
+        raise ValueError(f"{root} is not the train split of an export (scripts.data_collection.export)")
     info = json.loads((root / "meta/info.json").read_text())
     primary, wrist = view_keys(data)
-    validate_layout(info, data["fps"], primary + wrist)
+    validate_layout(info, primary + wrist, fps=data["fps"])
+    manifest = json.loads((root.parent / "manifest.json").read_text())
+    episodes = manifest["splits"]["train"]
+    action_source = manifest.get("action_source")  # Missing provenance stays unknown through serving.
+    if (manifest["schema"] != TRAINING_SCHEMA or manifest["fps"] != info["fps"]
+            or (action_source is not None and action_source not in ACTION_SOURCES)
+            or manifest["robot_type"] != info["robot_type"] or len(episodes) != info["total_episodes"]
+            or sum(row["frames"] for row in episodes) != info["total_frames"]):
+        raise ValueError("Training manifest does not match the train split")
     names = info["features"]["action"]["names"]
     if not all(any(token in name for name in names) for token in data["absolute_action_names"]):
         raise ValueError(f"Action names {names} lack {data['absolute_action_names']}")
-    if root.name != "train":
-        raise ValueError("Select the exported train split")
-    manifest = json.loads((root.parent / "manifest.json").read_text())
-    train = manifest["splits"]["train"]
-    sources = [row["source_episode"] for rows in manifest["splits"].values() for row in rows]
-    if (manifest["schema"] != TRAINING_SCHEMA or manifest["fps"] != info["fps"]
-            or manifest["robot_type"] != info["robot_type"] or not train or len(sources) != len(set(sources))
-            or [row["episode"] for row in train] != list(range(info["total_episodes"]))
-            or any(row["frames"] <= 0 for row in train)
-            or sum(row["frames"] for row in train) != info["total_frames"]):
-        raise ValueError("The export manifest does not describe this training split")
-    return info
+    return dict(info, action_source=action_source)
 
 
 def schedule(config: dict, name: str, steps: int | None = None, *, smoke: bool = False) -> dict:
@@ -140,8 +139,6 @@ def provenance(name: str, run_command: list[str], dataset: Path, base: Path, con
                 microiterations=plan["micro_steps"], optimizer_updates=plan["optimizer_updates"],
                 accumulation=plan["accumulation"], gpus=config["run"]["gpus"], frames=plan["frames"],
                 frame_equivalent_epochs=plan["frames"] / info["total_frames"],
-                manifest_sha256=hashlib.sha256((dataset.parent / "manifest.json").read_bytes()).hexdigest(),
-                sample_sha256=hashlib.sha256(sample_indices.read_bytes()).hexdigest() if sample_indices else None,
                 dataset_info_sha256=hashlib.sha256((dataset / "meta/info.json").read_bytes()).hexdigest(),
                 base_config_sha256=hashlib.sha256((base / "config.json").read_bytes()).hexdigest(),
                 packages={package: importlib.metadata.version(package) for package in packages},
@@ -151,6 +148,7 @@ def provenance(name: str, run_command: list[str], dataset: Path, base: Path, con
 def contract(config: dict, info: dict, dataset: Path, instruction_mode: str) -> dict:
     """Return the serving contract stored next to every checkpoint of a run (bench.server reads it)."""
     primary, wrist = view_keys(config["data"])
-    return dict(action_contract=ACTION_CONTRACT, inference="chunk", fps=info["fps"], dataset=str(dataset),
+    return dict(action_contract=ACTION_CONTRACT, action_source=info["action_source"],
+                inference="chunk", fps=info["fps"], dataset=str(dataset),
                 robot_type=info["robot_type"], views=sorted(primary + wrist),
                 instruction_mode=instruction_mode, neutral_instruction=config["data"]["neutral_instruction"])

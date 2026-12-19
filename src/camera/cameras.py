@@ -1,74 +1,93 @@
-"""Camera pictures for the station page, read from the shared caches of the camera workers.
+"""Station observations for recording and inference, from camera caches or the simulated arm.
 
-Input: the frame caches of the station camera units (scripts/station.sh start cameras); a camera is named by its
-key in config/camera.yaml. Output: the camera's latest RGB picture as a JPEG data URL with its age in seconds
-over GET /camera/<camera>/frame. Nothing here opens a device.
+Inputs are measured encoder radians, jaw opening in metres and camera RGB with host monotonic timestamps.
+Outputs use the dataset's view names, uint8 RGB sizes and float32 state. No device is opened here.
 """
 
-import base64
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from functools import partial
 import time
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
 
 import cv2
 import numpy as np
-from flask import jsonify
 
-from src.camera.camera import read_shared
+from src.camera.camera import cache_dir, read_shared
 from src.utils.config import load
+from src.utils.dataset import observation, view_shapes
 
-if TYPE_CHECKING:
-    from _typeshed import ReadableBuffer
-
-MAX_FRAME_AGE_S = load("camera")["capture"]["max_frame_age_s"]
-CAMERAS = load("camera")["cameras"]
+Reader = Callable[[], tuple[np.ndarray, float]]
 
 
-def json_value(value) -> Any:
-    """Return image and calibration values converted into JSON-compatible Python values."""
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, dict):
-        return {key: json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [json_value(item) for item in value]
-    return value
+class StaleObservation(ValueError):
+    """The current sensor stream cannot supply a complete observation."""
 
 
-def image_packet(image, **metadata) -> dict:
-    """Return a BGR image as a JPEG data URL with its size and the given metadata."""
-    ok, encoded = cv2.imencode(".jpg", image)
-    if not ok:
-        raise ValueError("Could not encode the camera image")
-    image_url = "data:image/jpeg;base64," + base64.b64encode(cast("ReadableBuffer", encoded)).decode("ascii")
-    return dict(image=image_url, width=image.shape[1], height=image.shape[0], **json_value(metadata))
+def cache_readers() -> dict[str, Reader]:
+    """Read the configured workers' BGR caches as RGB, retaining the time the frame was received."""
+    def read(path):
+        bgr, meta = read_shared(path)
+        if not meta.get("ok", True):
+            raise StaleObservation(meta["error"])
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), meta["received_monotonic_s"]
+
+    return {view: partial(read, cache_dir(camera)) for view, camera in load("recording")["images"].items()}
 
 
-def camera_picture(camera: str) -> dict:
-    """Return the fresh RGB picture of one camera.
+class CameraViews:
+    """Build an observation from one arm sample and the most recent frame of each camera."""
 
-    A missing, stopped or expired picture raises ValueError; an old picture is never served in its place.
-    """
-    rgb, meta = read_shared(Path(CAMERAS[camera]["cache"]))
-    if not meta.get("ok", True):
-        raise ValueError(meta["error"])
-    age_s = time.monotonic() - meta["received_monotonic_s"]
-    if not 0 <= age_s <= MAX_FRAME_AGE_S:
-        raise ValueError("Waiting for a fresh picture")
-    return dict(image_packet(rgb), age_s=age_s)
+    def __init__(self, readers: dict[str, Reader], settings: dict):
+        if set(readers) != set(settings["images"]):
+            raise ValueError("The readers must be the views of recording.images")
+        self.readers = readers
+        self.sizes = view_shapes(settings)
+        self.max_age_s = settings["max_age_s"]
+
+    def from_servo(self, row: dict) -> dict:
+        """Read the same observation for a policy receiving a local servo row."""
+        return self(row["measured_rad"], row["measured_gripper_m"], row["feedback_stamp_s"])
+
+    def __call__(self, joints_rad, opening_m: float, stamp_s: float) -> dict:
+        now = time.monotonic()
+        if now - stamp_s > self.max_age_s["arm"]:
+            raise StaleObservation("The arm's feedback is stale")
+        images = {}
+        for view, read in self.readers.items():
+            picture, received_s = read()
+            if now - received_s > self.max_age_s["picture"]:
+                raise StaleObservation(f"The {view} view is stale")
+            source, size = self.sizes[view]
+            if picture.shape != (*source, 3) or picture.dtype != np.uint8:
+                raise ValueError(f"The {view} view is not {source} RGB")
+            if source != size:
+                picture = cv2.resize(picture, size[::-1], interpolation=cv2.INTER_AREA)
+            images[view] = np.ascontiguousarray(picture)
+        return observation(images, joints_rad, opening_m)
 
 
-def install_camera_routes(app) -> None:
-    """Register GET /camera/<camera>/frame for every camera of config/camera.yaml."""
-    @app.get("/camera/<camera>/frame")
-    def camera_frame(camera):
-        """Return the fresh picture of one camera, or 503 with the reason."""
-        headers = {"Cache-Control": "no-store"}
-        if camera not in CAMERAS:
-            return jsonify(ok=False, error="Unknown camera"), 404, headers
-        try:
-            return jsonify(ok=True, **camera_picture(camera)), 200, headers
-        except (ValueError, OSError) as exc:
-            return jsonify(ok=False, error=str(exc)), 503, headers
+@contextmanager
+def rendered_views():
+    """Render three views at one measured pose. The virtual mounts are illustrative, in local body frames."""
+    import mujoco
+
+    from src.robot.model import StationModel
+
+    sizes = {view: size for view, (_, size) in view_shapes().items()}
+    station = StationModel(load("camera")["simulated_views"])
+    model, data = station.model, station.data
+    with ExitStack() as stack:
+        renderers = {size: stack.enter_context(mujoco.Renderer(model, *size)) for size in set(sizes.values())}
+
+        def observe(row: dict) -> dict:
+            joints, opening = row["measured_rad"], row["measured_gripper_m"]
+            station.place(joints, opening)
+            mujoco.mj_camlight(model, data)
+            images = {}
+            for view, size in sizes.items():
+                renderer = renderers[size]
+                renderer.update_scene(data, camera=view)
+                images[view] = renderer.render()
+            return observation(images, joints, opening)
+
+        yield observe

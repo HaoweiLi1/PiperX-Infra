@@ -19,16 +19,17 @@ seconds on the clock of the servo rows.
 
 import threading
 import time
+import urllib.request
 from typing import Callable, Protocol
 
 import numpy as np
 
 from src.robot.arm import Action
 from src.utils.config import load
+from src.utils.dataset import ACTION_CONTRACT
 
 # What a server must declare for its model to control the arm.
 PROTOCOL = "socialarm-policy"
-ACTION_CONTRACT = "absolute_joint_jaw_m"
 INFERENCE_MODES = ("chunk", "select_action")
 
 
@@ -42,22 +43,56 @@ class Model(Protocol):
         ...
 
 
-def state_vector(row: dict) -> np.ndarray:
-    """Return `observation.state` of one servo row: six measured joint radians and the jaw opening in metres."""
-    return np.array([*row["measured_rad"], row["measured_gripper_m"]], np.float32)
+class PolicyClient:
+    """One connection to a policy server; a connection is one episode of the served model."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int | None = None, *, sampling_seed: int | None = None):
+        """Connect after a health check; `sampling_seed` fixes the noise of every prediction of this episode."""
+        from openpi_client.websocket_client_policy import WebsocketClientPolicy
+
+        if port is None:
+            port = load("ports")["policy_server"]
+        self.random = np.random.default_rng(sampling_seed) if sampling_seed is not None else None
+        # Fail clearly before the client's unbounded connection wait.
+        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=5):
+            pass
+        self.client = WebsocketClientPolicy(host=host, port=port)
+        self.metadata = self.client.get_server_metadata()
+
+    def infer(self, observation: dict) -> np.ndarray:
+        """Return the finite nonempty (horizon, 7) actions of one observation."""
+        inputs = dict(observation)
+        if self.random is not None:
+            inputs["sampling_seed"] = int(self.random.integers(np.iinfo(np.int64).max))
+        actions = np.asarray(self.client.infer(inputs)["actions"], dtype=np.float64)
+        if actions.ndim != 2 or actions.shape[1] != 7 or not len(actions) or not np.isfinite(actions).all():
+            raise ValueError("The server must return a nonempty finite (horizon, 7) action array")
+        return actions
+
+    def close(self):
+        """Close the socket of the upstream client."""
+        self.client._ws.close()
 
 
 class ModelPolicy:
     """Let one served model control the arm; a `src.robot.arm.Policy`."""
 
-    def __init__(self, model: Model, observe: Callable[[dict], dict], task: str):
-        """Turn the latest servo row into an observation. The arm validates the returned targets."""
+    def __init__(self, model: Model, observe: Callable[[dict], dict], task: str, joint_limits: np.ndarray,
+                 gripper_max_m: float):
+        """`observe(state)` turns the servo's latest row into the model's views and state; `task` is the
+        instruction; the model's actions are clipped to the limits (URDF joint limits in radians, gripper range
+        in metres): a regressed jaw opening ends a little below zero."""
         contract = model.metadata
         if (contract.get("protocol") != PROTOCOL or contract.get("action_contract") != ACTION_CONTRACT
                 or contract.get("inference") not in INFERENCE_MODES or "fps" not in contract):
             raise ValueError(f"The server must speak {PROTOCOL}: {ACTION_CONTRACT} actions, their fps and an "
                              f"inference mode of {INFERENCE_MODES}")
+        if "views" in contract:
+            views = sorted(f"observation.images.{view}" for view in load("recording")["images"])
+            if sorted(contract["views"]) != views:
+                raise ValueError(f"The server expects {contract['views']}, the station supplies {views}")
         self.model, self.observe, self.task = model, observe, task
+        self.joint_limits, self.gripper_max_m = joint_limits, gripper_max_m
         self.inference = contract["inference"]
         self.action_period_s = 1 / contract["fps"]
         # Actions of one prediction that run before the next one; None runs them all.
@@ -65,12 +100,9 @@ class ModelPolicy:
         self.hold_s = load("policy")["hold_after_chunk_s"]
         self.period_s = 1 / load("robot")["servo"]["rate_hz"]  # A new chunk is handed on within one servo tick.
         self.state: dict | None = None  # The latest servo row, which the next prediction observes.
-        self.raw: np.ndarray | None = None  # Latest prediction before selecting steps.
+        self.raw: np.ndarray | None = None  # The model's own actions of the latest prediction, before clipping.
         self.chunks = 0
-        self.inference_s = 0.0
-        self.expired_chunks = 0
-        self.skipped_steps = 0
-        self.remaining_steps = 0
+        self.inference_s = 0.0  # Time spent in predictions, for the mean the program reports.
         self._lock = threading.Lock()
         self._new: Action | None = None
         self._observed_s = -np.inf  # Observation time of the newest chunk.
@@ -85,15 +117,19 @@ class ModelPolicy:
         self.inference_s += time.monotonic() - started
         actions = self.raw[: self.execute_steps]
         self.chunks += 1
-        return Action(actions[:, :6], actions[:, 6],
+        return Action(np.clip(actions[:, :6], *self.joint_limits.T), np.clip(actions[:, 6], 0.0, self.gripper_max_m),
                       "policy", state["t_s"] + self.action_period_s, self.hold_s + self.action_period_s,
                       period_s=self.action_period_s)
+
+    def require_chunk(self) -> None:
+        """Validate the scheduling mode before the first move or a standalone scheduled prediction."""
+        if self.inference != "chunk":
+            raise ValueError("Scheduled inference needs a server of whole chunks")
 
     def infer_once(self) -> float:
         """Predict from the latest observation and return when the last action of the reply is due, the time
         of the next prediction; a chunk observed earlier than the current one is dropped."""
-        if self.inference != "chunk":
-            raise ValueError("Scheduled inference needs a server of whole chunks")
+        self.require_chunk()
         action = self.predict()
         with self._lock:
             if action.start_s > self._observed_s:
@@ -105,15 +141,4 @@ class ModelPolicy:
         self.state = state
         with self._lock:
             action, self._new = self._new, None
-        if action is not None:
-            count = len(action.joints_rad)
-            progress = action.progress(now_s)
-            if progress is None:
-                self.expired_chunks += 1
-                self.skipped_steps += count
-                return None
-            # After the last deadline only the final target remains, until its hold expires.
-            skipped = int(progress[1])
-            self.skipped_steps += skipped
-            self.remaining_steps += count - skipped
         return action

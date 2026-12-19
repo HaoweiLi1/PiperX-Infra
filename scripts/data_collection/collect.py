@@ -17,7 +17,7 @@ the leader moves back.
 
 A task marker toggles the recorder (data_collection) by the recorder's own state: it starts an episode of the
 task, or closes the open one, which the recorder then saves; an episode the recorder discarded or could not save
-is shown when it happens. An independent worker owns recorder I/O so operator input never waits for HTTP.
+is shown when it happens. The recorder refuses a start unless the three camera views and the arm are fresh.
 Leaving (Ctrl-C) brakes to rest, keeps the motors enabled and writes the servo's exit state.
 """
 
@@ -28,19 +28,19 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
 
+from data_collection import client as recorder_client
 from src.robot.arm import Action, ActionRejected, Policy
-from src.robot.control import follow
+from src.robot.control import following
 from src.robot.ik import Chain
 from src.robot.motion import ArmMotion, open_arm
-from src.teleop.controller import QuestTeleop
 from src.teleop.leader import LeaderArm, LeaderLost
-from src.teleop.quest import QuestPolicy
+from src.teleop.quest import QuestPolicy, QuestTeleop
 from src.teleop.vr_server import VRServer
-from data_collection import client as recorder_client
 from src.utils.config import load
 
 STATUS_PERIOD_S = 0.1  # Operator status and event handling cadence, seconds.
@@ -57,10 +57,8 @@ class Collection:
     def __init__(self, arm: ArmMotion, policy: Policy, task: str):
         self.arm, self.policy, self.task = arm, policy, task
         self.leave = threading.Event()  # Set when the program ends.
-        self.markers: queue.SimpleQueue[str] = queue.SimpleQueue()
         self.message = ""
         self.recording = "recorder not reachable"  # The recorder's state, read from it.
-        self._saving = False
         self._recorder_error: str | None = None  # The recorder's last error that was shown.
         self._reported_s = -ERROR_REPORT_S
 
@@ -80,43 +78,24 @@ class Collection:
 
     def run(self) -> None:
         """Let the policy control the arm beside the operator's side until Ctrl-C, then leave the arm at rest."""
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            control = workers.submit(follow, self.arm, self.policy, self.leave, self.report)
-            recorder = workers.submit(self.recorder_loop)
+        with closing(self.arm), following(self.arm, self.policy, self.leave, self.report):
             try:
-                while not control.done() and not recorder.done():
+                while not self.leave.is_set():
                     self.serve()
             except KeyboardInterrupt:
                 print("Leaving teleoperation.", flush=True)
-            finally:
-                self.leave.set()
-                try:
-                    control.result()
-                finally:
-                    self.arm.close()
-            recorder.result()
-
-    def recorder_loop(self) -> None:
-        """Serialize recorder requests away from both motion and the operator's stop input."""
-        while not self.leave.is_set():
-            try:
-                stream = self.markers.get(timeout=STATUS_PERIOD_S)
-            except queue.Empty:
-                self.refresh_recorder()
-            else:
-                self.mark_task(stream)
 
     def notify(self, name: str) -> None:
         """Signal a task marker to the operator: `started`, `ended` or `failed`."""
 
-    def mark_task(self, stream: str) -> None:
+    def mark_task(self) -> None:
         """Toggle the episode by the recorder's state: close the one it records, which it then saves, or start one.
 
         The state is the recorder's, not a copy kept here: the station page starts and saves episodes too.
         """
         try:
             closing = recorder_client.status()["recording"]["state"] == "recording"
-            reply = recorder_client.stop(stream) if closing else recorder_client.start(self.task, stream)
+            reply = recorder_client.stop() if closing else recorder_client.start(self.task)
         except OSError as error:
             self.message = f"Recorder not reachable: {error}"
             self.notify("failed")
@@ -126,8 +105,7 @@ class Collection:
             self.notify("failed")
             return
         self.recording = reply["recording"]["state"]
-        self._saving = closing
-        self.message = f"Episode {'closed, saving' if closing else 'started'}: {reply['recording']['task']}"
+        self.message = f"Episode {'closed, saving' if closing else 'started'}: {self.task}"
         self.notify("ended" if closing else "started")
 
     def refresh_recorder(self) -> None:
@@ -141,10 +119,6 @@ class Collection:
         if recording["error"] and recording["error"] != self._recorder_error:
             self.message = recording["error"]
             self.notify("failed")
-        if self._saving and self.recording == "idle":
-            if not recording["error"]:
-                self.message = f"Episode saved: {recording['task']}"
-            self._saving = False
         self._recorder_error = recording["error"]
 
 
@@ -162,6 +136,25 @@ class LeaderCollection(Collection):
         self.stopping = threading.Event()  # The operator asked to end the following; the control thread does it.
         self.message = "Press Enter to align with the leader arm and follow it."
         self._shown = ""
+        self.markers = queue.SimpleQueue()
+
+    def run(self) -> None:
+        """Keep HTTP requests off the terminal thread that receives Stop."""
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            recorder = worker.submit(self.recorder_loop)
+            recorder.add_done_callback(lambda _: self.leave.set())
+            super().run()
+            recorder.result()
+
+    def recorder_loop(self) -> None:
+        """Serialize the operator's markers and poll status between them."""
+        while not self.leave.is_set():
+            try:
+                self.markers.get(timeout=STATUS_PERIOD_S)
+            except queue.Empty:
+                self.refresh_recorder()
+            else:
+                self.mark_task()
 
     def serve(self) -> None:
         """Print a new message and act on Enter, or on `s` and Enter."""
@@ -183,7 +176,7 @@ class LeaderCollection(Collection):
         if self.phase == "waiting":
             self.message, self.phase = "Aligning with the leader arm; keep it still.", "resuming"
         elif self.phase == "following":
-            self.markers.put(self.arm.row["stream_id"])
+            self.markers.put(self.task)
 
     def act(self, state: dict, now_s: float) -> Action | None:
         """Advance the alignment or return the leader's action; a stop, a lost leader or a fault holds the arm."""
@@ -234,6 +227,7 @@ class QuestCollection(Collection):
         """Handle the button events and publish the status to the headset."""
         while not self.policy.events.empty():
             self.handle(self.policy.events.get_nowait())
+        self.refresh_recorder()
         self.policy.vr.publish(self.status())
         time.sleep(STATUS_PERIOD_S)
 
@@ -245,7 +239,7 @@ class QuestCollection(Collection):
         elif name == "home_cancelled":
             self.message = "Homing cancelled."
         elif name == "left_grip":
-            self.markers.put(self.arm.row["stream_id"])
+            self.mark_task()
 
     def status(self) -> dict:
         """Return the status message the headset page shows."""

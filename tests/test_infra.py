@@ -20,14 +20,14 @@ from types import SimpleNamespace as S
 from src.robot.arm import MockArm, waypoint
 from src.robot.model import arm_xml
 from src.utils.config import load
-from src.utils.robot_model import JOINTS
+from src.robot.arm import JOINTS
 
 
 def test_camera_route_serves_only_a_fresh_picture_of_a_known_camera(tmp_path, monkeypatch):
 
     from flask import Flask
 
-    from src.camera import cameras
+    from webpage.station import app as cameras
     from src.camera.camera import publish_shared
 
     for name in cameras.CAMERAS:
@@ -534,10 +534,49 @@ def test_servo_can_interface_has_one_writer(monkeypatch, tmp_path):
 # ---- Calibrated kinematics, the vendor SDK boundary and Quest teleoperation decisions; no device. ----
 
 
+def tcp_kinematics(joint_positions_rad) -> tuple[np.ndarray, np.ndarray]:
+    """Return TCP transform and linear Jacobian (3x6, metres/radian) from raw encoder radians.
+
+    URDF joint origins and the configured origin offsets define the same chain as src.robot.ik. This
+    computation needs no simulator; offsets change the model, never the encoder record.
+    """
+    import xml.etree.ElementTree as ET
+    from src.robot.model import load_calibration
+    from src.utils.paths import URDF_PATH
+
+    joints = np.asarray(joint_positions_rad, dtype=float)
+    if joints.shape != (6,) or not np.isfinite(joints).all():
+        raise ValueError("A taught pose needs six finite raw joint angles in radians")
+    transform = np.eye(4)
+    axes, origins = [], []
+    offsets = load_calibration()["applied_offsets_rad"]
+    root = ET.parse(URDF_PATH).getroot()
+    for name, angle, offset in zip(JOINTS, joints, offsets):
+        joint = root.find(f"joint[@name='{name}']")
+        pose = joint.find("origin")
+        origin = np.eye(4)
+        origin[:3, 3] = np.fromstring(pose.get("xyz"), sep=" ")
+        origin[:3, :3] = Rotation.from_euler("xyz", np.fromstring(pose.get("rpy"), sep=" ")).as_matrix()
+        axis = np.fromstring(joint.find("axis").get("xyz"), sep=" ")
+        axis /= np.linalg.norm(axis)
+        transform = transform @ origin
+        axes.append(transform[:3, :3] @ axis)
+        origins.append(transform[:3, 3].copy())
+        rotation = np.eye(4)
+        rotation[:3, :3] = Rotation.from_rotvec(axis * (angle + offset)).as_matrix()
+        transform = transform @ rotation
+    tcp = load("robot")["tcp_offset"]
+    tool = np.eye(4)
+    tool[:3, 3] = tcp[:3]
+    tool[:3, :3] = Rotation.from_euler("xyz", tcp[3:6]).as_matrix()
+    transform = transform @ tool
+    jacobian = np.cross(axes, transform[:3, 3] - np.asarray(origins)).T
+    return transform, jacobian
+
+
 def test_ik_chain_matches_the_calibrated_model_and_solves_reachable_poses():
     """The streamed-target chain is the station's calibrated TCP model and its IK returns to a reachable pose."""
     from src.robot.ik import Chain
-    from src.utils.robot_model import tcp_kinematics
 
     chain = Chain.station()
     rng = np.random.default_rng(3)
@@ -727,7 +766,7 @@ def test_arm_check_measures_the_lag_of_a_simulated_arm_and_refuses_before_moving
 def quest_teleop():
     """Return the D-R2 controller on the station chain with a reachable current command."""
     from src.robot.ik import Chain
-    from src.teleop.controller import QuestTeleop
+    from src.teleop.quest import QuestTeleop
 
     settings = copy.deepcopy(load("teleop"))
     settings["ik"]["time_budget_s"] = 5.0  # The wall-clock solver budget must not decide a check on a busy host.
@@ -910,7 +949,7 @@ def pose_at(chain, home, position):
 
 def test_collision_model_reports_the_table_and_nothing_in_free_poses(tight_table):
     """Free poses are clear; fingers below the tabletop are a collision."""
-    from src.robot.collision import CollisionModel
+    from src.robot.model import CollisionModel
     from src.robot.ik import Chain
 
     chain = Chain.station()
@@ -926,7 +965,7 @@ def test_collision_model_reports_the_table_and_nothing_in_free_poses(tight_table
 
 def test_collision_model_lets_the_closed_jaws_rest_against_each_other():
     """Fully closed jaws touch each other by design: no arm pose reports them as a collision."""
-    from src.robot.collision import CollisionModel
+    from src.robot.model import CollisionModel
 
     home = np.deg2rad(load("teleop")["home"]["joints_deg"])
     model = CollisionModel()
@@ -937,7 +976,7 @@ def test_collision_model_lets_the_closed_jaws_rest_against_each_other():
 
 def test_collision_model_finds_the_arm_against_itself_whatever_the_table_tolerance():
     """Links 2 cm into each other are a collision although table contacts that shallow are ignored."""
-    from src.robot.collision import CollisionModel
+    from src.robot.model import CollisionModel
 
     depth, parts = CollisionModel().penetration(np.deg2rad([-52.1, 170.0, -5.8, 87.6, -81.4, 78.4]), 0.05)
     assert depth > 0.01 and parts == "link1 and link5"
@@ -945,7 +984,7 @@ def test_collision_model_finds_the_arm_against_itself_whatever_the_table_toleran
 
 def test_servo_stops_short_of_a_collision_and_can_move_back_out(monkeypatch, tmp_path):
     """A target under the table is not followed into the table; a target back above it is followed again."""
-    from src.robot.collision import CollisionModel
+    from src.robot.model import CollisionModel
     from src.robot.ik import Chain
 
     module, servo, arm, clock, rows, _ = servo_on_mock(monkeypatch, tmp_path)
@@ -1303,7 +1342,6 @@ def test_motion_refuses_the_gripper_while_it_reports_itself_disabled():
 
 def test_collision_model_arm_matches_the_station_kinematics():
     """The calibrated MuJoCo arm puts the TCP where the station kinematics do."""
-    from src.utils.robot_model import tcp_kinematics
 
     def tcp(xml, joints):
         model = mujoco.MjModel.from_xml_string(xml)

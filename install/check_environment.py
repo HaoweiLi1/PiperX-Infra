@@ -14,8 +14,7 @@ import yaml
 from packaging.utils import canonicalize_name
 
 from src.camera.camera import SDK
-from src.utils.paths import REPO_ROOT
-from src.utils.robot_model import URDF_PATH
+from src.utils.paths import REPO_ROOT, URDF_PATH
 
 ENVIRONMENT = REPO_ROOT / "install/environment-socialarm.yaml"
 

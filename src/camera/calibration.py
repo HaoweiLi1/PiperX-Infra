@@ -32,10 +32,7 @@ from scipy.spatial.transform import Rotation
 from src.camera.board import Board, observe_board
 from src.robot.ik import Chain
 from src.utils.config import load
-from src.utils.geometry import homogeneous
-from src.utils.jsonio import atomic_write_json
-from src.utils.paths import LOGS_DIR, REPO_ROOT
-from src.utils.recording import record_path
+from src.utils.paths import LOGS_DIR, REPO_ROOT, atomic_write_json, record_path
 
 FEEDBACK_MAX_AGE_S = load("robot")["protection"]["feedback_max_age_s"]
 # Sample counts, stillness and the reference error of a calibration session (camera.yaml).
@@ -56,6 +53,28 @@ MAX_CORRECTION_RAD = np.deg2rad(20)
 WRIST_STARTS_DEG = ((0, -10, 10), (-15, -5, 5, 15))
 # A solution with a larger corner error than this, RMS pixels, is a wrong one; real joint errors stay below it.
 MAX_WRONG_RMS_PX = 5.0
+
+
+def rigid_transform(value) -> np.ndarray:
+    """Return value as a float 4x4 matrix after checking that it is a finite rigid transform."""
+    matrix = np.asarray(value, dtype=float)
+    if (
+        matrix.shape != (4, 4)
+        or not np.isfinite(matrix).all()
+        or not np.allclose(matrix[3], [0, 0, 0, 1], atol=1e-7)
+        or not np.allclose(matrix[:3, :3].T @ matrix[:3, :3], np.eye(3), atol=1e-5)
+        or not np.isclose(np.linalg.det(matrix[:3, :3]), 1.0, atol=1e-5)
+    ):
+        raise ValueError("Expected a finite rigid 4x4 transform in metres")
+    return matrix
+
+
+def homogeneous(rotation, translation) -> np.ndarray:
+    """Return the rigid 4x4 transform of a 3x3 rotation and a translation vector."""
+    matrix = np.eye(4)
+    matrix[:3, :3] = rotation
+    matrix[:3, 3] = np.asarray(translation).reshape(3)
+    return rigid_transform(matrix)
 
 
 class CalibrationDumper(yaml.SafeDumper):

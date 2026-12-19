@@ -2,7 +2,7 @@
 
 PTP goes straight in joint space to an inverse-kinematics solution of the target pose; LIN and waypoint paths
 follow straight TCP lines sampled densely. Each step's path is checked against the table and the arm itself
-(src.robot.collision), timed rest to rest with TOPP-RA inside the limits of `config/robot.yaml` scaled
+(src.robot.model), timed rest to rest with TOPP-RA inside the limits of `config/robot.yaml` scaled
 by the step's motion profile, and sampled at the servo rate. A step with a blend radius that is followed by
 another step of the batch does not stop at its target: the next step starts while the TCP is within that radius
 of the target, the two motions add, and the arm passes the target inside the radius; the overlap is as long as
@@ -21,11 +21,10 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 from src.robot.arm import ActionRejected
-from src.robot.collision import station_model
 from src.robot.ik import Chain
+from src.robot.model import joint_position_limits, station_model
 from src.robot.servo import COLLISION_EPSILON_M, FEASIBLE_MARGIN
 from src.utils.config import load
-from src.utils.robot_model import joint_position_limits
 
 LINE_STEP_M = 0.005  # TCP distance between solved samples of a straight line, metres.
 LINE_STEP_RAD = math.radians(2.0)  # TCP rotation between solved samples of a straight line, radians.

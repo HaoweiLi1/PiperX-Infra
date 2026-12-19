@@ -6,18 +6,59 @@ and /recording. The page opens no camera and sends no robot command; calibration
 block of config/camera.yaml when the operator applies it. Run as a station unit (scripts/station.sh start page).
 """
 
+import base64
+import time
 from urllib.parse import urlsplit
 
+import cv2
 from flask import Flask, jsonify, render_template, request
 
-from src.camera.calibration import CalibrationSession, RobotReader
-from src.camera.camera import cache_dir, read_shared
 from data_collection import client as recording_client
-from data_collection import robot_source
+from src.camera.calibration import CalibrationSession, RobotReader
+from src.camera.camera import MAX_FRAME_AGE_S, cache_dir, read_shared
 from src.robot.can_link import CanLink, arm_connection
-from src.camera.cameras import image_packet, install_camera_routes
+from src.robot.telemetry import read_state
 from src.utils.config import load
 from src.utils.paths import REPO_ROOT
+
+CAMERAS = load("camera")["cameras"]
+
+
+def image_packet(image, **metadata) -> dict:
+    """Return a BGR image as a JPEG data URL with its size and the given metadata."""
+    ok, encoded = cv2.imencode(".jpg", image)
+    if not ok:
+        raise ValueError("Could not encode the camera image")
+    image_url = "data:image/jpeg;base64," + base64.b64encode(encoded.tobytes()).decode("ascii")
+    return dict(image=image_url, width=image.shape[1], height=image.shape[0], **metadata)
+
+
+def camera_picture(camera: str) -> dict:
+    """Return the fresh RGB picture of one camera.
+
+    A missing, stopped or expired picture raises ValueError; an old picture is never served in its place.
+    """
+    bgr, meta = read_shared(cache_dir(camera))
+    if not meta.get("ok", True):
+        raise ValueError(meta["error"])
+    age_s = time.monotonic() - meta["received_monotonic_s"]
+    if not 0 <= age_s <= MAX_FRAME_AGE_S:
+        raise ValueError("Waiting for a fresh picture")
+    return dict(image_packet(bgr), age_s=age_s)
+
+
+def install_camera_routes(app) -> None:
+    """Register GET /camera/<camera>/frame for every camera of config/camera.yaml."""
+    @app.get("/camera/<camera>/frame")
+    def camera_frame(camera):
+        """Return the fresh picture of one camera, or 503 with the reason."""
+        headers = {"Cache-Control": "no-store"}
+        if camera not in CAMERAS:
+            return jsonify(ok=False, error="Unknown camera"), 404, headers
+        try:
+            return jsonify(ok=True, **camera_picture(camera)), 200, headers
+        except (ValueError, OSError) as exc:
+            return jsonify(ok=False, error=str(exc)), 503, headers
 
 
 def cache_frames(camera):
@@ -29,7 +70,7 @@ def create_app():
     """Return the station page app with its camera, calibration, recording and state routes."""
     app = Flask(__name__)
     install_camera_routes(app)
-    session = CalibrationSession(cache_frames, REPO_ROOT, RobotReader(robot_source.read_state))
+    session = CalibrationSession(cache_frames, REPO_ROOT, RobotReader(read_state))
     can_link = CanLink(load("robot")["can"]["arm"])
 
     @app.before_request
@@ -49,7 +90,7 @@ def create_app():
     @app.get("/state")
     def state():
         """Return robot feedback and the arm connection status."""
-        feedback = robot_source.read_state()
+        feedback = read_state()
         link = arm_connection(can_link.state(), "real", feedback["fresh"])
         return jsonify(ok=True, robot=feedback, robot_link=link)
 
@@ -73,8 +114,8 @@ def create_app():
         """Return the calibration preview image with the detected board corners."""
         try:
             frame, observation = session.preview()
-            packet = image_packet(frame["rgb"][..., ::-1], corners=observation["corners"], ids=observation["ids"],
-                                  reason=observation["reason"])
+            packet = image_packet(frame["rgb"][..., ::-1], corners=observation["corners"].tolist(),
+                                  ids=observation["ids"].tolist(), reason=observation["reason"])
             return jsonify(ok=True, **packet), 200, {"Cache-Control": "no-store"}
         except (ValueError, OSError) as exc:
             return jsonify(ok=False, error=str(exc)), 503
@@ -87,13 +128,8 @@ def create_app():
                 result = recording_client.status()
             else:
                 data = request.get_json() or {}
-                stream = data.get("stream_id")
-                if data.get("action") == "start":
-                    result = recording_client.start(data.get("label", ""), stream)
-                elif data.get("action") == "stop":
-                    result = recording_client.stop(stream)
-                else:
-                    return jsonify(ok=False, error="Expected start or stop"), 400
+                result = (recording_client.start(data.get("label", "")) if data.get("action") == "start"
+                          else recording_client.stop())
         except OSError:
             error = "The recording service is not running (scripts/station.sh start recorder)"
             return jsonify(ok=False, error=error), 503

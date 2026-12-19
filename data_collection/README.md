@@ -2,12 +2,12 @@
 
 ## 作用
 
-遥操作时把三路相机和机械臂录成 LeRobot 数据集，再把录制导出成 bench 能直接读的训练集。只做真实数据采集这一段。
+遥操作时把三路相机和机械臂录成 LeRobot 数据集，再把录制导出成 bench 能直接读的训练集。也可在仿真时按逻辑步写入，或直接读取外部生成的同格式数据。
 
 | 路径 | 内容 |
 | --- | --- |
 | `recorder.py` | 录制器：每帧取三路最新画面和一条 servo 记录，写进 LeRobot 数据集 |
-| `robot_source.py` | 读 servo 发布的记录（`socialarm-servo`），每条只给一次 |
+| `src/robot/telemetry.py` | 读 servo 发布的记录（`socialarm-servo`），每条只给一次 |
 | `client.py` | 录制服务的客户端：采集程序和站点页用它开始、保存、查状态 |
 | `export.py` | 把录制导出成训练集：降到训练帧率，按回合分 train 和 test |
 | `scripts/data_collection/collect.py` | 采集程序：主臂或 quest3 控制机械臂（真机或模拟臂），任务标记开始和保存一个回合。加一种输入：写一个 `Policy` 和一个会话类 |
@@ -41,7 +41,7 @@ datasets/original/real/
 | `observation.state` | float32，7 个 | 实测的六个关节角（弧度，`joint1` 到 `joint6`）和实测夹爪开度（米，`gripper`） |
 | `action` | float32，7 个 | 同一拍 servo 发给机械臂的六个关节角和夹爪开度，单位和名字同上。它是限速之后真正发出的指令，不是遥操设备给的目标 |
 | `task` | 文本 | 这个回合开始时给的指令文字，也就是它的标注 |
-| `timestamp` | float32 | 帧号除以 30，秒；不是采集时刻 |
+| `timestamp` | float32 | 帧号除以数据集的 fps，单位秒；不是采集时刻 |
 | `frame_index`、`episode_index`、`index`、`task_index` | int64 | LeRobot 自己加的索引 |
 
 - 视角和相机的对应、帧率、画面宽度都在 `config/recording.yaml`；字段的定义只有一处，`src/utils/dataset.py`。
@@ -51,12 +51,41 @@ datasets/original/real/
   相机内外参。其中关节速度和力矩、夹爪力、保持标志、目标，servo 每拍都发布（`socialarm-servo`），录制器没有写进数据集。
 - 导出的训练集是同一种格式，10 Hz，另有一份 `manifest.json`，见下面“导出”。
 
+## 仿真数据接入
+
+**保存一次仿真**。用 `write_simulation(episodes, fps)` 把各回合写进新的 `datasets/original/simulated/`。
+每个回合是按时间顺序产生帧的可迭代对象，每一步一个样本，不要求仿真按墙钟时间运行。已有同名目录时停止，
+不会覆盖。下面的 `steps` 由仿真提供，每步包含当前三路 RGB、实测关节、实测总开度、该步实际施加的七维绝对指令。
+
+```python
+import numpy as np
+from data_collection.recorder import write_simulation
+from src.utils.dataset import observation
+
+def frames(steps, task):
+    for images, joints_rad, opening_m, command in steps:
+        obs = observation(images, joints_rad, opening_m)
+        yield dict(obs, task=task, action=np.asarray(command, np.float32))
+
+# images is keyed by fixed, alternate and wrist, with uint8 HWC arrays at the recorded sizes.
+write_simulation([frames(steps, task)], fps=20)
+```
+
+**接入现成的仿真录制**。直接读源 LeRobot 目录，数据盘只保存导出结果。把 `--action-source` 设为录制实际保存的量。
+工位默认 `servo_command`，指经过控制器处理的下发指令。仿真若在推进前保存策略请求，使用 `policy_target`。
+导出只记录来源并保持原值，不能从请求反推出实际施加的指令。两者都使用绝对关节角和夹爪总开度。
+关节增量、TCP 增量和归一化夹爪值应在源端转换。核对编码器零位、动作与观测的时序以及视角，文件形状无法证明这些一致。
+
+```bash
+python -m scripts.data_collection.export datasets/original/simulated datasets/refined/sim_run
+python -m scripts.data_collection.export "$SIM_DATASET" datasets/refined/targets --action-source policy_target
+```
+
 ## 接口
 
 **录制**
 
-- 录制服务只监听本机（5007）。`GET /status` 查询状态，`POST /start` 传 `label` 与 `stream_id`，
-  `POST /stop` 传该回合的 `stream_id`。采集程序用控制进程返回的标识，站点页用当前显示的标识。
+- 录制服务只监听本机（5007）：`GET /status`，`POST /start {"label": 指令文字}`，`POST /stop`。
 - 输出见上面“录制格式”。机器人类型真机是 `piper_x`，模拟臂是 `piper_x_simulated`；已有数据集的帧率、视角或机器人类型
   对不上就拒绝写。
 - 开始时三路画面和机械臂反馈都必须是新鲜的，否则拒绝开始。
@@ -64,24 +93,26 @@ datasets/original/real/
   开始时的那个 `stream_id`），或者录制线程出了任何错，这个回合作废，不写入，原因在状态里。
 - 第一帧在数据集打开之后取，帧时钟从那时开始。
 - 画面先写成图片，保存回合时再编码成视频，所以不会丢帧；保存期间（状态 `finalizing`）不能开始下一个回合。
-- 关闭数据文件成功后才增加保存计数。保存失败时报告错误并停止追加。服务重启后第一次打开各数据集时，
-  核对已提交的回合编号、帧区间、实际帧索引与总数。计数已更新而回合缺失时直接报错，保留现场。
-  视频编码失败留下的未提交尾文件由 LeRobot 在下次追加时复用。导出要求磁盘上的数据文件和已提交回合完全对应。
-- 回合结束后，状态的 `timing` 给出指令与反馈的最大时间差，每个视角与反馈的最大时间差（毫秒），
-  以及相邻帧使用同一图像时间戳的次数。这些诊断只用于检查采集质量，不改变动作标签。
-- 左握键（Quest）或回车（主臂）交给独立录制线程处理。线程根据服务状态开始或结束回合，
-  HTTP 请求期间主臂的停止输入仍由操作线程读取。回合结束后可以在站点页查看保存状态或错误。
+- 每个回合保存完就关闭数据集的文件，下一次开始时再打开：已保存的回合立刻完整可读，关闭成功后保存计数才加一。
+- 保存失败时原因写在状态里，录制服务不再接受新回合，要重启它。视频编码失败留下的数据文件不在回合元数据里，
+  重启后的下一个回合把它覆盖。
+- 录制服务每次运行第一次打开一个数据集时，核对回合元数据和计数（`meta/info.json`）一致。保存中途被杀会留下计数
+  已加、元数据没有的回合；这时拒绝再写，不自动修复。导出也做这项核对，并拒绝含有不属于任何已保存回合的数据文件的
+  录制。
+- 采集程序里左握键（quest3）或回车（主臂）是任务标记，按录制服务自己的状态切换：没在录就开始一个回合，在录就结束并
+  保存它，所以可以和站点页的按钮混用。回合被作废或没存上时，采集程序当时就显示原因。
 
-**导出**（`export(source, output, fps, test_episodes, episodes)`）
+**导出**（`export(source, output, fps, test_episodes, episodes, *, action_source)`）
 
 - 输入是一个录制数据集，输出是新目录 `output`：`train/`、`test/`（给了 `--test-episodes` 才有）两个 LeRobot 数据集和
   `manifest.json`（格式 `socialarm-training-set`）。
-- 帧率从录制的 30 Hz 降到 `recording.yaml` 的 `export_fps`（10 Hz）：导出的第 k 帧就是录制的第 3k 帧，画面、状态、
-  指令都是那一帧的，不插值也不平均。录制帧率除不尽导出帧率时拒绝。
+- 从源 `meta/info.json` 读取帧率，降到 `recording.yaml` 的 `export_fps`（10 Hz）。工位 30 Hz 每 3 帧取 1 帧，
+  仿真 20 Hz 每 2 帧取 1 帧。每回合从第 0 帧开始，图像、状态、动作同时取出。仅支持整倍数降采样。
 - 每个回合整个进 train 或 test。测试回合由人给出，不随机抽，没有 dev 集。`--episodes` 只导出一部分回合。
 - 画面大小、字段名、指令文字、机器人类型原样保留；模型自己缩放画面。
-- `manifest.json` 记下录制的路径、两个帧率，和每个导出回合对应的录制回合号、帧数、指令文字。
-- 导出前按 `src.utils.dataset.validate_layout` 检查原始字段、顺序、类型、维度、相机和帧率。训练回合不能为空。原始录制只读，输出目录必须是新的。
+- `manifest.json` 记下录制的路径、两个帧率、步长、机器人类型、`action_source`，和每个导出回合对应的录制回合号、帧数、指令文字。
+- 导出前按 `src.utils.dataset.validate_layout` 检查录制的帧率、视角和七个数的名字与顺序。训练回合不能为空。
+  原始录制只读，输出目录必须是新的。
 
 ## 怎么运行
 
@@ -112,4 +143,4 @@ lerobot-dataset-viz --repo-id real --root datasets/original/real --episode-index
 - 真实长度的回合保存要多久没有测过。`scripts/station.sh` 停服务只等 8 秒，中途退出可能留下未完成的回合。
   重启检查发现元数据与文件不一致时不会自动修复。
 - 导出没有在真实录制上跑过：本机没有录制数据。
-- 本机的 torchcodec 加载不了（环境里没有 FFmpeg 的动态库），LeRobot 读视频时退回 PyAV；速度没有比较过。
+- 导出明确使用 PyAV 解码视频。真实长回合的导出速度没有测过。

@@ -43,24 +43,24 @@
 ## 接口
 
 - 训练集：`scripts.data_collection.export` 的 `train/`。帧率不是 `data.fps`，视角不是配方里的那几路，或状态和动作的七个名字
-  和顺序不是 `src/utils/dataset.py` 的 `joint1` 到 `joint6`、`gripper`，就拒绝。两组数值都是七维 float32。
-  采样和微调要求导出目录的 `manifest.json`，核对训练回合、总帧数和划分。采样文件的摘要覆盖清单、
-  实测状态、帧和回合索引及采样参数。用 `scripts.bench.sample` 生成对应训练集的起点文件。
+  和顺序不是 `src/utils/dataset.py` 的 `joint1` 到 `joint6`、`gripper`，就拒绝。
+  采样和微调只接受导出目录里的 `train/`（旁边有 `manifest.json`）。`scripts.bench.sample` 的起点文件记下这个
+  划分的清单和元数据的摘要，换一个训练集就拒绝。
 - 运行目录 `weights/finetuned/<模型>/<MMDD_HHMM>/`：`run/`（LeRobot 的输出，`run/checkpoints/<步数>/pretrained_model`，
   `last` 指向最后一个）、`provenance.json`（命令、预算、训练集和基座的摘要、每次尝试）、`train.log`、π0.5 还有
   `base/`（基座的设置加本地分词器的路径，权重是链接）。
-- 每个 checkpoint 里的 `policy_contract.json`：`action_contract`、`inference`（`chunk`）、`fps`、`views`、`robot_type`、
+- 每个 checkpoint 里的 `policy_contract.json`：`action_contract`、`action_source`（[动作来源](../data_collection/README.md#仿真数据接入)）、`inference`（`chunk`）、`fps`、`views`、`robot_type`、
   `instruction_mode`、`neutral_instruction`、`dataset`。主训练进程在每次更新 `last` 指针前写入契约。
+  清单没有声明动作来源时，契约中的 `action_source` 为 `null`，不能据此认定动作经过限速。
   服务读它，客户端 `src/policy/model.py` 不认就拒绝连接。
 - π0.5 的 checkpoint 是 LoRA 适配器，服务时加载到它记下的基座上（运行目录的 `base/`），所以运行目录和
   `weights/pi05_base` 都要在。
 - 策略服务的请求：`observation.images.<视角>`（uint8 RGB，高×宽×3）、`observation.state`、`task`，可选 `sampling_seed`。
   应答：`actions`，形状（步数, 7）。连接时发元数据：契约加 `protocol`、`model`、`chunk_size`、`n_action_steps`。
   客户端每次预测只把前 `n_action_steps` 步交给机械臂，最后一步到点时再取观测做下一次预测；这个数是 checkpoint 训练时的
-  设置，`serve --execute-steps` 可以换。用观测时间定位路点，过期整段丢弃。退出时报告平均推理耗时、过期段数、
-  交给控制线程时跳过和剩余的步数。这些数字不代表机械臂实测到达的路点数。模型的原始目标由控制层校验，越界会报告错误。
-  推理或控制线程出错时结束本次运行并向调用方抛出异常。
-  一个连接是一个回合，连接时模型状态清零；同一时刻只接一个连接，前一个没结束时后来的被关闭（try again later）。传输用 OpenPI 的 WebSocket 客户端和 msgpack。
+  设置，`serve --execute-steps` 可以换。路点按观测时刻计时。模型的动作先裁到关节限位和夹爪量程内再交给机械臂。
+  `run_policy` 退出时报告平均推理耗时；推理或控制线程出错时结束本次运行并向调用方抛出异常。
+  一个连接是一个回合，连接时模型状态清零。同一模型一次只接一个回合，防止相对动作引用另一条连接的关节状态。传输用 OpenPI 的 WebSocket 客户端和 msgpack。
 - 训练进程遇到两种见过的偶发崩溃（CUDA illegal memory access、SIGSEGV）时，从最后保存的步数起一个新进程续跑；
   没有新进展就停。其他错误直接失败。
 
@@ -73,10 +73,13 @@ python -m scripts.bench.finetune pi05 datasets/refined/<名字>/train --dry-run 
 python -m scripts.bench.finetune pi05 datasets/refined/<名字>/train --smoke        # 200 步，只存推理权重
 python -m scripts.bench.finetune lawam datasets/refined/<名字>/train --sample-indices datasets/refined/<名字>/train_starts.npz
 python -m scripts.bench.serve weights/finetuned/pi05/<时间>/run/checkpoints/last/pretrained_model
-python -m scripts.bench.run_policy --arm mock --task "指令文字"  # 需要已启动的服务；模拟臂没有相机，三路画面是黑图
+# Requires a running policy server. For a local model without a server see the root README.
+MUJOCO_GL=egl python -m scripts.bench.run_policy --arm mock --images mujoco --task "指令文字"
 ```
 
-显卡数是 `run.gpus`；换显卡数或每卡批量时，`global_batch` 要是两者乘积的整数倍。检查：`python -m pytest tests/test_bench.py`。
+`--images` 可选 `black`（默认，协议测试）、`mujoco`（模拟臂实测位姿渲染）、`cameras`（读取工位缓存）。三者都只控制模拟臂。
+
+显卡数是 `run.gpus`；换显卡数或每卡批量时，`global_batch` 要是两者乘积的整数倍。检查：`MUJOCO_GL=egl python -m pytest tests/test_bench.py`。
 
 ## 已经验证的
 
@@ -96,5 +99,5 @@ python -m scripts.bench.run_policy --arm mock --task "指令文字"  # 需要已
 - **这个仓库里还没有跑过一次微调**：训练进程、两张 5090 上每张 8 帧的显存、π0.5 的分词器包装、LaWAM 读两路主视角、
   服务加载 LoRA checkpoint，都没有实际运行。先用 `--smoke` 跑一次。
 - LaWAM 以前只用一路主视角训练过；两路主视角是按它的配置接口接的。
-- 没有在真实录制上训练过。模型没有在真机上运行过，`run_policy` 只接受 `--arm mock`，接真实相机画面的那部分没有写。
+- 没有在真实录制上训练过。模型没有在真机上运行过，`run_policy` 只接受 `--arm mock`，相机缓存接口只用合成图像检查过。
 - 没有评测，所以没有成功率。

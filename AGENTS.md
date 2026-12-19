@@ -1,7 +1,7 @@
 # SocialArm agent guide
 
 Current user instructions take precedence. Make the smallest correct change and preserve unrelated edits.
-This file holds only what cannot be read from the code, the tests or the READMEs.
+These conventions apply to every contributor and coding agent working in this checkout.
 
 Each check, fallback, abstraction, dependency, file or test needs a demonstrated failure, a contract or a
 concrete need.
@@ -71,6 +71,20 @@ concrete need.
   removed is in git history and in no document. A measurement that justifies a limit goes to
   `docs/MEASUREMENTS.md` with its date. No archive folder, no HISTORY, HANDOFF, TODO or notes files.
 
+## Extending the station
+
+- Start from one complete path through the station. Identify the input, policy, action, observation and saved
+  artifact before adding code. Reuse the current entry and contracts when only the model or sensor changes.
+  Keep task logic and simulator dependencies outside this checkout. Exchange observations, actions or LeRobot
+  datasets across that boundary. Never point imports at another checkout.
+- Exercise a new policy on the simulated arm first. Use rendered observations for closed-loop checks, camera
+  caches for sensor integration and black frames only for protocol tests. Keep the same control process and
+  servo for hardware. Report mock control, rendering, data round trips, training and hardware results separately.
+- Before writing, identify the owning path in the table. Use temporary directories for synthetic tests,
+  `logs/<component>/` for local diagnostics, and the data drive for persistent datasets and weights. Keep
+  generated output, scratch scripts and work reports out of the root and source folders. Update the owning
+  README for a new public interface, including units, input and output paths and a runnable example.
+
 ## Data and weights
 
 - One data layout everywhere: LeRobot datasets (format v3.0) with the views, state and action of
@@ -82,8 +96,11 @@ concrete need.
   on the missing path.
 - `datasets/original/` holds recordings: the LeRobot datasets `real` and `simulated`; the recorder only
   appends episodes. Recorded episodes are never edited, and nothing derived is written there.
-- `datasets/refined/` holds everything derived: exported training sets, each with a manifest that names the
-  recording and the episodes it came from.
+- Keep external recordings read-only. Use the source metadata for FPS. A policy target and the command
+  actually sent by the servo can differ. Declare which one `action` contains at export and keep that fact
+  through the checkpoint. Never relabel a requested target as an applied command.
+- `datasets/refined/<name>/` holds one export with `train/`, optional `test/`, `manifest.json` and optional
+  `train_starts.npz`. Record the source, rates, stride and episode mapping in the manifest.
 - `weights/` holds one folder per base model with its `source.json` (repository and revision), the download
   cache `huggingface/`, and `finetuned/<model>/<run>/` with the run's provenance and a contract file in every
   checkpoint. Checkpoints are not deleted while a result names them.
@@ -96,11 +113,15 @@ concrete need.
 
 ## Code
 
+- Simplify by removing duplicate work and redundant boundaries. Preserve the observable behavior, error
+  propagation and measured protections. Compare equivalent inputs before and after, and separate application
+  code from tests, documentation and vendored code when reporting size or speed changes.
 - Reuse project code, installed packages and the standard library in that order. One implementation per
   operation. A change removes what it makes obsolete: callers, settings, tests, documents.
 - No defensive programming. Validate external input and interface contracts once, where data enters. Beyond
   that add no check, fallback, retry, default, compatibility branch or broad `except` unless it prevents a
   failure that was observed or it is a safety behaviour listed in the root README. Let other errors surface.
+  Do not answer a problem that might occur with rules or with several sets of parameters.
 - Use mature packages for planning, kinematics and training (TOPP-RA, MuJoCo, LeRobot) before writing an
   algorithm by hand.
 - Joint position limits come from the URDF; speed and acceleration limits are stated once in `config/`.
@@ -128,8 +149,9 @@ python -m ruff check <changed files>
 git diff --cached --check                              # before every commit
 ```
 
-Do not run the whole test suite or ruff over the whole repository. Review status and diff, stage owned paths only, and commit once
-per finished change. Author and committer are the owner of the agent account that made the change, as set
+Do not run the whole test suite or ruff over the whole repository. Review status and diff, stage owned paths
+only, and commit once per feature: all the changes of one large feature go into one commit, not one commit per
+step. Author and committer are the owner of the agent account that made the change, as set
 in the local git configuration.
 The message ends with the tool and model that wrote it, for example
 `Co-Authored-By: Codex (gpt-6.1-terra) <noreply@openai.com>`. Lead a report with the outcome; separate what

@@ -20,8 +20,7 @@ from pathlib import Path
 
 from bench.sampling import install_sampler
 from src.utils.config import load
-from src.utils.jsonio import atomic_write_json
-from src.utils.paths import POLICY_CONTRACT
+from src.utils.paths import POLICY_CONTRACT, atomic_write_json
 
 
 def install_instruction_mode(trainer, mode: str, neutral_instruction: str) -> None:

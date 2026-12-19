@@ -1,8 +1,8 @@
 """Select training sample starts from measured joint and jaw motion without changing episodes.
 
 Input: a LeRobot training set (joint radians, jaw metres, frames at the dataset rate). Output: an NPZ with
-the retained absolute frame indices and a digest of the split, states, indices and settings. Motion and its
-lead-in are retained; only the remaining stationary runs are thinned (config/bench.yaml data.sampling).
+the retained absolute frame indices and the digest of the split's export manifest and metadata. Motion and the
+time before it are retained; only the remaining stationary runs are thinned (config/bench.yaml data.sampling).
 """
 
 import hashlib
@@ -46,8 +46,16 @@ def selected_starts(states: np.ndarray, episodes: np.ndarray, fps: float, option
     return np.flatnonzero(keep), report
 
 
-def sampling_inputs(dataset: Path, options: dict) -> tuple[np.ndarray, np.ndarray, int, str]:
-    """Bind the sample file to exactly the rows, episode mapping and settings it was computed from."""
+def split_digest(dataset: Path) -> str:
+    """Return the digest that names one exported split: its export manifest (the recorded episodes it came from)
+    and its metadata."""
+    digest = hashlib.sha256((dataset.parent / "manifest.json").read_bytes())
+    digest.update((dataset / "meta/info.json").read_bytes())
+    return digest.hexdigest()
+
+
+def build(dataset: Path, output: Path, options: dict) -> dict:
+    """Write one index file for a training set and return its motion and sampling counts."""
     import pyarrow.parquet as pq
 
     info = admit_dataset(dataset, load("bench")["data"])
@@ -62,38 +70,20 @@ def sampling_inputs(dataset: Path, options: dict) -> tuple[np.ndarray, np.ndarra
     index = np.concatenate(indices)
     if len(index) != info["total_frames"] or not np.array_equal(index, np.arange(len(index))):
         raise ValueError("Training rows must be complete and in absolute frame-index order")
-    digest = hashlib.sha256((dataset.parent / "manifest.json").read_bytes())
-    digest.update((dataset / "meta/info.json").read_bytes())
-    digest.update(json.dumps(options, sort_keys=True).encode())
-    for column in (index, episode, state):
-        digest.update(np.ascontiguousarray(column))
-    return state, episode, info["fps"], digest.hexdigest()
-
-
-def build(dataset: Path, output: Path, options: dict) -> dict:
-    """Write one index file for a training set and return its motion and sampling counts."""
-    state, episode, fps, digest = sampling_inputs(dataset, options)
-    chosen, report = selected_starts(state, episode, fps, options)
+    chosen, report = selected_starts(state, episode, info["fps"], options)
     output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(output, indices=chosen, inputs_sha256=np.array(digest),
+    np.savez_compressed(output, indices=chosen, split_sha256=np.array(split_digest(dataset)),
                         report=np.array(json.dumps(report)))
     return report
 
 
-def sample_indices(dataset: Path, index_path: Path) -> np.ndarray:
-    """Reject a different split, changed rows or changed sampling settings before using the indices."""
-    with np.load(index_path, allow_pickle=False) as saved:
-        indices = saved["indices"]
-        digest = str(saved["inputs_sha256"])
-    *_, actual = sampling_inputs(dataset, load("bench")["data"]["sampling"])
-    if actual != digest:
-        raise ValueError("Sample indices belong to a different training dataset")
-    return indices
-
-
 def install_sampler(trainer, dataset: Path, index_path: Path) -> None:
     """Make LeRobot's seeded, resumable sampler draw only the saved start indices."""
-    indices = sample_indices(dataset, index_path)
+    with np.load(index_path, allow_pickle=False) as saved:
+        indices = saved["indices"]
+        digest = str(saved["split_sha256"])
+    if digest != split_digest(dataset):
+        raise ValueError("Sample indices belong to a different training dataset")
     parent = trainer.EpisodeAwareSampler
 
     class SelectedStartSampler(parent):

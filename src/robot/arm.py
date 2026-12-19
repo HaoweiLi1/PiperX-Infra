@@ -2,7 +2,7 @@
 
 Replace the arm by writing one class with `read()` and `send()` as `Arm` states them (`src.robot.agx_arm` is the
 station arm, `MockArm` a simulated one) and naming it
-in `src.robot.motion.station_arm`; its kinematic model is `src.utils.robot_model` and its limits are
+in `src.robot.motion.station_arm`; its kinematic model is `src.robot.model` and its limits are
 `config/robot.yaml`. Add a way to control the arm by writing one `Policy`. Units: joint radians and
 radians/second, gripper opening metres, forces newtons, seconds on the host monotonic clock.
 """
@@ -15,6 +15,7 @@ import numpy as np
 
 # Name of this contract (`Policy`, `Action`, `Arm`, `ArmState`, `SOURCES`).
 CONTRACT = "socialarm-arm"
+JOINTS = [f"joint{i}" for i in range(1, 7)]
 # What can control the arm, as stored with every command: `program` is a program that runs planned steps,
 # `check` the commissioning tool arm_check.
 SOURCES = ("teleop", "policy", "program", "check")
@@ -85,21 +86,13 @@ class Action:
     freeze: bool = False  # First stop the command where it is (a released teleoperation deadman).
     details: dict | None = None  # Flags of the policy that the recorder stores with each command.
 
-    def progress(self, now_s: float) -> tuple[int, float] | None:
-        """Return the last index and fractional waypoint index, or None after expiry."""
+    def at(self, now_s: float) -> Setpoint | None:
+        """Return what is due now, or None once the action has run out."""
         rows = self.joints_rad if self.joints_rad is not None else self.gripper_m
         last = 0 if rows is None else len(rows) - 1
         if now_s - self.start_s > last * self.period_s + self.valid_s:
             return None
         place = 0.0 if last == 0 else min(max((now_s - self.start_s) / self.period_s, 0.0), float(last))
-        return last, place
-
-    def at(self, now_s: float) -> Setpoint | None:
-        """Return what is due now, or None once the action has run out."""
-        progress = self.progress(now_s)
-        if progress is None:
-            return None
-        last, place = progress
         lower = int(place)
         upper, share = min(lower + 1, last), place - lower
 

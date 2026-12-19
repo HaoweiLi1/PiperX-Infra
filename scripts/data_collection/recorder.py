@@ -1,6 +1,6 @@
 """Episode recording service on a loopback port: start, stop and status over HTTP.
 
-Routes: GET /status; POST /start {"label": str, "stream_id": str}, /stop {"stream_id": str}. One episode at a time
+Routes: GET /status; POST /start {"label": str}, /stop {}. One episode at a time
 (data_collection/recorder.py) from the camera caches of the views in config/recording.yaml and the servo's
 rows, added to the LeRobot dataset under datasets/original/. The label is the episode's task text. A start is
 refused unless every view and the arm are fresh. Run as a station unit
@@ -9,41 +9,34 @@ refused unless every view and the arm are fresh. Run as a station unit
 
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
-from data_collection.recorder import Recorder, cache_reader
-from data_collection.robot_source import RobotSource
+from data_collection.recorder import Recorder
+from src.camera.cameras import cache_readers
+from src.robot.telemetry import RobotSource
 from src.utils.config import load
 from src.utils.paths import ORIGINAL_DIR
-
-SETTINGS = load("recording")
 
 
 def handle(recorder: Recorder, method: str, path: str, payload: dict) -> dict:
     """Apply one request to the recorder and return its JSON reply."""
     if method == "GET" and path == "/status":
         return dict(ok=True, recording=recorder.status())
-    if method != "POST" or path not in ("/start", "/stop"):
-        return dict(ok=False, error=f"Unknown route {method} {path}")
-    stream = payload.get("stream_id")
-    if not isinstance(stream, str) or not stream:
-        raise ValueError("Select a fresh control stream")
-    if path == "/start":
+    if method == "POST" and path == "/start":
         label = payload.get("label")
         if not isinstance(label, str) or not label.strip():
             raise ValueError("Enter the episode's task")
-        directory = recorder.begin(label.strip(), stream)
+        directory = recorder.begin(label.strip())
         return dict(ok=True, path=str(directory), recording=recorder.status())
-    if not recorder.finish(stream):
-        raise ValueError("No recording is open")
-    return dict(ok=True, recording=recorder.status())
+    if method == "POST" and path == "/stop":
+        if not recorder.finish():
+            raise ValueError("No recording is open")
+        return dict(ok=True, recording=recorder.status())
+    return dict(ok=False, error=f"Unknown route {method} {path}")
 
 
 def main():
     """Serve the recording routes until SIGINT, then save an open episode and close the dataset."""
-    cameras = load("camera")["cameras"]
-    readers = {view: cache_reader(Path(cameras[camera]["cache"])) for view, camera in SETTINGS["images"].items()}
-    recorder = Recorder(readers, RobotSource(), ORIGINAL_DIR, SETTINGS)
+    recorder = Recorder(cache_readers(), RobotSource(), ORIGINAL_DIR)
 
     class Handler(BaseHTTPRequestHandler):
         """HTTP handler passing each request to handle() and replying with its JSON."""

@@ -7,11 +7,11 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| `robot/` | 机械臂：`arm.py` 接口约定（`Policy`、`Action`、`Arm`）和模拟机械臂；`motion.py` 打开机械臂（`open_arm`）并执行规划好的运动；`planner.py` 规划步骤运动；`control.py` 控制进程和让 policy 控制机械臂的 `follow`；`servo.py` 限速、保持和记录；`collision.py` 碰撞检查，`model.py` 它用的机械臂 MuJoCo 模型（由官方 URDF 生成）；`ik.py` 正逆解；`agx_arm.py` 经 SDK 接 CAN；`telemetry.py` 给录制的每拍记录；`dual_feedback.py` 被动读两条臂的反馈；`can_link.py` CAN 接口状态和独占；`arm_check.py` 上真机用的测量 |
-| `teleop/` | 主臂和 quest3，各是一个 `Policy`：`leader.py` 主臂跟随（对齐补偿、平滑、限位处停）；`quest.py`、`controller.py`、`mapping.py`、`grasp_assist.py` 是 quest3 的 D-R2 控制器，`vr_server.py` 头显页面服务 |
-| `policy/` | 模型接到机械臂的那一层：`client.py` 策略服务客户端；`model.py` 的 `ModelPolicy` 把服务的应答变成 `Action`，并定义服务协议 `socialarm-policy` |
-| `camera/` | `camera_worker.py` 每台相机的唯一采集进程；`camera.py` 彩色画面采集（`ColorCamera`）和共享帧缓存；`cameras.py` 给页面提供相机画面；`calibration.py` 手眼标定，`board.py` 标定板的识别和打印 |
-| `utils/` | `config.py` 读配置；`paths.py` 路径；`recording.py` 给输出目录命名；`geometry.py` 变换；`robot_model.py` 关节名、限位和标定模型；`tabletop.py` 桌面测量；`jsonio.py`；`dataset.py` 数据集和策略观测共用的视角和字段 |
+| `robot/` | 机械臂：`arm.py` 接口约定（`Policy`、`Action`、`Arm`）和模拟机械臂；`motion.py` 打开机械臂（`open_arm`）并执行规划好的运动；`planner.py` 规划步骤运动；`control.py` 控制进程和让 policy 控制机械臂的 `follow`；`servo.py` 限速、保持和记录；`model.py` 由官方 URDF 生成 MuJoCo 模型，提供碰撞检查和渲染所用的工位几何；`ik.py` 正逆解；`agx_arm.py` 经 SDK 接 CAN；`telemetry.py` 给录制的每拍记录；`dual_feedback.py` 被动读两条臂的反馈；`can_link.py` CAN 接口状态和独占；`arm_check.py` 上真机用的测量 |
+| `teleop/` | 主臂和 quest3，各是一个 `Policy`：`leader.py` 主臂跟随（对齐补偿、平滑、限位处停）；`quest.py`、`mapping.py`、`grasp_assist.py` 是 quest3 的 D-R2 控制器，`vr_server.py` 头显页面服务 |
+| `policy/` | 模型接到机械臂的那一层：`model.py` 的 `PolicyClient` 连接策略服务，`ModelPolicy` 把服务的应答变成 `Action`，并定义服务协议 `socialarm-policy` |
+| `camera/` | `camera_worker.py` 每台相机的唯一采集进程；`camera.py` 彩色画面采集（`ColorCamera`）和共享帧缓存；`cameras.py` 从相机缓存或 MuJoCo 生成多视角观测；`calibration.py` 手眼标定，`board.py` 标定板的识别和打印 |
+| `utils/` | `config.py` 读配置；`paths.py` 管理路径、输出命名和 JSON 原子写入；`dataset.py` 数据集和策略观测共用的视角和字段 |
 
 站点页在 `webpage/station/`（[说明](../webpage/README.md)）。
 
@@ -62,9 +62,9 @@ CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这
   的表现；`step` 让一个关节慢速走出去再回来，报告滞后（指令对齐实测的最佳时移）、最大跟踪偏差和停稳时间。
   报告和每拍记录写到 `logs/arm_check/<MMDD_HHMM>/`。真机要加 `--confirm-clear`。
 - `robot/ik.py`：标定后的 TCP 模型（URDF 加 `pose_calibration` 的关节原点修正和 `tcp_offset`）的正解、
-  6×6 雅可比和带限位的逆解；`Chain.station()` 与 `utils.robot_model.tcp_kinematics` 是同一个模型。
+  6×6 雅可比和带限位的逆解；`Chain.station()` 复用 MuJoCo 的 TCP 位姿和雅可比计算。各线程独立保存关节状态，标定拟合时在输入角上应用零位修正。
 - `robot/telemetry.py`：把每拍的记录写成一个原子文件（最近一秒的全部记录），录制服务每条只取一次。
-- `robot/collision.py`：在标定后的 MuJoCo 机械臂和夹爪模型上检查一个位姿是否撞到测绘的桌面或机械臂自身。
+- `robot/model.py`：在标定后的 MuJoCo 机械臂和夹爪模型上检查一个位姿是否撞到测绘的桌面或机械臂自身。
   servo 不走会让接触更深的那一步，所以总能退出来；
   `protection.collision_tolerance_m` 以内的接触不算碰撞（`table` 是碰桌面，`self` 是机械臂和夹爪之间），两个指尖互相接触（夹爪闭合）也不算。
   程序用 `servo.watch_collisions(...)` 打开检查。
@@ -111,7 +111,7 @@ CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这
 现在用的是 2026-11-17 操作员示教水平 Reset 得到的映射（[测量记录](../docs/MEASUREMENTS.md)），
 READY 和实时指令都用它。
 录制的数据集存编码器读数，不存标定：换标定不改已录的数据。
-`src.utils.robot_model` 提供 `JOINTS`、`joint_position_limits()` 和标定后的 TCP 运动学 `tcp_kinematics()`。
+关节顺序取自 `src.robot.arm.JOINTS`，关节限位取自 `src.robot.model.joint_position_limits()`。
 
 **相机。**
 
@@ -120,9 +120,13 @@ READY 和实时指令都用它。
   （`cameras.<id>.cache`）。录制、页面等任意多个进程同时读缓存，从不打开设备。
 - 设备断开或不出帧时，缓存里写明原因，进程重新打开设备；连续 `capture.max_failed_opens` 次打开都没有一帧就退出，
   由 systemd 再启动。各相机互不影响。
+- `CameraViews(cache_readers(), load("recording"))` 从缓存读 BGR，转 RGB，按录制尺寸缩放。录制器和模型使用同一份
+  图像处理、帧龄判断和状态向量。读取失败时直接报告原因。
+- `rendered_views()` 在同一组模拟编码器读数下渲染两台固定相机和随 link6 运动的腕部相机。`camera.yaml` 的
+  `simulated_views` 仅定义示意机位，不能用于手眼标定。
 - 帧龄超过 `capture.max_frame_age_s` 的帧不发布也不读取，超过 `capture.frame_timeout_s` 没有新帧算断开。
   每帧带主机时间戳和设备时间戳，内参是设备出厂的彩色内参。
-- 页面画面：`src.camera.cameras.install_camera_routes` 提供 `GET /camera/<camera>/frame`，相机名就是 `camera.yaml` 里的键，
+- 页面画面：`webpage.station.app.install_camera_routes` 提供 `GET /camera/<camera>/frame`，相机名就是 `camera.yaml` 里的键，
   返回 JPEG 和帧龄秒数。
 - 标定只有一种：手眼标定（`calibration.py`），三台相机都用它，在站点页操作，程序不动机械臂。
   - 标定板是一张小 ChArUco 板（`camera.yaml` `board`，4×3 格，88×66 mm）。打印 `config/calibration/charuco_board_A4.pdf`，
@@ -136,15 +140,15 @@ READY 和实时指令都用它。
     `python -m src.camera.calibration logs/calibration/<相机>/<会话> [--apply]` 重解同一批采样，不用重拍。固定相机的采样
     定关节更准，腕部相机的 J2 定得差。
   - 变换记作 `T_parent_child`（子坐标到父坐标），单位米，固定相机的父坐标系是 `base_link`，腕部相机是 `link6`。
-    会话目录在 `logs/calibration/<相机>/<会话>/`；要留的会话存到 `datasets/original/calibration/`。
+    会话目录在 `logs/calibration/<相机>/<会话>/`，应用的标定参数保存在 `config/camera.yaml`。
 - 三台同时采彩色加深度时至少需要 128 MB 的 USBFS 缓冲；只采彩色需要多少没有测过。工位电脑在开机参数里设 `usbcore.usbfs_memory_mb=256`（本机是默认的 16 MB，没有接相机）。
 
 
 **配置和路径。** `src.utils.config.load(name)` 读 `config/<name>.yaml`，结果有缓存，当只读用。参数都在
-`config/` 顶层，每个键带单位注释。`config/tabletop.yaml` 是实测的桌面，碰撞模型读它（`src.utils.tabletop`）。路径取自 `src.utils.paths`：
+`config/` 顶层，每个键带单位注释。`config/tabletop.yaml` 是实测的桌面，碰撞模型读它（`src.robot.model.bounds`）。路径取自 `src.utils.paths`：
 `REPO_ROOT`、`CONFIG_DIR`、`LOGS_DIR`（运行输出，`RUNTIME_DIR` 在其下）、`DATASETS_DIR` 下的 `ORIGINAL_DIR`（录制）和
 `REFINED_DIR`（导出和处理后的数据）、`WEIGHTS_DIR`（权重，其下 `HF_HOME` 是下载缓存，`FINETUNED_DIR` 是微调结果）。
-`src.utils.recording.record_path` 生成 `MMDD_HHMM` 命名的新目录或文件。`utils/` 只依赖标准库、NumPy 和 PyYAML。
+`src.utils.paths.record_path` 生成 `MMDD_HHMM` 命名的新目录或文件。`utils/` 只依赖标准库、NumPy 和 PyYAML。
 
 ## 怎么运行
 

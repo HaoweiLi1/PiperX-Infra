@@ -24,13 +24,11 @@ from pathlib import Path
 import numpy as np
 
 from src.robot.arm import MockArm, waypoint
-from src.robot.collision import station_model
+from src.robot.model import station_model
 from src.robot.motion import station_arm
 from src.robot.servo import Pacer, Servo
 from src.utils.config import load
-from src.utils.jsonio import atomic_write_json
-from src.utils.paths import LOGS_DIR
-from src.utils.recording import record_path
+from src.utils.paths import LOGS_DIR, atomic_write_json, record_path
 
 SETTLE_S = 0.6  # The command rests this long after each ramp before the next begins, seconds.
 SETTLED_RAD = float(np.deg2rad(0.1))  # The measured joint counts as settled this close to the command.

@@ -3,81 +3,71 @@
 Inputs: raw encoder joints in radians and a TCP target as a 4x4 `base_link` transform (metres).
 Outputs: the TCP transform, the 6x6 geometric Jacobian in the base frame (translation metres/radian,
 rotation radians/radian) and a joint solution inside the URDF limits. The station chain is the vendor
-URDF with the configured joint-origin offsets and TCP offset, the same model as
-`src.utils.robot_model.tcp_kinematics`.
+URDF with the configured joint-origin offsets and TCP offset, shared with collision checking and rendering.
 """
 
+import threading
 import time
+from functools import cache
 
+import mujoco
 import numpy as np
 from scipy.optimize import OptimizeResult, least_squares
 from scipy.spatial.transform import Rotation
 
-from src.utils.config import load
-from src.utils.robot_model import urdf_chain, joint_position_limits, load_calibration
+from src.robot.arm import JOINTS
+from src.robot.model import arm_xml, joint_position_limits, load_calibration
 
 
-def _axis_rotation(axis: np.ndarray, angle: float) -> np.ndarray:
-    """Return the 3x3 rotation about a unit axis by angle (Rodrigues)."""
-    x, y, z = axis
-    cross = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
-    return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * cross @ cross
+@cache
+def _kinematic_model() -> mujoco.MjModel:
+    # Apply encoder offsets at evaluation time so a calibration fit can vary them without rebuilding the model.
+    return mujoco.MjModel.from_xml_string(arm_xml(calibrated=False))
+
+
+class _Workspace(threading.local):
+    # The Quest status page and control loop query the same chain on different threads.
+    def __init__(self, model: mujoco.MjModel):
+        self.data = mujoco.MjData(model)
 
 
 class Chain:
-    """Six revolute joints with fixed origins, origin offsets, a tool transform and position limits."""
+    """One solver's workspace for the station TCP. The compiled model is shared, the joint state is local."""
 
-    def __init__(
-        self,
-        origins: list[np.ndarray],
-        axes: list[np.ndarray],
-        offsets_rad: np.ndarray,
-        tool: np.ndarray,
-        limits_rad: np.ndarray,
-    ):
-        self.origins = [np.asarray(origin, float) for origin in origins]
-        self.axes = [np.asarray(axis, float) / np.linalg.norm(axis) for axis in axes]
-        self.offsets_rad = np.asarray(offsets_rad, float)
-        self.tool = np.asarray(tool, float)
-        self.lower, self.upper = np.asarray(limits_rad, float).T
+    def __init__(self, model: mujoco.MjModel):
+        self.model, self.workspace = model, _Workspace(model)
+        self.offsets_rad = np.array(load_calibration()["applied_offsets_rad"])
+        self.lower, self.upper = np.array(joint_position_limits()).T
+        self.joints = [model.joint(name).qposadr[0] for name in JOINTS]
+        self.dofs = [model.joint(name).dofadr[0] for name in JOINTS]
+        site = model.site("tcp")
+        self.tcp = site.id
+        self.tool = np.eye(4)
+        self.tool[:3, 3] = site.pos
+        self.tool[:3, :3] = Rotation.from_quat(site.quat[[1, 2, 3, 0]]).as_matrix()
 
     @classmethod
     def station(cls) -> "Chain":
-        """Return the calibrated chain of the station from base_link to the configured TCP."""
-        chain = urdf_chain()
-        offset = load("robot")["tcp_offset"]
-        tool = np.eye(4)
-        tool[:3, 3] = offset[:3]
-        tool[:3, :3] = Rotation.from_euler("xyz", offset[3:6]).as_matrix()
-        return cls(
-            [origin for origin, _ in chain],
-            [axis for _, axis in chain],
-            np.asarray(load_calibration()["applied_offsets_rad"]),
-            tool,
-            np.array(joint_position_limits()),
-        )
-
-    def fk_jacobian(self, joints_rad: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return the TCP transform and the 6x6 geometric Jacobian in the base frame."""
-        transform = np.eye(4)
-        pivots, axes = [], []
-        for origin, axis, angle, offset in zip(self.origins, self.axes, joints_rad, self.offsets_rad):
-            transform = transform @ origin
-            pivots.append(transform[:3, 3].copy())
-            axes.append(transform[:3, :3] @ axis)
-            rotation = np.eye(4)
-            rotation[:3, :3] = _axis_rotation(axis, angle + offset)
-            transform = transform @ rotation
-        transform = transform @ self.tool
-        jacobian = np.zeros((6, 6))
-        for index, (pivot, axis) in enumerate(zip(pivots, axes)):
-            jacobian[:3, index] = np.cross(axis, transform[:3, 3] - pivot)
-            jacobian[3:, index] = axis
-        return transform, jacobian
+        """Return a chain calibrated for the station's raw encoder angles."""
+        return cls(_kinematic_model())
 
     def fk(self, joints_rad: np.ndarray) -> np.ndarray:
-        """Return the 4x4 base_link-to-TCP transform."""
-        return self.fk_jacobian(joints_rad)[0]
+        """Return the base_link-to-TCP transform in metres."""
+        data = self.workspace.data
+        data.qpos[self.joints] = joints_rad + self.offsets_rad
+        mujoco.mj_kinematics(self.model, data)
+        pose = np.eye(4)
+        pose[:3, :3] = data.site_xmat[self.tcp].reshape(3, 3)
+        pose[:3, 3] = data.site_xpos[self.tcp]
+        return pose
+
+    def fk_jacobian(self, joints_rad: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the TCP transform and the six arm columns of its geometric Jacobian in the base frame."""
+        pose = self.fk(joints_rad)
+        mujoco.mj_comPos(self.model, self.workspace.data)
+        jacobian = np.empty((6, self.model.nv))
+        mujoco.mj_jacSite(self.model, self.workspace.data, jacobian[:3], jacobian[3:], self.tcp)
+        return pose, jacobian[:, self.dofs]
 
     def solve(
         self,

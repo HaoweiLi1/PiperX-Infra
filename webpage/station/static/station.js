@@ -16,9 +16,8 @@ async function poll(){
   const response=await fetch('/state',{cache:'no-store'});if(!response.ok)throw Error('State service error');
   const state=await response.json(),robot=state.robot;
   showArmLink(state.robot_link);showGripper(robot);
-  $('feedback').dataset.stream=robot?.fresh?robot.command.stream_id:'';
   $('feedback').textContent=robot?.fresh?(robot.simulation?'Simulated':'Real')+' · J1–J6 (°): '+robot.joint_positions_rad.map(v=>(v*180/Math.PI).toFixed(1)).join(' / '):'No fresh robot feedback.';
- }catch(error){$('feedback').dataset.stream='';$('arm-link').textContent='Station page disconnected';$('arm-link').className='link-pill link-error';}
+ }catch(error){$('arm-link').textContent='Station page disconnected';$('arm-link').className='link-pill link-error';}
  setTimeout(poll,500);
 }
 poll();

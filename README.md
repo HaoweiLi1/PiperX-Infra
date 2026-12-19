@@ -1,6 +1,6 @@
 # SocialArm
 
-PiPER-X 真机的基础设施仓库：一条 PiPER-X 机械臂加三台相机的工位，从底层运控、数据采集到模型微调。
+面向一条 PiPER-X 机械臂和三台相机的工位基础设施。可用模拟臂和 MuJoCo 三视角验证策略闭环，接入仿真数据，或在工位采集真实数据。
 用这条机械臂的项目在它上面加自己的 policy、任务和评测。三个部分：
 
 | 部分 | 做什么 | 代码 |
@@ -17,7 +17,7 @@ PiPER-X 真机的基础设施仓库：一条 PiPER-X 机械臂加三台相机的
  上层 应用          scripts.data_collection.collect │ scripts.bench.run_policy
                     每个应用只做一件事：让某个 policy 控制某条机械臂
 
- 中间 policy 层     把“谁来决定”统一成一个接口：Policy.act(state) -> Action
+ 中间 policy 层     把“谁来决定”统一成一个接口：Policy.act(state, now_s) -> Action | None
                     主臂 can1          quest3            策略服务里的模型      规划好的路径
                     src/teleop         src/teleop        src/policy            src/robot/planner
                     每 5 ms 一个       每 20 ms 一个     一段，按数据集帧率    一整段，每 5 ms 一个
@@ -50,7 +50,7 @@ PiPER-X 真机的基础设施仓库：一条 PiPER-X 机械臂加三台相机的
 | 控制方式（新的遥操设备、规则、模型） | 一个 `Policy` | 自己的程序里 `follow(arm, policy, leave)`；要录数据就在 `scripts/data_collection/collect.py` 加一个会话 | servo、限值、录制 |
 | 模型 | LeRobot 里有的模型：`config/bench.yaml` 加一节，`bench/recipe.py` 加它的训练参数。别的模型：一个按 `socialarm-policy` 应答的策略服务 | `bench/`，客户端只认端口 | `src/policy`、`scripts/bench/run_policy.py` |
 | 机械臂驱动（SDK、总线） | 一个 `Arm` | `src/robot/motion.py` 的 `station_arm` | servo、规划、policy |
-| 机械臂型号 | URDF、`config/robot.yaml`、标定 | `src/utils/robot_model.py`；碰撞用的模型在 `src/robot/model.py`；主臂反馈的 CAN 帧在 `dual_feedback.py` | servo、policy；代码按六个关节加一个夹爪写 |
+| 机械臂型号 | URDF、`config/robot.yaml`、标定 | `src/robot/model.py` 的 URDF、标定、碰撞和渲染；主臂反馈的 CAN 帧在 `dual_feedback.py` | servo、policy；代码按六个关节加一个夹爪写 |
 | 录制的视角 | 不写代码 | `config/recording.yaml` 的 `images`；相机在 `config/camera.yaml`；bench 里视角的角色在 `config/bench.yaml` 的 `data` | 采集、录制 |
 | 限值、速度、端口、相机参数 | 只改 `config/` | | 代码 |
 
@@ -81,7 +81,7 @@ PiPER-X 真机的基础设施仓库：一条 PiPER-X 机械臂加三台相机的
 | --- | --- |
 | `observation.images.fixed`、`.alternate`、`.wrist` | 三路 RGB：两台 Gemini 335L（存成 640×400）和腕部相机（640×480） |
 | `observation.state` | 六个实测关节角（弧度）加实测夹爪开度（米），名字 `joint1` 到 `joint6`、`gripper` |
-| `action` | 这一帧 servo 发出的六个关节角（弧度）加夹爪开度（米），即 `absolute_joint_jaw_m` |
+| `action` | 六个绝对关节角（弧度）加夹爪总开度（米）。工位记录 servo 发出的指令，外部仿真按[动作来源](data_collection/README.md#仿真数据接入)区分指令和目标 |
 | `task` | 这一回合的指令文字，录制时给出，它就是标注 |
 
 ```text
@@ -113,6 +113,22 @@ PiPER-X 真机的基础设施仓库：一条 PiPER-X 机械臂加三台相机的
 - 路径只从 `src.utils.paths` 取，配置只用 `src.utils.config.load` 读。
 - 数据盘没挂时，需要数据或权重的程序直接报路径不存在。
 
+## 在模拟臂上接入新实现
+
+1. 自己决定每拍动作时，实现 [`Policy.act`](src/robot/arm.py)，通过 `follow` 接入控制进程。模型按段预测时，提供
+   `metadata` 和 `infer(observation)`，交给 [`ModelPolicy`](src/policy/model.py)。进程内模型和 WebSocket 客户端用同一个接口。
+2. 用 [`rendered_views()`](src/camera/cameras.py) 观察模拟臂。换成工位相机缓存时使用 `CameraViews.from_servo`，
+   保留模型、数据字段、控制进程和 servo。仿真用一阶滞后模拟反馈，MuJoCo 负责运动学、碰撞和画面。
+3. 按[仿真数据接入](data_collection/README.md#仿真数据接入)写入或读取 LeRobot，按回合导出，再做采样和训练命令预检。
+   外部仿真可直接按数据格式或策略协议对接。任务和评测由使用平台的项目定义。
+
+无设备闭环检查用进程内测试策略，启动独立模拟控制进程，无需启动模型服务、连接相机或写数据盘。
+
+```bash
+MUJOCO_GL=egl python -m pytest tests/test_bench.py -k rendered_policy
+python -m pytest tests/test_data_collection.py -k 'simulation_round_trip or camera_cache_feeds'
+```
+
 ## 运行
 
 在仓库根目录、Conda 环境 `socialarm` 下运行（[安装](install/README.md)）。
@@ -126,7 +142,7 @@ PiPER-X 真机的基础设施仓库：一条 PiPER-X 机械臂加三台相机的
 | 挑训练起点（可选） | `python -m scripts.bench.sample datasets/refined/<名字>/train` |
 | 微调 | `python -m scripts.bench.finetune pi05\|lawam datasets/refined/<名字>/train [--sample-indices 文件] [--smoke\|--dry-run]` |
 | 策略服务 | `python -m scripts.bench.serve weights/finetuned/<模型>/<时间>/run/checkpoints/last/pretrained_model` |
-| 模型在模拟臂上实时执行 | `python -m scripts.bench.run_policy --arm mock --task "指令文字"` |
+| 模型在模拟臂上实时执行 | `MUJOCO_GL=egl python -m scripts.bench.run_policy --arm mock --images mujoco --task "指令文字"` |
 | 遥操采集程序接模拟臂 | `python -m scripts.data_collection.collect --input quest --arm mock --task "指令文字"`，头显页面 `https://127.0.0.1:8443` |
 | 回看数据集 | `lerobot-dataset-viz --repo-id real --root datasets/original/real --episode-index 0` |
 
@@ -154,4 +170,4 @@ python -m ruff check <改动的文件>
 - **这个仓库里还没有跑过一次微调。** bench 的配方取自 2026-12-05 实际运行的脚本，改成了现在的数据布局（三路视角、
   `gripper` 这个名字、每台显卡的批量）；训练命令用 LeRobot 的参数解析器核对过，导出、挑起点、`--dry-run` 在合成录制上
   跑通，训练进程本身、LaWAM 读两路主视角、服务加载 checkpoint 都没有实际运行过（[bench/README.md](bench/README.md)）。
-- 模型没有在真机上运行过：`run_policy` 只接受 `--arm mock`，接真实相机画面的那部分没有写。
+- 模型没有在真机上运行过：`run_policy` 只接受 `--arm mock`，可用 `--images cameras` 在模拟臂上接工位相机缓存。真实传感器、物理跟踪和部署时延尚未验收。

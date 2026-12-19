@@ -20,8 +20,8 @@ from typing import Callable, Protocol
 import numpy as np
 
 from src.robot.arm import SOURCES, Action, Arm, ArmState, check_action
+from src.robot.model import joint_position_limits
 from src.utils.config import load
-from src.utils.robot_model import joint_position_limits
 
 COLLISION_EPSILON_M = 1e-6  # Numerical slack when comparing two penetration depths, metres.
 FEASIBLE_MARGIN = 1.001  # Rounding slack of a planned waypoint against the streaming limits.

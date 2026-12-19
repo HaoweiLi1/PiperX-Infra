@@ -5,11 +5,11 @@
 | `station/` | 站点页：录制的三路画面、手眼标定、回合录制、机械臂状态 | 5001 |
 | `quest/` | 头显页面：quest3 遥操的手柄数据经安全 WebSocket 发给 `src.teleop.vr_server` | 8443 |
 
-页面只调用 `src` 的接口，不自己打开相机，不直接给机械臂发指令。
+页面通过 `src` 读取缓存和遥测，通过 `data_collection.client` 调用录制服务。页面不打开相机，也不向机械臂发送指令。
 
 ## 站点页的设计
 
-一个 Flask 程序（`station/app.py`，约 100 行）、一个模板、一份样式、四段各管一块的脚本，没有前端框架和构建步骤。
+一个 Flask 程序（`station/app.py`）、一个模板、一份样式、四段各管一块的脚本，没有前端框架和构建步骤。
 页面是静态的，每块自己定时向后端要 JSON：
 
 | 页面上的一块 | 脚本 | 后端路由 | 数据从哪来 |
@@ -19,8 +19,7 @@
 | 手眼标定：选相机、记姿态、解、应用 | `calibration.js` | `GET/POST /calibration`、`GET /calibration/frame` | `src.camera.calibration` 的会话 |
 | 回合录制：填指令、开始、保存 | `recording.js` | `GET/POST /recording` | 转给录制服务（5007） |
 
-- 关节角旁显示真机或模拟臂。开始录制时传入画面上这条反馈的 `stream_id`，结束时使用录制服务返回的回合来源。
-  录制服务拒绝来自其他控制进程的请求。
+- 关节角旁显示这条反馈来自真机（Real）还是模拟臂（Simulated）。
 - 站点页由 `scripts/station.sh start page` 启动（`python -m webpage.station.app`），不依赖任何应用；相机、录制服务没起时
   对应的那一块显示原因，其余照常。
 - 页面没有自己的配置文件：端口在 `config/ports.yaml`，显示哪几路画面取 `config/recording.yaml` 的 `images`。画面每 0.25 秒要

@@ -15,8 +15,7 @@ import subprocess
 from pathlib import Path
 
 from bench import recipe
-from src.utils.jsonio import atomic_write_json
-from src.utils.paths import HF_HOME, POLICY_CONTRACT, REPO_ROOT
+from src.utils.paths import HF_HOME, REPO_ROOT, atomic_write_json
 
 # Crashes seen in long runs that a new process survives: a CUDA illegal access and an interpreter SIGSEGV
 # under data-parallel training. Anything else ends the run.
@@ -113,9 +112,5 @@ def finetune(name: str, dataset: Path, base: Path, output: Path, config: dict, *
     _, final_step = latest_checkpoint(output)
     if final_step != record["microiterations"]:
         raise ValueError(f"Expected the final checkpoint at {record['microiterations']}, found {final_step}")
-    checkpoints = sorted(path / "pretrained_model" for path in (output / "run/checkpoints").iterdir()
-                         if path.name.isdigit())
-    for checkpoint in checkpoints:
-        if json.loads((checkpoint / POLICY_CONTRACT).read_text()) != record["policy_contract"]:
-            raise ValueError(f"Incorrect policy contract at {checkpoint}")
-    return checkpoints
+    return sorted(path / "pretrained_model" for path in (output / "run/checkpoints").iterdir()
+                  if path.name.isdigit())

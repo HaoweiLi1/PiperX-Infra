@@ -14,6 +14,8 @@ import cv2  # noqa: F401  Loads Conda's JPEG library before LeRobot imports Pill
 
 from data_collection.export import export
 from src.utils.config import load
+from src.utils.dataset import ACTION_SOURCES
+from src.utils.paths import REFINED_DIR
 
 
 def main() -> None:
@@ -25,8 +27,14 @@ def main() -> None:
     parser.add_argument("--test-episodes", type=int, nargs="+", default=[],
                         help="exported episodes held out as the test split (default: none)")
     parser.add_argument("--fps", type=int, default=load("recording")["export_fps"])
+    parser.add_argument("--action-source", choices=ACTION_SOURCES, default="servo_command",
+                        help="whether action is the applied servo command or the requested policy target")
     args = parser.parse_args()
-    manifest = export(args.source.resolve(), args.output.resolve(), args.fps, args.test_episodes, args.episodes)
+    output = args.output.resolve()
+    if not output.is_relative_to(REFINED_DIR.resolve(strict=True)):
+        parser.error(f"Export under {REFINED_DIR}/<name>")
+    manifest = export(args.source.resolve(), output, args.fps, args.test_episodes, args.episodes,
+                      action_source=args.action_source)
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
 
 

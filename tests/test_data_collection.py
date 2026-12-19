@@ -86,7 +86,7 @@ def teleop_snapshot() -> dict:
     """Provide one fresh recorder state of the servo source, published and read back through its file."""
     import tempfile
 
-    from data_collection.robot_source import read_servo_rows
+    from src.robot.telemetry import read_servo_rows
     from src.robot.telemetry import ServoTelemetry
 
     with tempfile.TemporaryDirectory() as directory:
@@ -99,7 +99,7 @@ def teleop_snapshot() -> dict:
 @pytest.mark.parametrize("fault", [None, "stale", "list", "partial_json"])
 def test_servo_source_returns_each_row_once_and_refuses_a_stale_or_foreign_file(tmp_path, fault):
     """Every published row reaches the recorder exactly once; a stale file or one of another kind is refused."""
-    from data_collection.robot_source import read_servo_rows
+    from src.robot.telemetry import read_servo_rows
     from src.robot.telemetry import ServoTelemetry
 
     telemetry = ServoTelemetry(tmp_path / "servo.json", 50, simulation=False)
@@ -173,23 +173,21 @@ def test_collection_drives_the_simulated_arm_from_a_headset_stream_and_records_a
     from websockets.sync.client import connect
 
     from scripts.data_collection import collect
-    from data_collection.robot_source import read_servo_rows
+    from src.robot.telemetry import read_servo_rows
     from src.robot.control import ArmLink, ControlSpec
     from src.robot.ik import Chain
     from src.robot.arm import MockArm
-    from src.teleop.controller import QuestTeleop
+    from src.teleop.quest import QuestTeleop
     from src.teleop.quest import QuestPolicy
     from src.teleop.vr_server import VRServer
 
     recorder_calls = []
     recorder = SimpleNamespace(
-        status=lambda: dict(recording=dict(
-            task="red lego handover", error=None,
-            state="recording" if recorder_calls[-1:] == [("start", "red lego handover")] else "idle")),
-        start=lambda label, stream: recorder_calls.append(("start", label)) or dict(
-            ok=True, recording=dict(task="red lego handover", state="recording", error=None)),
-        stop=lambda stream: recorder_calls.append("stop") or dict(
-            ok=True, recording=dict(task="red lego handover", state="finalizing", error=None)))
+        status=lambda: dict(recording=dict(state="recording" if recorder_calls[-1:] == [("start", "red lego handover")]
+                                           else "idle", error=None)),
+        start=lambda label: recorder_calls.append(("start", label)) or dict(
+            ok=True, recording=dict(state="recording", error=None)),
+        stop=lambda: recorder_calls.append("stop") or dict(ok=True, recording=dict(state="finalizing", error=None)))
     monkeypatch.setattr(collect, "recorder_client", recorder)
     settings = copy.deepcopy(load("teleop"))
     settings["ik"]["time_budget_s"] = 5.0  # The wall-clock solver budget must not decide this check on a busy host.
@@ -249,8 +247,6 @@ def test_collection_drives_the_simulated_arm_from_a_headset_stream_and_records_a
             run(client, packet((0.2, 1.1, -0.35), left_buttons=dict(squeeze=True)), 1)  # Task end.
             while not policy.events.empty():
                 session.handle(policy.events.get_nowait())
-            while not session.markers.empty():
-                session.mark_task(session.markers.get_nowait())
             session.refresh_recorder()
             vr.publish(session.status())
             status = json.loads(client.recv(timeout=2.0))
@@ -362,11 +358,10 @@ def test_leader_session_aligns_follows_and_holds_when_the_leader_is_lost(monkeyp
 
     marks: list = []
     monkeypatch.setattr(collect, "recorder_client", SimpleNamespace(
-        status=lambda: dict(recording=dict(
-            task="cup", state="recording" if marks[-1:] == [("start", "cup")] else "idle", error=None)),
-        start=lambda label, stream: marks.append(("start", label)) or dict(
-            ok=True, recording=dict(task="cup", state="recording")),
-        stop=lambda stream: marks.append("stop") or dict(ok=True, recording=dict(task="cup", state="finalizing"))))
+        status=lambda: dict(recording=dict(state="recording" if marks[-1:] == [("start", "cup")] else "idle",
+                                           error=None)),
+        start=lambda label: marks.append(("start", label)) or dict(ok=True, recording=dict(state="recording")),
+        stop=lambda: marks.append("stop") or dict(ok=True, recording=dict(state="finalizing"))))
     settings = load("teleop")
     home = np.deg2rad(settings["home"]["joints_deg"])
     # Not `open_arm`: it publishes the simulated arm's rows to the station's servo file, which a recorder reads.
@@ -389,6 +384,8 @@ def test_leader_session_aligns_follows_and_holds_when_the_leader_is_lost(monkeyp
                 rows.append(arm.row)
             time.sleep(0.001)
 
+    recorder = threading.Thread(target=session.recorder_loop)
+    recorder.start()
     control.start()
     try:
         time.sleep(0.2)
@@ -406,18 +403,17 @@ def test_leader_session_aligns_follows_and_holds_when_the_leader_is_lost(monkeyp
         speeds = np.abs([row["velocity_rad_s"] for row in rows]).max()
         assert arm.max_speed * profile * 2 < speeds <= arm.max_speed * 1.001
         assert arm.row["fault"] is None and arm.row["source"] == "teleop"
-        def marker():
-            session.enter()
-            session.mark_task(session.markers.get_nowait())
-
-        marker()
-        marker()
+        session.enter()
+        session.enter()
+        until(lambda: len(marks) == 2)
         assert marks == [("start", "cup"), "stop"]
-        marker()
+        session.enter()
+        until(lambda: len(marks) == 3)
         marks.append("stop by the station page")  # The recorder is idle again without this program's marker.
-        marker()
+        session.enter()
+        until(lambda: len(marks) == 5)
         assert marks[-1] == ("start", "cup")  # The marker follows the recorder's state, not a copy of it.
-        marker()
+        session.enter()
         # The operator's stop: the arm holds while the leader moves on, and Enter aligns it again.
         session.stopping.set()
         until(lambda: session.phase == "waiting" and not np.any(arm.row["velocity_rad_s"]))
@@ -442,6 +438,7 @@ def test_leader_session_aligns_follows_and_holds_when_the_leader_is_lost(monkeyp
     finally:
         session.leave.set()
         control.join()
+        recorder.join()
         arm.close()
 
 
@@ -457,7 +454,7 @@ def recorded_views(now_s=time.monotonic):
 def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_path):
     """Two episodes of one start and stop each become one LeRobot dataset that loads with its own reader."""
     from data_collection.recorder import Recorder
-    from data_collection.robot_source import RobotSource
+    from src.robot.telemetry import RobotSource
     from src.robot.telemetry import ServoTelemetry
     from lerobot.datasets import LeRobotDataset
 
@@ -491,9 +488,6 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
     assert path == tmp_path / "data" / settings["datasets"]["simulated"] and recorder.status()["error"] is None
 
     dataset = LeRobotDataset("simulated", root=path)
-    timing = recorder.status()["timing"]
-    assert timing["max_command_feedback_ms"] == 0
-    assert all(view["repeated"] == 0 for view in timing["views"].values())
     assert dataset.meta.robot_type == "piper_x_simulated" and dataset.fps == 10 and dataset.num_episodes == 2
     assert dataset.meta.info.codebase_version == "v3.0"
     cameras = load("camera")["cameras"]
@@ -528,25 +522,19 @@ def test_recorder_discards_an_episode_when_a_view_goes_stale_and_keeps_arm_kinds
         """Return one fresh servo row of the selected arm kind."""
         return [dict(fresh=True, simulation=kind["simulation"], received_monotonic_s=time.monotonic(),
                      joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
-                     command=dict(stream_id="a", monotonic_s=time.monotonic(),
-                                  joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))]
+                     command=dict(stream_id="a", joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))]
 
     settings = dict(load("recording"), fps=20)
     recorder = Recorder(views, read_robot, tmp_path / "data", settings)
     with pytest.raises(ValueError, match="task"):
-        service.handle(recorder, "POST", "/start", dict(label=" ", stream_id="a"))
-    with pytest.raises(ValueError, match="control stream"):
-        service.handle(recorder, "POST", "/start", dict(label="wave"))
-    reply = service.handle(recorder, "POST", "/start", dict(label="wave", stream_id="a"))
-    assert reply["recording"]["state"] == "recording" and reply["recording"]["stream_id"] == "a"
-    with pytest.raises(ValueError, match="another control process"):
-        service.handle(recorder, "POST", "/stop", dict(stream_id="b"))
+        service.handle(recorder, "POST", "/start", dict(label=" "))
+    assert service.handle(recorder, "POST", "/start", dict(label="wave"))["recording"]["state"] == "recording"
     time.sleep(0.2)
     clock["lag_s"] = 5.0
     time.sleep(0.3)
     status = service.handle(recorder, "GET", "/status", {})["recording"]
     assert status["state"] == "idle" and "fixed view is stale" in status["error"] and status["frames"] == 0
-    assert service.handle(recorder, "POST", "/stop", dict(stream_id="a"))["ok"]
+    assert service.handle(recorder, "POST", "/stop", {})["ok"]
     with pytest.raises(ValueError, match="stale"):
         recorder.begin("wave")  # A start needs every view fresh.
     clock["lag_s"] = 0.15  # Fresh enough for a page, too old to stand beside the arm's values of this tick.
@@ -570,8 +558,7 @@ def simulated_row(stream="a"):
     """Return one fresh servo row of the simulated arm from the control process `stream`."""
     return dict(fresh=True, simulation=True, received_monotonic_s=time.monotonic(),
                 joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
-                command=dict(stream_id=stream, monotonic_s=time.monotonic(),
-                             joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))
+                command=dict(stream_id=stream, joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
@@ -712,13 +699,11 @@ def test_restart_refuses_an_episode_interrupted_before_finalize(tmp_path, monkey
 
     settings = dict(load("recording"), fps=10)
     recorder = Recorder(recorded_views(), lambda: [simulated_row()], tmp_path / "work", settings)
-    with pytest.raises(ValueError, match="control process"):
-        recorder.begin("wave", "other")
-    path = recorder.begin("wave", "a")
+    path = recorder.begin("wave")
     time.sleep(0.21)
     recorder.finish()
     recorder.finalizer.join()
-    recorder.begin("wave", "a")
+    recorder.begin("wave")
     original = recorder.dataset.finalize
     snapshot = tmp_path / "snapshot"
 
@@ -750,9 +735,6 @@ def test_collection_propagates_policy_errors_after_closing_the_arm(failure):
         def serve(self):
             self.leave.wait(0.01)
 
-        def recorder_loop(self):
-            self.leave.wait()
-
     def broken(state, now_s):
         raise failure("broken policy")
 
@@ -761,37 +743,6 @@ def test_collection_propagates_policy_errors_after_closing_the_arm(failure):
     with pytest.raises(failure, match="broken policy"):
         session.run()
     assert closed.is_set()
-
-
-def test_leader_stop_is_independent_of_a_pending_recorder_request(monkeypatch):
-    """A blocked HTTP request must not prevent reading stop or applying it in the next decision."""
-    import io
-    from types import SimpleNamespace
-    from scripts.data_collection import collect
-
-    pending, release, stopped = threading.Event(), threading.Event(), threading.Event()
-
-    def slow_status():
-        pending.set()
-        assert release.wait(2.0)
-        return dict(recording=dict(state="idle", error=None))
-
-    monkeypatch.setattr(collect.recorder_client, "status", slow_status)
-    monkeypatch.setattr(collect.sys, "stdin", io.StringIO("s\n"))
-    monkeypatch.setattr(collect.select, "select", lambda *args: ([1], [], []))
-    session = collect.LeaderCollection(SimpleNamespace(stop=stopped.set), SimpleNamespace(period_s=0.005), "cup")
-    session.phase = "following"
-    worker = threading.Thread(target=session.recorder_loop)
-    worker.start()
-    try:
-        assert pending.wait(1.0)
-        session.serve()
-        assert session.act({}, time.monotonic()) is None
-        assert stopped.is_set() and session.phase == "waiting"
-    finally:
-        session.leave.set()
-        release.set()
-        worker.join()
 
 
 def test_leader_resume_does_not_depend_on_alignment_distance():
@@ -813,18 +764,89 @@ def test_leader_resume_does_not_depend_on_alignment_distance():
     assert calls == ["resume"]
 
 
-def test_station_forwards_the_displayed_control_stream_to_the_recorder(monkeypatch):
-    """The HTTP entry keeps start and stop bound to the same stream as the operator's page."""
-    from webpage.station import app
+def test_simulation_round_trip_keeps_native_ticks_and_action_origin(tmp_path):
+    """An offline simulation writes at its own rate. Training keeps the paired rows and their provenance."""
+    from data_collection.export import export
+    from data_collection.recorder import write_simulation
+    from bench.recipe import admit_dataset, contract
+    from lerobot.datasets import LeRobotDataset
+    from src.utils.dataset import observation, view_shapes
 
-    sent = []
+    images = {key: np.full((*size, 3), 80, np.uint8) for key, (_, size) in view_shapes().items()}
 
-    def record(url, payload, timeout):
-        sent.append((url.rsplit("/", 1)[-1], payload))
-        return {"ok": True}
+    def episode(task):
+        for tick in range(5):
+            state = observation(images, [tick / 100] * 6, 0.04)
+            yield dict(state, task=task, action=np.array([0.1 + tick / 100] * 6 + [0.03], np.float32))
 
-    monkeypatch.setattr(app.recording_client, "request_json", record)
-    client = app.create_app().test_client()
-    assert client.post("/recording", json=dict(action="start", label="wave", stream_id="abc")).status_code == 200
-    assert client.post("/recording", json=dict(action="stop", stream_id="abc")).status_code == 200
-    assert sent == [("start", dict(label="wave", stream_id="abc")), ("stop", dict(stream_id="abc"))]
+    path = write_simulation([episode("first"), episode("second")], 20, tmp_path / "original")
+    assert path == tmp_path / "original/simulated"
+    with pytest.raises(FileExistsError):
+        write_simulation([episode("overwrite")], 20, tmp_path / "original")
+    output = tmp_path / "refined/set"
+    manifest = export(path, output, 10, test_episodes=[1], action_source="policy_target")
+    assert (manifest["source_fps"], manifest["stride"], manifest["action_source"]) == (20, 2, "policy_target")
+    assert manifest["splits"]["test"][0]["source_episode"] == 1
+    train = LeRobotDataset("set_train", root=output / "train", video_backend="pyav")
+    assert train.num_frames == 3 and train.meta.robot_type == "piper_x_simulated"
+    for index, tick in enumerate((0, 2, 4)):
+        row = train[index]
+        assert row["task"] == "first"
+        np.testing.assert_allclose(row["observation.state"], [tick / 100] * 6 + [0.04])
+        np.testing.assert_allclose(row["action"], [0.1 + tick / 100] * 6 + [0.03])
+    config = load("bench")
+    info = admit_dataset(output / "train", config["data"])
+    assert contract(config, info, output / "train", "scenario")["action_source"] == "policy_target"
+
+
+def test_camera_cache_feeds_identical_rgb_and_measurements_to_recorder_and_policy(tmp_path, monkeypatch):
+    """The local servo and its telemetry use different keys but describe the same camera/state sample."""
+    from data_collection.recorder import Recorder
+    from scripts.bench.run_policy import observations
+    from src.camera.camera import publish_shared
+    from src.camera.cameras import cache_readers
+
+    for name, camera in load("camera")["cameras"].items():
+        monkeypatch.setitem(camera, "cache", str(tmp_path / name))
+        data = np.full((camera["height"], camera["width"], 3), [15, 90, 200], np.uint8)
+        publish_shared(data, dict(sequence=1, received_monotonic_s=time.monotonic()), tmp_path / name)
+    recorder = Recorder(cache_readers(), lambda: [], tmp_path)
+    row = servo_row(time.monotonic())
+    with observations("cameras") as observe:
+        observed = observe(row)
+    recorded = recorder._frame(simulated_row(), "a")
+    assert recorded.keys() == observed.keys() | {"action"}
+    for key, value in observed.items():
+        np.testing.assert_array_equal(value, recorded[key])
+        if key.startswith("observation.images."):
+            np.testing.assert_array_equal(value[0, 0], [200, 90, 15])
+    np.testing.assert_allclose(recorded["action"], [0.2] * 6 + [0.01])
+
+
+def test_leader_stop_does_not_wait_for_the_recorder(monkeypatch):
+    """The terminal processes Stop while the recorder still holds the status request."""
+    import io
+    from types import SimpleNamespace
+    from scripts.data_collection import collect
+
+    blocked, release = threading.Event(), threading.Event()
+
+    def status():
+        blocked.set()
+        assert release.wait(3)
+        return dict(recording=dict(state="idle", error=None))
+
+    monkeypatch.setattr(collect.recorder_client, "status", status)
+    monkeypatch.setattr(collect.sys, "stdin", io.StringIO("s\n"))
+    monkeypatch.setattr(collect.select, "select", lambda *args: ([collect.sys.stdin], [], []))
+    session = collect.LeaderCollection(None, SimpleNamespace(period_s=0.005), "stop")
+    thread = threading.Thread(target=session.recorder_loop)
+    thread.start()
+    try:
+        assert blocked.wait(2)
+        session.serve()
+        assert session.stopping.is_set() and not release.is_set()
+    finally:
+        session.leave.set()
+        release.set()
+        thread.join()
