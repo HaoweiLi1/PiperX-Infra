@@ -959,6 +959,41 @@ def test_quest_teleop_buttons_gripper_and_homing():
     np.testing.assert_allclose(step.joints_rad, home)
 
 
+def test_quest_homing_continues_at_its_own_speed_after_the_servo_held(monkeypatch, tmp_path):
+    """The home target waits at the held command: after 1.0 or 1.5 s without feedback the arm does not chase it."""
+    from src.teleop.quest import QuestPolicy
+
+    peaks = []
+    for stop_ticks in (0, 200, 300):
+        _, servo, arm, clock, rows, _ = servo_on_mock(monkeypatch, tmp_path)
+        teleop, home, settings = quest_teleop()
+        arm.joints_rad = arm.command = home + np.deg2rad([80.0, 0, 0, 0, 0, 0])
+        servo.start()
+        policy = QuestPolicy(teleop, S(latest=lambda: (quest_hand(), quest_hand(), None, 0.0)))
+        teleop.start_home()
+
+        def decide_and_tick(count):
+            for _ in range(count // 4):  # 50 Hz decisions, 200 Hz servo.
+                servo.set_action(policy.act(rows[-1], clock()))
+                servo_ticks(servo, clock, 4)
+
+        servo_ticks(servo, clock, 1)
+        decide_and_tick(60)
+        if stop_ticks:
+            read, last = arm.read, arm.read()
+            arm.read = lambda: last
+            decide_and_tick(stop_ticks)
+            arm.read = read
+            assert rows[-1]["hold"] == "stale feedback"
+            lead = np.abs(np.subtract(rows[-1]["target_rad"], rows[-1]["command_rad"])).max()
+            assert lead <= np.deg2rad(settings["home"]["max_joint_speed_deg_s"]) * policy.period_s + 1e-9
+        decide_and_tick(600)
+        assert policy.events.get_nowait() == "home_reached"
+        np.testing.assert_allclose(servo.command, home, atol=np.deg2rad(settings["home"]["reached_tolerance_deg"]))
+        peaks.append(np.abs(np.diff([row["command_rad"] for row in rows], axis=0)).max() / servo.period_s)
+    np.testing.assert_allclose(peaks, peaks[0], rtol=1e-3)
+
+
 @pytest.mark.parametrize("fault", ["untracked", "nan", "trigger", "quaternion"])
 def test_quest_page_data_that_is_not_a_tracked_finite_pose_is_no_controller(fault):
     """Only a tracked controller with finite pose, unit quaternion and trigger in range drives the arm."""
@@ -1026,8 +1061,59 @@ def test_collision_model_finds_the_arm_against_itself_whatever_the_table_toleran
     """Links 2 cm into each other are a collision although table contacts that shallow are ignored."""
     from src.robot.model import CollisionModel
 
-    depth, parts = CollisionModel().penetration(np.deg2rad([-52.1, 170.0, -5.8, 87.6, -81.4, 78.4]), 0.05)
+    # Clear of the base and the table, so that these two links are the deepest contact.
+    model = CollisionModel()
+    depth, parts = model.penetration(np.deg2rad([-15.3, 47.8, -3.0, 77.1, -62.0, 111.1]), 0.05)
     assert depth > 0.01 and parts == "link1 and link5"
+    # Here the same two links touch as well, but link4 is far deeper in the base: the deepest contact is reported.
+    depth, parts = model.penetration(np.deg2rad([-52.1, 170.0, -5.8, 87.6, -81.4, 78.4]), 0.05)
+    contacts = model.data.contact[: model.data.ncon]
+    assert ("link1", "link5") in {(model.parts[contact.geom1], model.parts[contact.geom2]) for contact in contacts}
+    assert depth > 0.05 and parts == "base_link and link4"
+
+
+# The hand folded back into the base; the straight joint path from home to it touches nothing else.
+IN_THE_BASE_RAD = np.deg2rad([92.6, 121.4, -8.9, 64.7, -69.3, 46.3])
+
+
+def test_collision_model_finds_the_arm_against_its_base_but_not_the_joint_it_turns_on():
+    """The hand in the base is a collision; link1, which sits on the base, is none at any joint1 angle."""
+    from src.robot.model import CollisionModel, joint_position_limits
+
+    model = CollisionModel()
+    depth, parts = model.penetration(IN_THE_BASE_RAD, 0.05)
+    assert depth > 0.01 and "base_link" in parts
+    home = np.deg2rad(load("teleop")["home"]["joints_deg"])
+    for yaw in np.linspace(*joint_position_limits()[0], 60):
+        assert model.penetration(np.r_[yaw, home[1:]], 0.05) == (0.0, None)
+
+
+def test_planner_and_servo_keep_the_arm_out_of_its_base(monkeypatch, tmp_path):
+    """A path into the base is refused, a streamed target in it is not followed, and the arm can move back home."""
+    from src.robot.arm import ActionRejected
+    from src.robot.ik import Chain
+    from src.robot.model import CollisionModel
+    from src.robot.planner import Planner
+
+    module, servo, arm, clock, rows, _ = servo_on_mock(monkeypatch, tmp_path)
+    home = np.deg2rad(load("teleop")["home"]["joints_deg"])
+    with pytest.raises(ActionRejected, match="base_link"):
+        Planner(Chain.station()).plan_joints(home, IN_THE_BASE_RAD, "free", 0.05)
+    arm.joints_rad, arm.command = home.copy(), home.copy()
+    servo.start()
+    collision = CollisionModel()
+    servo.watch_collisions(collision)
+    path = np.linspace(home, IN_THE_BASE_RAD, 400)
+    for target in [*path, *path[-1:].repeat(100, axis=0)]:
+        servo.set_action(waypoint(target, 0.05, "policy", clock(), 1.0))
+        servo_ticks(servo, clock, 1)
+    assert rows[-1]["hold"].startswith("collision: ") and "base_link" in rows[-1]["hold"]
+    assert collision.penetration(servo.command, servo.gripper_command)[0] == 0.0
+    for _ in range(600):
+        servo.set_action(waypoint(home, 0.05, "policy", clock(), 1.0))
+        servo_ticks(servo, clock, 1)
+    assert rows[-1]["hold"] is None
+    np.testing.assert_allclose(servo.command, home, atol=1e-9)
 
 
 def test_servo_stops_short_of_a_collision_and_can_move_back_out(monkeypatch, tmp_path):

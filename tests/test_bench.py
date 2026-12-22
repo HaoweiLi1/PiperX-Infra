@@ -7,6 +7,7 @@ checkpoint, no GPU, no training process.
 
 import json
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import cv2  # noqa: F401  Loads Conda's JPEG library before LeRobot imports Pillow (install/README.md).
@@ -231,8 +232,8 @@ def test_a_neutral_checkpoint_is_given_its_one_instruction_whatever_the_request_
 # ---- Fine-tuning recipes (config/bench.yaml, bench), without starting LeRobot's trainer. ----
 
 
-def _training_set(root, fps=10, names=None, views=("fixed", "alternate", "wrist")):
-    """Write the metadata of a training set in the recorded layout."""
+def _training_set(root, fps=10, names=None, views=("fixed", "alternate", "wrist"), frames=5):
+    """Write the metadata of a training set in the recorded layout: two episodes of `frames` frames."""
     from src.utils.dataset import TRAINING_SCHEMA, VALUE_NAMES, features
 
     root = root / "train"
@@ -240,8 +241,8 @@ def _training_set(root, fps=10, names=None, views=("fixed", "alternate", "wrist"
     layout["action"] = {**layout["action"], "names": names or VALUE_NAMES}
     (root / "meta").mkdir(parents=True)
     (root / "meta/info.json").write_text(json.dumps(
-        {"fps": fps, "features": layout, "total_frames": 10, "total_episodes": 2, "robot_type": "piper_x"}))
-    train = [dict(episode=i, source_episode=i, frames=5) for i in range(2)]
+        {"fps": fps, "features": layout, "total_frames": 2 * frames, "total_episodes": 2, "robot_type": "piper_x"}))
+    train = [dict(episode=i, source_episode=i, frames=frames) for i in range(2)]
     (root.parent / "manifest.json").write_text(json.dumps(dict(
         schema=TRAINING_SCHEMA, fps=fps, robot_type="piper_x", source="recording", action_source="servo_command",
         splits=dict(train=train, test=[]))))
@@ -433,6 +434,60 @@ def test_sample_starts_drive_lerobots_resumable_sampler_and_refuse_another_train
         install_sampler(SimpleNamespace(EpisodeAwareSampler=EpisodeAwareSampler), root, index_path)
 
 
+@pytest.mark.parametrize("model", ["pi05", "lawam"])
+@pytest.mark.parametrize("flags", [["--dry-run"], []])
+def test_finetune_refuses_inputs_its_trainer_cannot_use_before_a_run_folder_exists(
+        tmp_path, monkeypatch, capsys, model, flags):
+    """A dry run once accepted a missing base, missing or foreign starts and episodes shorter than one chunk."""
+    from bench.recipe import split_digest
+    from scripts.bench import finetune
+    from src.utils.config import load
+
+    horizon = load("bench")[model]["action_horizon"]
+    dataset = _training_set(tmp_path / "set", frames=horizon)  # Exactly one complete chunk per episode.
+    short = _training_set(tmp_path / "short", frames=horizon - 1)
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text(json.dumps({"type": model}))
+    for name, owner in (("own", dataset), ("foreign", short)):
+        np.savez(tmp_path / f"{name}.npz", indices=np.arange(3), split_sha256=np.array(split_digest(owner)))
+
+    class RunFolder(Exception):
+        """The entry accepted its inputs and asked for a run folder."""
+
+    def record_path(directory):
+        raise RunFolder
+
+    monkeypatch.setattr(finetune, "record_path", record_path)
+
+    def run(split=dataset, folder=base, starts="own.npz"):
+        monkeypatch.setattr("sys.argv", ["finetune", model, str(split), "--base", str(folder),
+                                         "--sample-indices", str(tmp_path / starts), *flags])
+        finetune.main()
+
+    if flags:
+        run()
+        assert json.loads(capsys.readouterr().out)["sample_indices"] == str(tmp_path / "own.npz")
+    else:
+        with pytest.raises(RunFolder):
+            run()
+    with pytest.raises(FileNotFoundError, match="missing"):
+        run(folder=tmp_path / "missing")
+    with pytest.raises(FileNotFoundError, match="config.json"):
+        run(folder=tmp_path / "set")  # A folder, but not a checkpoint.
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "config.json").write_text(json.dumps({"type": {"pi05": "lawam", "lawam": "pi05"}[model]}))
+    with pytest.raises(ValueError, match=f"not a {model} checkpoint"):
+        run(folder=other)
+    with pytest.raises(FileNotFoundError, match="missing.npz"):
+        run(starts="missing.npz")
+    with pytest.raises(ValueError, match="different training dataset"):
+        run(starts="foreign.npz")
+    with pytest.raises(ValueError, match=f"complete chunk of {horizon} frames"):
+        run(split=short, starts="foreign.npz")
+
+
 def test_instruction_modes_keep_the_task_text_or_use_the_one_neutral_instruction():
     """The neutral instruction changes only the training batch; the stored task text is untouched."""
     from bench.trainer import install_instruction_mode
@@ -539,6 +594,52 @@ def test_a_known_transient_crash_restarts_once_per_saved_step_and_keeps_every_lo
     assert environment["SOCIALARM_BENCH_MODEL"] == "lawam" and environment["SOCIALARM_INSTRUCTION_MODE"] == "neutral"
     assert environment["SOCIALARM_TRAIN_INDICES"] == "/starts.npz"
     assert "SOCIALARM_SMOKE_WEIGHTS_ONLY" not in environment
+
+
+@pytest.mark.parametrize("difference", ["recorded episode", "action source"])
+def test_a_fine_tune_records_which_of_two_equally_large_exports_it_trained_on(tmp_path, monkeypatch, difference):
+    """Exports of the same size have the same info.json; the written provenance still tells them apart."""
+    from bench import run
+    from bench.recipe import admit_dataset, split_digest
+    from src.utils.config import load
+
+    config = load("bench")
+    horizon = config["lawam"]["action_horizon"]
+
+    def process(command, **kwargs):
+        """Leave the final checkpoint a completed training process would."""
+        flags = dict(flag.split("=", 1) for flag in command if flag.startswith("--") and "=" in flag)
+        checkpoint = Path(flags["--output_dir"]) / "checkpoints" / flags["--steps"]
+        (checkpoint / "training_state").mkdir(parents=True)
+        (checkpoint / "training_state/training_step.json").write_text(json.dumps({"step": int(flags["--steps"])}))
+        (checkpoint.parent / "last").symlink_to(checkpoint.name)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(run.subprocess, "run", process)
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text('{"type": "lawam"}')
+    datasets = [_training_set(tmp_path / name, frames=horizon) for name in ("first", "second")]
+    manifest_path = datasets[1].parent / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    if difference == "recorded episode":
+        manifest["splits"]["train"][0]["source_episode"] = 7
+    else:
+        manifest["action_source"] = "policy_target"
+    manifest_path.write_text(json.dumps(manifest))
+    assert len({(dataset / "meta/info.json").read_bytes() for dataset in datasets}) == 1
+
+    records = []
+    for dataset in datasets:
+        output = tmp_path / f"run_{dataset.parent.name}"
+        output.mkdir()
+        run.finetune("lawam", dataset, admit_dataset(dataset, config["data"], horizon), base, output, config)
+        records.append(json.loads((output / "provenance.json").read_text()))
+    # The digest is the one the sample starts carry, so a run and its starts can be matched.
+    assert [record.get("split_sha256") for record in records] == [split_digest(dataset) for dataset in datasets]
+    assert records[0]["split_sha256"] != records[1]["split_sha256"]
+    assert [record["policy_contract"]["action_source"] for record in records] == [
+        "servo_command", manifest["action_source"]]
 
 
 def test_every_saved_checkpoint_declares_what_the_policy_layer_needs_to_run_it(tmp_path):

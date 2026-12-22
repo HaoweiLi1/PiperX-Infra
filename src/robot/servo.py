@@ -226,8 +226,8 @@ class Servo:
         ):
             depth, parts = self.collision.penetration(self.command, self.gripper_command)
             if depth > self.collision_depth + COLLISION_EPSILON_M:
-                # The step would go deeper into contact than the arm is now: stay. A step that does not
-                # deepen it is allowed, so the arm can always move back out.
+                # The step would make the deepest contact deeper than it is now: stay. Other steps are allowed, so
+                # the arm can back out where such steps lead out; escape from every pose is not guaranteed.
                 self.command, self.gripper_command = previous_command, previous_gripper
                 self.velocity = np.zeros(6)
                 hold = f"collision: {parts}"

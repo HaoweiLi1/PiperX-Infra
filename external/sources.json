@@ -24,7 +24,7 @@
     "license": "Apache-2.0; model components also include LICENSE_GEMMA.txt",
     "path": "external/openpi",
     "install": "git",
-    "purpose": "client package only (external/openpi/packages/openpi-client): the WebSocket transport of src.policy.client and src.bench.server"
+    "purpose": "client package only (external/openpi/packages/openpi-client): the WebSocket transport of src.policy.model and bench.server"
   },
   "lerobot": {
     "url": "https://github.com/huggingface/lerobot.git",

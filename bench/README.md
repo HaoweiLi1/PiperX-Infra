@@ -46,19 +46,24 @@
   和顺序不是 `src/utils/dataset.py` 的 `joint1` 到 `joint6`、`gripper`，就拒绝。
   采样和微调只接受导出目录里的 `train/`（旁边有 `manifest.json`）。`scripts.bench.sample` 的起点文件记下这个
   划分的清单和元数据的摘要，换一个训练集就拒绝。
+- `scripts.bench.finetune` 在建运行目录之前检查输入，`--dry-run` 查的相同：训练集如上，且至少一个回合装得下一整段预测
+  （π0.5 10 帧，LaWAM 8 帧；相对动作的统计只取完整的段）；基座目录里 `config.json` 的 `type` 是所选的模型；起点文件存在并属于这个训练集。
+  `--dry-run` 不加载模型，不读权重，也不检查分词器，所以通过不等于能训练。
 - 运行目录 `weights/finetuned/<模型>/<MMDD_HHMM>/`：`run/`（LeRobot 的输出，`run/checkpoints/<步数>/pretrained_model`，
   `last` 指向最后一个）、`provenance.json`（命令、预算、训练集和基座的摘要、每次尝试）、`train.log`、π0.5 还有
-  `base/`（基座的设置加本地分词器的路径，权重是链接）。
+  `base/`（基座的设置加本地分词器的路径，权重是链接）。训练集的摘要 `split_sha256` 和起点文件里的是同一个，覆盖
+  `manifest.json` 和 `meta/info.json`：来源、回合对应、动作来源或步长不同就不同，大小一样也分得开。它不读数据和视频文件，
+  导出之后改动那些文件查不出来。基座的摘要只覆盖 `config.json`，不覆盖权重。
 - 每个 checkpoint 里的 `policy_contract.json`：`action_contract`、`action_source`（[动作来源](../data_collection/README.md#仿真数据接入)）、`inference`（`chunk`）、`fps`、`views`、`robot_type`、
   `instruction_mode`、`neutral_instruction`、`dataset`。主训练进程在每次更新 `last` 指针前写入契约。
-  清单没有声明动作来源时，契约中的 `action_source` 为 `null`，不能据此认定动作经过限速。
+  `action_source` 原样保留导出时的声明，导出和 `--dry-run` 都不能证明声明是对的；清单没有声明时为 `null`，不能据此认定动作经过限速。
   服务读它，客户端 `src/policy/model.py` 不认就拒绝连接。
 - π0.5 的 checkpoint 是 LoRA 适配器，服务时加载到它记下的基座上（运行目录的 `base/`），所以运行目录和
   `weights/pi05_base` 都要在。
 - 策略服务的请求：`observation.images.<视角>`（uint8 RGB，高×宽×3）、`observation.state`、`task`，可选 `sampling_seed`。
   应答：`actions`，形状（步数, 7）。连接时发元数据：契约加 `protocol`、`model`、`chunk_size`、`n_action_steps`。
   客户端每次预测只把前 `n_action_steps` 步交给机械臂，最后一步到点时再取观测做下一次预测；这个数是 checkpoint 训练时的
-  设置，`serve --execute-steps` 可以换。路点按观测时刻计时。模型的动作先裁到关节限位和夹爪量程内再交给机械臂。
+  设置，`serve --execute-steps` 可以换。路点按观测时刻计时，第一步在观测之后一个动作周期（10 Hz 时 0.1 秒）到期。模型的动作先裁到关节限位和夹爪量程内再交给机械臂。
   `run_policy` 通过 `follow` 调用 `ModelPolicy.act`。到期后用第一条满足时间要求的反馈做预测，推理期间由独立控制进程继续执行当前动作。
   `predict(row)` 只做单次预测，可用于 `select_action`。实时运行要求 `chunk`。推理或控制出错时向调用方抛出异常，退出时报告平均推理耗时。
   一个连接是一个回合，连接时模型状态清零。同一模型一次只接一个回合，防止相对动作引用另一条连接的关节状态。传输用 OpenPI 的 WebSocket 客户端和 msgpack。
@@ -70,7 +75,7 @@
 ```bash
 python -m install.weights                                        # 基座权重和 π0.5 的分词器，一次
 python -m scripts.bench.sample datasets/refined/<名字>/train     # 可选：写 train_starts.npz
-python -m scripts.bench.finetune pi05 datasets/refined/<名字>/train --dry-run      # 只打印步数安排和命令
+python -m scripts.bench.finetune pi05 datasets/refined/<名字>/train --dry-run      # 检查输入，打印步数安排和命令；要先有基座
 python -m scripts.bench.finetune pi05 datasets/refined/<名字>/train --smoke        # 200 步，只存推理权重
 python -m scripts.bench.finetune lawam datasets/refined/<名字>/train --sample-indices datasets/refined/<名字>/train_starts.npz
 python -m scripts.bench.serve weights/finetuned/pi05/<时间>/run/checkpoints/last/pretrained_model
@@ -97,8 +102,11 @@ MUJOCO_GL=egl python -m scripts.bench.run_policy --arm mock --images mujoco --ta
 
 ## 没有验证过的
 
-- **这个仓库里还没有跑过一次微调**：训练进程、两张 5090 上每张 8 帧的显存、π0.5 的分词器包装、LaWAM 读两路主视角、
+- **这个仓库里还没有跑过一次微调**：训练进程、两张 5090 上每张 8 帧的显存、π0.5 的分词器包装、LaWAM 用两路主视角的模型前向、
   服务加载 LoRA checkpoint，都没有实际运行。先用 `--smoke` 跑一次。
-- LaWAM 以前只用一路主视角训练过；两路主视角是按它的配置接口接的。
+- LaWAM 以前只用一路主视角训练过；两路主视角是按它的配置接口接的，只用合成帧检查过数据加载。
 - 没有在真实录制上训练过。模型没有在真机上运行过，`run_policy` 只接受 `--arm mock`，相机缓存接口只用合成图像检查过。
+- 第一步的到期时刻是一个假设。录制把同一拍的状态和指令配成一行，训练时第 0 步对应观测那一刻，执行时却晚一个周期。
+  只在模拟臂上用合成的匀速斜坡看过，这个时序会影响跟随的速度或滞后；对训练出的模型有多大影响仍不知道，
+  用 `servo_command` 和 `policy_target` 的数据训练时也可能不同。
 - 没有评测，所以没有成功率。

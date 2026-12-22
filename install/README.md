@@ -11,7 +11,7 @@ environment for this repository and install no unrelated packages.
 ```bash
 bash install/setup.sh --create-env           # create socialarm, install its packages and the sources
 conda activate socialarm
-python -m install.check_environment          # sources, Python, pins, Torch/OpenCV, CUDA
+python -m install.check_environment          # URDF, camera SDK, Python, pip pins, Torch/OpenCV, CUDA
 python -m install.weights                    # base weights of the bench into weights/ (about 26 GB)
 ```
 
@@ -22,6 +22,12 @@ declared dependencies). `python -m install.sources`, which `setup.sh` runs, clon
 `external/lerobot` at the revisions of `external/sources.json` when they are absent and applies the patches of
 `install/patches/` that are not applied yet. Add packages to an existing environment with
 `bash install/setup.sh --install-packages`.
+
+`check_environment` compares the `==` pins of the pip section only. It does not look at the Conda packages'
+versions, the packages installed from local source, or the checkouts. `python -m install.sources` checks the
+checkouts: it stops when one is at another revision than `sources.json` records, and applies missing patches.
+The linter `ruff`, which the checks before a commit use, is not in `environment-socialarm.yaml`; a new
+environment does not have it until it is installed separately.
 
 `install.weights` needs the data drive: `weights` is a link to `~/hdd1/SocialArm/weights`. It downloads the
 pinned releases of `config/bench.yaml` into `weights/huggingface`, links them as `weights/pi05_base` and

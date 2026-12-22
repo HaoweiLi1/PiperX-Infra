@@ -28,9 +28,9 @@ def view_keys(data: dict) -> tuple[list[str], list[str]]:
             [f"observation.images.{view}" for view in data["wrist_views"]])
 
 
-def admit_dataset(root: Path, data: dict) -> dict:
-    """Check that this is the train split of an export with the recipe's rate, views and value names; return its
-    info."""
+def admit_dataset(root: Path, data: dict, horizon: int = 1) -> dict:
+    """Check that this is the train split of an export with the recipe's rate, views and value names, and that an
+    episode holds a complete chunk of `horizon` frames; return its info."""
     root = root.resolve()
     if root.name != "train" or not (root.parent / "manifest.json").is_file():
         raise ValueError(f"{root} is not the train split of an export (scripts.data_collection.export)")
@@ -48,7 +48,18 @@ def admit_dataset(root: Path, data: dict) -> dict:
     names = info["features"]["action"]["names"]
     if not all(any(token in name for name in names) for token in data["absolute_action_names"]):
         raise ValueError(f"Action names {names} lack {data['absolute_action_names']}")
+    longest = max(row["frames"] for row in episodes)
+    if longest < horizon:  # LeRobot takes the relative-action statistics from complete chunks only.
+        raise ValueError(f"No train episode holds a complete chunk of {horizon} frames; the longest has {longest}")
     return dict(info, action_source=action_source)
+
+
+def split_digest(dataset: Path) -> str:
+    """Return the digest that names one exported split: its export manifest (the recorded episodes it came from)
+    and its metadata."""
+    digest = hashlib.sha256((dataset.parent / "manifest.json").read_bytes())
+    digest.update((dataset / "meta/info.json").read_bytes())
+    return digest.hexdigest()
 
 
 def schedule(config: dict, name: str, steps: int | None = None, *, smoke: bool = False) -> dict:
@@ -139,7 +150,7 @@ def provenance(name: str, run_command: list[str], dataset: Path, base: Path, con
                 microiterations=plan["micro_steps"], optimizer_updates=plan["optimizer_updates"],
                 accumulation=plan["accumulation"], gpus=config["run"]["gpus"], frames=plan["frames"],
                 frame_equivalent_epochs=plan["frames"] / info["total_frames"],
-                dataset_info_sha256=hashlib.sha256((dataset / "meta/info.json").read_bytes()).hexdigest(),
+                split_sha256=split_digest(dataset),
                 base_config_sha256=hashlib.sha256((base / "config.json").read_bytes()).hexdigest(),
                 packages={package: importlib.metadata.version(package) for package in packages},
                 normalization_source="training split, chunk-relative actions", returncode=None)

@@ -54,6 +54,7 @@ function formatTime(seconds) {
 
 function warnings() {
   const out = [];
+  if (status.hold) out.push(`ARM HOLDS: ${status.hold}`);
   if (status.tracking === false) out.push('right controller not tracked');
   if (status.frame_calibrated === false) out.push('look forward from behind base; release grip + left X');
   if (status.ik_ok === false) out.push(status.ik_message || 'target out of reach');
@@ -66,7 +67,7 @@ function setFlag(id, on, bad = false) {
   $(id).className = `flag${on ? ' on' : ''}${bad ? ' bad' : ''}`;
 }
 
-// Short hint on the right controller: step + next button (+ warning). Hidden while gripping.
+// Short hint on the right controller: step + next button (+ warning). Hidden while gripping unless the arm holds.
 const NEXT = { homing: 'moving home...   B: cancel', teleop: 'grip: move   left grip: task start / end' };
 
 function setStatusText(text, color) {
@@ -95,7 +96,7 @@ function renderStatus() {
   $('episode').textContent = status.recording || 'recorder not reachable';
   $('saved').textContent = status.task_open ? 'open' : 'closed';
   $('task').textContent = status.task || '-';
-  $('message').textContent = status.message || '';
+  $('message').textContent = [status.hold && `ARM HOLDS: ${status.hold}.`, status.message].filter(Boolean).join(' ');
   if (status.calibration_message) $('message').textContent += ` ${status.calibration_message}`;
   setFlag('flagTracking', !!status.tracking, status.tracking === false);
   setFlag('flagDeadman', !!status.deadman);
@@ -220,13 +221,13 @@ AFRAME.registerComponent('teleop-stream', {
 
     const legend = status.frame_calibrated ? 'ROBOT: X forward / Y left / Z up' : 'Face robot forward, then left X';
     $('leftHandInfo').setAttribute('value', legend + (status.gripper_hold ? '\nMAX GRIP HOLD' : ''));
-    $('leftHandHint').setAttribute('value', 'Y: home   X: align' + (status.grasp_assist ? '\nTrigger: advance 40 mm/s' : '') + (status.gripper_hold_enabled ? '\nLeft stick: max grip hold / release' : ''));
+    $('leftHandHint').setAttribute('value', 'Y: home   X: align\nTrigger: advance along gripper\nLeft stick: max grip hold / release');
     $('rightHandInfo').setAttribute('value', legend);
     $('headsetInfo').setAttribute('value', poseText(this.head.object3D));
-    // Hide the hints while the right grip is held, i.e. while actually teleoperating.
+    // Hide the hints while the right grip is held, i.e. while actually teleoperating, unless the arm refuses to move.
     const gripping = !!(right && right.buttons.squeeze);
     $('leftHandHint').object3D.visible = !gripping;
-    $('rightHandHint').object3D.visible = !gripping;
+    $('rightHandHint').object3D.visible = !gripping || !!status.hold;
   },
   updateAids(left, right) {
     // Robot base axes share the exact motion-mapping orientation. Their origins follow

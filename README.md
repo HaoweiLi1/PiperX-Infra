@@ -63,12 +63,15 @@
 | 错误的动作 | 整段先校验：有限值、六个关节、在 URDF 限位和夹爪范围内，否则整段拒绝 | URDF、`gripper.max_opening_m` |
 | 动得太快 | 每拍限关节速度和加速度 | 170 度/秒、720 度/秒² |
 | 撞桌面 | 每拍用 MuJoCo 模型查下一步，比现在更深就不走，往外退可以 | 容差 50 mm，等于很弱，原因见 [src/README.md](src/README.md#没有验证过的) |
-| 撞自己 | 同上 | 容差 5 mm |
+| 撞自己 | 同上，包括底座；相邻的连杆之间不查 | 容差 5 mm |
 | 被挡住还在推 | 指令和实测差太多就停，指令退回实测位置；规划运动、遥操和模型都按这一条判 | 30 度 |
 | 程序卡住或退出 | 动作过期就停；控制进程独立，程序被杀也会刹停 | 动作自带的有效期，遥操 0.15 秒 |
 | 反馈中断 | 反馈过期就停 | 0.5 秒 |
 | 电机或夹爪故障 | 读驱动器故障位，报故障就停，人工 Resume 才继续 | 固件给出的故障位 |
 | 两个程序同时控制 | 文件锁加内核 CAN 监听检查，后来的拒绝启动 | `can.arm` |
+
+遥操和模型因动作过期、反馈过期或碰撞停住后，条件恢复就继续跟随。偏差过大和硬件故障会锁住，先排除原因再恢复：主从示教按回车重新对齐；
+quest3 没有 Resume，要退出采集程序再启动，停住的原因以 `ARM HOLDS` 显示在头显和头显页面上。
 
 夹爪力 5 N。没有的：人进入工作区的检测、力矩限制，软件之外的急停要靠硬件。
 
@@ -154,7 +157,7 @@ python -m pytest tests/test_data_collection.py -k 'simulation_round_trip or came
 | 用途 | 命令 |
 | --- | --- |
 | 下载基座权重（约 26 GB） | `python -m install.weights` |
-| 把录制导出成训练集 | `python -m scripts.data_collection.export datasets/original/real datasets/refined/<名字> --test-episodes 3 7` |
+| 把录制导出成训练集 | `python -m scripts.data_collection.export datasets/original/real datasets/refined/<名字> --action-source servo_command --test-episodes 3 7` |
 | 挑训练起点（可选） | `python -m scripts.bench.sample datasets/refined/<名字>/train` |
 | 微调 | `python -m scripts.bench.finetune pi05\|lawam datasets/refined/<名字>/train [--sample-indices 文件] [--smoke\|--dry-run]` |
 | 策略服务 | `python -m scripts.bench.serve weights/finetuned/<模型>/<时间>/run/checkpoints/last/pretrained_model` |
@@ -166,7 +169,7 @@ python -m pytest tests/test_data_collection.py -k 'simulation_round_trip or came
 
 | 用途 | 命令 |
 | --- | --- |
-| 站点：三台相机、录制服务、站点页 `http://127.0.0.1:5001/` | `scripts/station.sh start`，`stop`，`status` |
+| 站点：三台相机、录制服务、站点页 `http://127.0.0.1:5001/`（[同一网络都能打开，没有登录](webpage/README.md#谁能访问)） | `scripts/station.sh start`，`stop`，`status`；[停之前先存完回合](data_collection/README.md#停止录制) |
 | 数据采集：主从示教、quest3 遥操 | `python -m scripts.data_collection.collect --input leader\|quest --arm real --task "指令文字"` |
 
 端口登记在 `config/ports.yaml`。
@@ -179,11 +182,33 @@ python -m pytest tests/test_bench.py                   # 提交前，所改部�
 python -m ruff check <改动的文件>
 ```
 
+环境有疑问时跑只读的 `python -m install.check_environment`（[查什么、不查什么](install/README.md)）。
+`python -m install.sources` 会克隆源码、打补丁，只在安装时用。
+
+### 各项检查能证明什么
+
+没有总顺序，依赖齐了就能并行做。每项只证明自己那一行。
+
+| 检查 | 依赖 | 能证明 | 不能证明 |
+| --- | --- | --- | --- |
+| [`tests/test_infra.py`](tests/test_infra.py) | 环境 | 所测的运控约定和防护逻辑在模拟臂上成立 | 真机的跟踪、受力和时延 |
+| [接入示例](#在模拟臂上接入新实现)的 `rendered_policy` | 环境、EGL 渲染 | 三路渲染画面、策略和模拟臂的闭环接得通 | 训练出的模型的表现 |
+| [接入示例](#在模拟臂上接入新实现)的 `simulation_round_trip`、`camera_cache_feeds` | 环境 | 合成数据写入、导出、读回一致；录制和策略从缓存取到相同的观测 | 真实相机的画面和时序 |
+| `export`、`sample`、`finetune --dry-run` | 一份录制或仿真数据，基座的 `config.json` | 输入符合格式，声明的动作来源原样保留，训练命令能生成 | 动作来源声明得对不对，训练能跑 |
+
+下面几项用现在的代码还没有做过，动手前先按 [AGENTS.md](AGENTS.md#scope-and-authorization) 征得同意，列在这里不等于已经可以部署：
+
+| 检查 | 依赖 | 能证明 | 不能证明 |
+| --- | --- | --- | --- |
+| 两个模型各自 `finetune --smoke`、`serve`，再接 `run_policy --arm mock --images mujoco` | 导出的训练集、基座权重、显卡；不需要相机和机械臂 | 训练、checkpoint 契约、加载和闭环走得通 | 模型学会了任务 |
+| 开相机和录制服务，用 `collect --input quest --arm mock` 录真实长度的回合并回看 | 三台相机；不需要训练和机械臂 | 三路画面、掉帧和保存用时 | 真机带录制时的 servo 周期 |
+| 真机底层 | 机械臂和操作员，手眼标定还要相机；不需要训练 | [src/README.md](src/README.md#没有验证过的) 列出的缺口，结果写进[测量记录](docs/MEASUREMENTS.md) | 模型在真机上的表现 |
+
 ## 没有验证过的
 
 - **本机没有机械臂、相机和录制数据。** 底层、遥操、录制只用模拟臂和合成画面检查过；真机上的测量是 2026-11-20 到
   12-03 在当时的工位上做的，之后的改动没有再上真机（[测量记录](docs/MEASUREMENTS.md)，[还缺什么](src/README.md#没有验证过的)）。
 - **这个仓库里还没有跑过一次微调。** bench 的配方取自 2026-12-05 实际运行的脚本，改成了现在的数据布局（三路视角、
   `gripper` 这个名字、每台显卡的批量）；训练命令用 LeRobot 的参数解析器核对过，导出、挑起点、`--dry-run` 在合成录制上
-  跑通，训练进程本身、LaWAM 读两路主视角、服务加载 checkpoint 都没有实际运行过（[bench/README.md](bench/README.md)）。
+  跑通，LaWAM 的数据加载用合成帧检查过；训练进程、模型前向、服务加载 checkpoint 都没有实际运行过（[bench/README.md](bench/README.md)）。
 - 模型没有在真机上运行过：`run_policy` 只接受 `--arm mock`，可用 `--images cameras` 在模拟臂上接工位相机缓存。真实传感器、物理跟踪和部署时延尚未验收。

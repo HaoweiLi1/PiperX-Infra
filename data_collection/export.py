@@ -12,17 +12,18 @@ import cv2  # noqa: F401  Load the Conda JPEG library before LeRobot imports Pil
 import numpy as np
 from lerobot.datasets import LeRobotDataset
 
-from data_collection.recorder import check_recording, create_dataset
+from data_collection.recorder import check_episode, check_recording, create_dataset
 from src.utils.config import load
 from src.utils.dataset import ACTION_SOURCES, TRAINING_SCHEMA, validate_layout
 from src.utils.paths import atomic_write_json
 
 
 def export(source: Path, output: Path, fps: int, test_episodes: Sequence[int] = (),
-           episodes: Sequence[int] | None = None, *, action_source: str = "servo_command") -> dict:
+           episodes: Sequence[int] | None = None, *, action_source: str) -> dict:
     """Write the training set of `episodes` (default: all) of the recording `source` and return its manifest.
 
-    `test_episodes` are the recorded episodes held out as `test/`; the others become `train/`.
+    `test_episodes` are the recorded episodes held out as `test/`; the others become `train/`. `action_source`
+    declares what the recorded `action` is, one of ACTION_SOURCES: the recording itself does not say.
     """
     views = [f"observation.images.{name}" for name in load("recording")["images"]]
     info = json.loads((source / "meta/info.json").read_text())
@@ -45,6 +46,11 @@ def export(source: Path, output: Path, fps: int, test_episodes: Sequence[int] = 
         raise ValueError(f"Test episodes {sorted(held_out - set(chosen))} are not among the exported episodes")
     if not set(chosen) - held_out:
         raise ValueError("The training split must contain at least one episode")
+    values = recording.hf_dataset.with_format("numpy", columns=["observation.state", "action", "task_index"])
+    for episode in chosen:  # Every recorded row, also those the stride skips.
+        entry = recording.meta.episodes[episode]
+        rows = values[entry["dataset_from_index"]:entry["dataset_to_index"]]
+        check_episode(f"episode {episode} of {source}", rows["observation.state"], rows["action"], rows["task_index"])
     shapes = {key.rsplit(".", 1)[1]: tuple(recording.features[key]["shape"][:2]) for key in views}
     output.mkdir(parents=True, exist_ok=False)
     manifest: dict = dict(schema=TRAINING_SCHEMA, source=str(source.resolve()), source_fps=recording.fps, fps=fps,

@@ -36,7 +36,9 @@
   `on_error` 报告后继续。策略代码错误、动作格式错误和控制进程退出都会结束调用，采集主线程在关闭机械臂后抛出原异常。
 - `arm.planner` 规划，`arm.execute` 把路径作为一个 `planned` 动作发出并等它走完；`arm.move_joints(goal, profile, interrupted)`
   从当前保持的指令规划到关节目标。主从示教按回车开始对齐时显式调用一次 `resume`，即使位置已对齐也从实测值接续。
-  普通规划不会清除故障。Quest 的 Y 键在收到手柄输入的控制周期内启动 Home。右手柄丢失或按 B 取消，重连后需重新按 Y。
+  普通规划不会清除故障。quest3 会话不调用 `resume`，故障后要退出采集程序再启动。Quest 的 Y 键在收到手柄输入的控制周期内启动 Home。右手柄丢失或按 B 取消，重连后需重新按 Y。
+  Home 途中 servo 保持时，每个 policy 周期都从保持的指令重新起算 Home 目标，目标仍可领先一个周期的步长，但不会在保持期间累积；
+  保持解除后从那里继续，不追赶保持期间的时间。
 
 **servo。** `robot/servo.py` 按 `config/robot.yaml` `servo.rate_hz` 的固定频率发关节目标。
 它跟随当前的 `Action`，新的顶掉旧的；每条发出的指令连同动作的来源（`teleop`、`policy`、`program`、`check`；`program` 是按步骤规划运动的程序，`check` 是上机测量 `arm_check`）、目标、实测值
@@ -67,8 +69,10 @@ CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这
 - `robot/telemetry.py`：原子更新最近一秒的记录。录制、页面和标定用 `read_state()` 取最新反馈与同拍指令。
   要逐拍分析时用 `read_servo_rows(path, max_age_s, last)`，用上一条的 `(stream_id, sequence)` 读取窗口中的后续记录。
 - `robot/model.py`：在标定后的 MuJoCo 机械臂和夹爪模型上检查一个位姿是否撞到测绘的桌面或机械臂自身。
-  servo 不走会让接触更深的那一步，所以总能退出来；
+  servo 只走不会让最深接触变得更深的步，所以可以往外退，但不保证从每个位姿都能退出来；
   `protection.collision_tolerance_m` 以内的接触不算碰撞（`table` 是碰桌面，`self` 是机械臂和夹爪之间），两个指尖互相接触（夹爪闭合）也不算。
+  底座 `base_link` 也算机械臂自身；相邻的连杆（包括底座和转在它上面的 `link1`）之间不查。
+  模型里只有机械臂和桌面，没有相机、支架、物体和人。
   程序用 `servo.watch_collisions(...)` 打开检查。
 - `robot/control.py`：一个机械臂的控制进程（`python -m src.robot.control`，由 `ArmLink.start` 启动），只加载 servo、
   碰撞模型和机械臂 SDK，所以程序里的规划不会拖慢控制周期（同一进程时规划占住 GIL，真机上出现过 109 ms 的周期）。
@@ -181,6 +185,7 @@ python -m src.robot.can_link [--exclusive]     # CAN 接口是否可用、有没
 - 2026-12-03 的统一限值（170 度/秒、720 度/秒²、偏差停止 30 度、夹爪力 5 N、固件速度 100%）。
 - 经控制进程的主从示教和 quest3 遥操；MOVE J 下的手感；夹爪设 5 N 时真实的力。
 - 规划运动的 Stop 按 720 度/秒² 刹停，持物时会不会滑脱；`free` 和 `object` 两档带实物的验收。
+- 碰底座的检查只在模型里验证过。2026-12-03 用实测姿态核对自碰容差时，底座还不参加接触计算；要用真机录制的姿态重算一遍，确认正常操作不会误停。
 - 手眼标定没有用真实相机和机械臂做过（模拟结果见测量记录）。
 - 只开彩色流的采集没有在任何一台相机上跑过；不开深度对齐时 SDK 给的彩色内参是否对应所开的分辨率也没有验证（尺寸不符时采集进程拒绝启动）；三台相机同时采集加录制的 USB 带宽、掉帧和 CPU 占用；第二台 Gemini 335L 要接 USB 3 才能跑满 30 帧。
 

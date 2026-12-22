@@ -117,9 +117,7 @@ def arm_xml(*, calibrated: bool = True, table: bool = False, cameras: dict | Non
         if mesh is not None:
             filename = mesh.attrib["filename"].rsplit("/", 1)[1]
             _tag(assets, "mesh", name=name, file=URDF_PACKAGE_DIR / "meshes" / filename)
-            # The base stands on the table by design, so its mesh takes no part in contacts.
-            _tag(body, "geom", name=name, type="mesh", mesh=name,
-                 contype=0 if name == "base_link" else 1, conaffinity=0 if name == "base_link" else 1)
+            _tag(body, "geom", name=name, type="mesh", mesh=name)
         if name == "link6":
             tcp = load("robot")["tcp_offset"]
             quat = Rotation.from_euler("xyz", tcp[3:]).as_quat()[[3, 0, 1, 2]]
@@ -133,8 +131,11 @@ def arm_xml(*, calibrated: bool = True, table: bool = False, cameras: dict | Non
 
     add_link(world, "base_link")
     if table:
-        # The two closed jaws touch by design.
-        _tag(_tag(root, "contact"), "exclude", body1=FINGERS[0], body2=FINGERS[1])
+        # The two closed jaws touch by design, and so does link1 on the base it turns on: MuJoCo leaves out a link and
+        # its parent by itself, except when the parent is fixed to the world.
+        contact = _tag(root, "contact")
+        _tag(contact, "exclude", body1=FINGERS[0], body2=FINGERS[1])
+        _tag(contact, "exclude", body1="base_link", body2="link1")
         lower, upper = bounds(load("tabletop"))
         _tag(world, "geom", name="table", type="box", pos=_numbers((lower + upper) / 2),
              size=_numbers((upper - lower) / 2))

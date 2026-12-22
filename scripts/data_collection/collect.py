@@ -18,7 +18,9 @@ the leader moves back.
 A task marker toggles the recorder (data_collection) by the recorder's own state: it starts an episode of the
 task, or closes the open one, which the recorder then saves; an episode the recorder discarded or could not save
 is shown when it happens. The recorder refuses a start unless the three camera views and the arm are fresh.
-Leaving (Ctrl-C) brakes to rest, keeps the motors enabled and writes the servo's exit state.
+Leaving (Ctrl-C) brakes to rest and keeps the motors enabled. Close an open episode first: it needs the arm's
+telemetry, which ends with this program. After a servo fault a leader session resumes with Enter; a Quest session
+has no resume and is left and started again.
 """
 
 import argparse

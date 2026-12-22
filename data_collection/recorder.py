@@ -29,8 +29,23 @@ def create_dataset(path: Path, fps: int, robot_type: str, shapes: dict, *, name:
                                  image_writer_threads=WRITER_THREADS_PER_VIEW * len(shapes), video_backend="pyav")
 
 
+def check_episode(name: str, states, actions, tasks) -> None:
+    """ValueError unless all states and actions of the episode `name` are finite and its rows share one task.
+
+    Observed: one NaN command made the mean of a training set NaN, and a label that changed inside an episode
+    left a manifest that named only the last one.
+    """
+    if not np.isfinite([states, actions]).all():
+        raise ValueError(f"Non-finite state or action in {name}")
+    if len(set(tasks)) > 1:
+        raise ValueError(f"More than one task in {name}")
+
+
 def write_simulation(episodes, fps: int, root: Path = ORIGINAL_DIR) -> Path:
-    """Save a new simulated recording in logical time. Each episode yields complete dataset frames in SI units."""
+    """Save a new simulated recording in logical time. Each episode yields complete dataset frames in SI units.
+
+    An error discards the episode it occurs in; the episodes before it stay saved.
+    """
     path = root / load("recording")["datasets"]["simulated"]
     shapes = {view: size for view, (_, size) in view_shapes().items()}
     dataset = create_dataset(path, fps, ROBOT_TYPES[True], shapes)
@@ -38,8 +53,12 @@ def write_simulation(episodes, fps: int, root: Path = ORIGINAL_DIR) -> Path:
         for frames in episodes:
             for frame in frames:
                 dataset.add_frame(dict(frame))
+            buffer = dataset.writer.episode_buffer
+            check_episode(f"episode {dataset.num_episodes} of {path}", buffer["observation.state"], buffer["action"],
+                          buffer["task"])
             dataset.save_episode()
     finally:
+        dataset.clear_episode_buffer()  # Removes the temporary pictures of an episode that was not saved.
         dataset.finalize()
     return path
 

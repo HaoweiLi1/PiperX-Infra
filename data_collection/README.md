@@ -56,6 +56,7 @@ datasets/original/real/
 **保存一次仿真**。用 `write_simulation(episodes, fps)` 把各回合写进新的 `datasets/original/simulated/`。
 每个回合是按时间顺序产生帧的可迭代对象，每一步一个样本，不要求仿真按墙钟时间运行。已有同名目录时停止，
 不会覆盖。下面的 `steps` 由仿真提供，每步包含当前三路 RGB、实测关节、实测总开度、该步实际施加的七维绝对指令。
+一个回合的状态或动作含 NaN、无穷大，或指令文字中途变了，就报错且不保存这个回合；之前的回合保留。
 
 ```python
 import numpy as np
@@ -72,12 +73,12 @@ write_simulation([frames(steps, task)], fps=20)
 ```
 
 **接入现成的仿真录制**。直接读源 LeRobot 目录，数据盘只保存导出结果。把 `--action-source` 设为录制实际保存的量。
-工位默认 `servo_command`，指经过控制器处理的下发指令。仿真若在推进前保存策略请求，使用 `policy_target`。
+它必须给出，没有默认值，录制本身不带这项信息。工位录制用 `servo_command`，指经过控制器处理的下发指令。仿真若在推进前保存策略请求，使用 `policy_target`。
 导出只记录来源并保持原值，不能从请求反推出实际施加的指令。两者都使用绝对关节角和夹爪总开度。
 关节增量、TCP 增量和归一化夹爪值应在源端转换。核对编码器零位、动作与观测的时序以及视角，文件形状无法证明这些一致。
 
 ```bash
-python -m scripts.data_collection.export datasets/original/simulated datasets/refined/sim_run
+python -m scripts.data_collection.export datasets/original/simulated datasets/refined/sim_run --action-source servo_command
 python -m scripts.data_collection.export "$SIM_DATASET" datasets/refined/targets --action-source policy_target
 ```
 
@@ -114,7 +115,8 @@ python -m scripts.data_collection.export "$SIM_DATASET" datasets/refined/targets
 - 画面大小、字段名、指令文字、机器人类型原样保留；模型自己缩放画面。
 - `manifest.json` 记下录制的路径、两个帧率、步长、机器人类型、`action_source`，和每个导出回合对应的录制回合号、帧数、指令文字。
 - 导出前按 `src.utils.dataset.validate_layout` 检查录制的帧率、视角和七个数的名字与顺序。训练回合不能为空。
-  原始录制只读，输出目录必须是新的。
+  要导出的回合逐行检查，包括降采样跳过的行：状态和动作必须是有限值，一个回合只能有一条指令文字，否则在建输出目录前报错。
+  用 `--episodes` 可以只导出其他回合。原始录制只读，输出目录必须是新的。
 
 ## 怎么运行
 
@@ -122,12 +124,19 @@ python -m scripts.data_collection.export "$SIM_DATASET" datasets/refined/targets
 scripts/station.sh start                       # 三台相机、录制服务、站点页（真机工位，暂不执行）
 python -m scripts.data_collection.collect --input quest --arm mock --task "指令文字"          # 模拟臂
 python -m scripts.data_collection.collect --input leader|quest --arm real --task "指令文字"   # 真机，暂不执行
-python -m scripts.data_collection.export datasets/original/real datasets/refined/<名字> --test-episodes 3 7
+python -m scripts.data_collection.export datasets/original/real datasets/refined/<名字> --action-source servo_command --test-episodes 3 7
 lerobot-dataset-viz --repo-id real --root datasets/original/real --episode-index 0            # 回看
 ```
 
 站点页的 Record episode 按钮也能开始和保存回合，文字框里填指令。
 配置：`config/recording.yaml`、`config/camera.yaml`。检查：`python -m pytest tests/test_data_collection.py`。
+
+### 停止录制
+
+先结束回合，等状态从 `finalizing` 回到 `idle`，确认 `error` 为空、`episodes` 加了一，再退出采集程序或停录制服务。
+
+- 录制中退出采集程序，机械臂的记录随之过期，这个回合作废。
+- `scripts/station.sh stop` 只等 8 秒，到时强行结束。真实长度的回合可能存不完，留下的不一致不会自动修复。
 
 ## 已经验证的
 
@@ -142,7 +151,6 @@ lerobot-dataset-viz --repo-id real --root datasets/original/real --episode-index
 ## 没有验证过的
 
 - 录制器没有接过真实相机和真机，只用合成画面和模拟臂的记录检查过；真机上带录制时 servo 的实际周期没有测过。
-- 真实长度的回合保存要多久没有测过。`scripts/station.sh` 停服务只等 8 秒，中途退出可能留下未完成的回合。
-  重启检查发现元数据与文件不一致时不会自动修复。
+- 真实长度的回合保存要多久没有测过，保存中途停录制服务的后果也没有在服务上试过（[停止录制](#停止录制)）。
 - 导出没有在真实录制上跑过：本机没有录制数据。
 - 导出明确使用 PyAV 解码视频。真实长回合的导出速度没有测过。

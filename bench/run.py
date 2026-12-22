@@ -93,13 +93,13 @@ def train(output: Path, record: dict) -> None:
                    "--resume=true"]
 
 
-def finetune(name: str, dataset: Path, base: Path, output: Path, config: dict, *, tokenizer: Path | None = None,
-             sample_indices: Path | None = None, instruction_mode: str = "scenario", steps: int | None = None,
-             smoke: bool = False) -> list[Path]:
-    """Run one fine-tune into the new folder `output`; return its checkpoints, each with its contract."""
-    info = recipe.admit_dataset(dataset, config["data"])
-    if json.loads((base / "config.json").read_text())["type"] != name:
-        raise ValueError(f"{base} is not a {name} checkpoint")
+def finetune(name: str, dataset: Path, info: dict, base: Path, output: Path, config: dict, *,
+             tokenizer: Path | None = None, sample_indices: Path | None = None, instruction_mode: str = "scenario",
+             steps: int | None = None, smoke: bool = False) -> list[Path]:
+    """Run one fine-tune into the new folder `output`; return its checkpoints, each with its contract.
+
+    The caller has checked the inputs (scripts.bench.finetune); `info` is what recipe.admit_dataset returned.
+    """
     steps = recipe.SMOKE_STEPS if smoke and steps is None else steps
     trained_from = local_tokenizer_base(base, tokenizer, output) if name == "pi05" else base
     command = recipe.command(name, dataset, trained_from, output, config, steps, smoke=smoke, tokenizer=tokenizer)

@@ -50,7 +50,8 @@ concrete need.
 - Read the [project map](README.md#结构) and the owning directory's README before editing that layer.
 - Imports: `src`, `data_collection` and `bench` never import `scripts`, `tests` or `webpage`. `src` imports
   neither application library, and `data_collection` and `bench` do not import each other; they meet at the
-  dataset layout, the checkpoint contract file and the policy protocol. `webpage` may call `src`.
+  dataset layout, the checkpoint contract file and the policy protocol. `webpage` may call `src` and
+  the recorder's client (`data_collection.client`).
 - Three layers. Applications are the entries in `scripts/`. The policy layer makes everything that decides
   what the arm does a `Policy` that returns an `Action` (`src/robot/arm.py`): `src/teleop` for the leader arm
   and Quest 3, `src/policy` for a served model, the planner for planned paths. The control layer below it
@@ -66,7 +67,8 @@ concrete need.
 - Importing a module starts no process, thread, device or page. Never modify `sys.path`.
 - One Conda environment, `socialarm`. Create no others. There is no ROS.
 - Third-party source lives in `external/` on the local disk with its origin and revision in
-  `external/sources.json`, unmodified apart from patch files recorded there. Keep licenses intact.
+  `external/sources.json`, unmodified apart from patch files recorded there. An unknown revision is recorded as
+  unknown, never guessed. Keep licenses intact.
 - Give each fact one README, in Chinese where useful. The READMEs describe the present only; what was
   removed is in git history and in no document. A measurement that justifies a limit goes to
   `docs/MEASUREMENTS.md` with its date. No archive folder, no HISTORY, HANDOFF, TODO or notes files.
@@ -134,7 +136,17 @@ concrete need.
 - English for code, comments, configuration, commit messages and page text. Four spaces, double quotes, at
   most 120 columns, unit suffixes (`duration_s`) and `UPPER_CASE` constants. Every script and module opens
   with purpose, inputs, outputs and units. Comments give reasons only.
-- Separate moves from behaviour changes.
+- Commit a pure move of code on its own, before the feature that changes its behaviour.
+
+## Checking claims
+
+For conclusions that would change code, data, a limit or a decision, your own and those of others:
+
+- Challenge the assumption: read the code that runs and look for a counterexample. A document, or a test that
+  does not exercise the claim, is no evidence.
+- Reproduce a finding before fixing it, then run the same check again. Never adjust the check to the result.
+- State what remains unknown (the arm, cameras, training) and what would settle it. A review reports this; it
+  does not authorize editing documents.
 
 ## Tests and delivery
 
@@ -151,8 +163,8 @@ git diff --cached --check                              # before every commit
 
 Do not run the whole test suite or ruff over the whole repository. Review status and diff, stage owned paths
 only, and commit once per feature: all the changes of one large feature go into one commit, not one commit per
-step. Author and committer are the owner of the agent account that made the change, as set
-in the local git configuration.
-The message ends with the tool and model that wrote it, for example
-`Co-Authored-By: Codex (gpt-6.1-terra) <noreply@openai.com>`. Lead a report with the outcome; separate what
-was verified, what is inferred and what is unknown.
+step; only a pure move that precedes it is separate. Author and committer are the owner of the agent account
+that made the change, as set in the local git configuration. The message ends with the tool and
+model that wrote it, for example `Co-Authored-By: Codex (gpt-6.1-terra) <noreply@openai.com>`.
+Lead a report with the outcome; separate what was verified (with the command), what is inferred and what is
+unknown, and name the checks that were not run.

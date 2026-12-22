@@ -7,8 +7,9 @@ attached to the interface, and one status for the page. Reads files only; opens 
 nothing on the bus.
 
 Run as ``python -m src.robot.can_link`` it exits non-zero with the operator message unless that
-interface exists and is up; with ``--exclusive`` also when another program is attached to it. The
-station scripts call it before starting a program that drives the real arm.
+interface exists and is up; with ``--exclusive`` also when another program is attached to it. It is a
+check for the operator; the arm driver (src.robot.agx_arm) takes the writer lock and refuses a shared
+interface itself.
 """
 
 import argparse

@@ -6,8 +6,9 @@
 Input: the model, the `train` split of scripts.data_collection.export, and the base checkpoint of
 `python -m install.weights` (weights/<base>). Output: weights/finetuned/<model>/<MMDD_HHMM>/ (bench/run.py);
 every checkpoint in it can be served by scripts.bench.serve. `--smoke` runs 200 steps and saves weights only,
-to check the pipeline; `--dry-run` prints the schedule and the command and starts nothing. Uses the GPUs of
-`run.gpus`.
+to check the pipeline; `--dry-run` prints the schedule and the command and starts nothing. Both refuse a training
+set without one complete action chunk, a base whose `config.json` is missing or names another model, and sample
+starts of another training set; no weights are read for that. Uses the GPUs of `run.gpus`.
 """
 
 import argparse
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from bench import recipe
 from bench.run import finetune
+from bench.sampling import load_starts
 from src.utils.config import load
 from src.utils.paths import FINETUNED_DIR, WEIGHTS_DIR, record_path
 
@@ -40,8 +42,12 @@ def main() -> None:
     tokenizer = (WEIGHTS_DIR / config["tokenizer"]["directory"]).resolve() if args.model == "pi05" else None
     indices = args.sample_indices.resolve() if args.sample_indices else None
     steps = recipe.SMOKE_STEPS if args.smoke and args.steps is None else args.steps
+    info = recipe.admit_dataset(dataset, config["data"], config[args.model]["action_horizon"])
+    if json.loads((base / "config.json").read_text())["type"] != args.model:
+        raise ValueError(f"{base} is not a {args.model} checkpoint")
+    if indices:
+        load_starts(dataset, indices)
     if args.dry_run:
-        recipe.admit_dataset(dataset, config["data"])
         print(json.dumps(dict(
             schedule=recipe.schedule(config, args.model, steps, smoke=args.smoke),
             instruction_mode=args.instruction_mode, sample_indices=str(indices) if indices else None,
@@ -49,8 +55,9 @@ def main() -> None:
                                    tokenizer=tokenizer)), indent=2))
         return
     output = record_path(FINETUNED_DIR / args.model)
-    checkpoints = finetune(args.model, dataset, base, output, config, tokenizer=tokenizer, sample_indices=indices,
-                           instruction_mode=args.instruction_mode, steps=steps, smoke=args.smoke)
+    checkpoints = finetune(args.model, dataset, info, base, output, config, tokenizer=tokenizer,
+                           sample_indices=indices, instruction_mode=args.instruction_mode, steps=steps,
+                           smoke=args.smoke)
     print(f"Training completed: {output}; checkpoints {[path.parent.name for path in checkpoints]}", flush=True)
 
 

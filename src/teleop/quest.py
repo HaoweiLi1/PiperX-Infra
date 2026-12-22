@@ -407,8 +407,12 @@ class QuestPolicy:
         left, right, head_quaternion, age = self.vr.latest()
         if age > self.timeout_s:
             left = right = head_quaternion = None  # Stale headset data holds the arm.
+        command = np.asarray(state["command_rad"])
+        if self.teleop.homing and state["hold"] is not None:
+            # A home target that kept advancing while the servo held was chased at 140 deg/s after a 1 s hold.
+            self.teleop.joint_target = command
         step = self.teleop.step(
-            np.asarray(state["command_rad"]), state["command_gripper_m"], np.asarray(state["measured_rad"]),
+            command, state["command_gripper_m"], np.asarray(state["measured_rad"]),
             left, right, head_quaternion, elapsed,
         )
         previous, self.step = self.step, step

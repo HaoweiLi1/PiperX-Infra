@@ -1,9 +1,11 @@
-"""Export a recorded dataset to a training set for the bench (data_collection/export.py).
+r"""Export a recorded dataset to a training set for the bench (data_collection/export.py).
 
-    python -m scripts.data_collection.export datasets/original/real datasets/refined/<name> --test-episodes 3 7
+    python -m scripts.data_collection.export datasets/original/real datasets/refined/<name> \
+        --action-source servo_command --test-episodes 3 7
 
-Input: a recorded LeRobot dataset and the recorded episodes to hold out. Output: the new folder `output` with
-`train/`, `test/` (when episodes are held out) and `manifest.json`, at `export_fps` of config/recording.yaml.
+Input: a recorded LeRobot dataset, what its `action` holds and the recorded episodes to hold out. Output: the new
+folder `output` with `train/`, `test/` (when episodes are held out) and `manifest.json`, at `export_fps` of
+config/recording.yaml.
 """
 
 import argparse
@@ -27,7 +29,7 @@ def main() -> None:
     parser.add_argument("--test-episodes", type=int, nargs="+", default=[],
                         help="exported episodes held out as the test split (default: none)")
     parser.add_argument("--fps", type=int, default=load("recording")["export_fps"])
-    parser.add_argument("--action-source", choices=ACTION_SOURCES, default="servo_command",
+    parser.add_argument("--action-source", choices=ACTION_SOURCES, required=True,
                         help="whether action is the applied servo command or the requested policy target")
     args = parser.parse_args()
     output = args.output.resolve()

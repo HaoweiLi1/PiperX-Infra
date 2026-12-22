@@ -716,19 +716,20 @@ def test_export_strides_a_recording_to_the_training_rate_and_keeps_each_episode_
     recording.finalize()
 
     with pytest.raises(ValueError, match="does not divide"):
-        export(tmp_path / "real", tmp_path / "bad", 20)
+        export(tmp_path / "real", tmp_path / "bad", 20, action_source="servo_command")
     with pytest.raises(ValueError, match="not among the exported"):
-        export(tmp_path / "real", tmp_path / "bad", 10, test_episodes=[1], episodes=[0, 2])
+        export(tmp_path / "real", tmp_path / "bad", 10, test_episodes=[1], episodes=[0, 2],
+               action_source="servo_command")
     meta = tmp_path / "real/meta/info.json"
     original = meta.read_text()
     info = json.loads(original)
     info["features"]["action"]["names"].reverse()
     meta.write_text(json.dumps(info))
     with pytest.raises(ValueError, match="in this order"):
-        export(tmp_path / "real", tmp_path / "bad", 10)
+        export(tmp_path / "real", tmp_path / "bad", 10, action_source="servo_command")
     assert not (tmp_path / "bad").exists()
     meta.write_text(original)
-    manifest = export(tmp_path / "real", tmp_path / "set", 10, test_episodes=[1])
+    manifest = export(tmp_path / "real", tmp_path / "set", 10, test_episodes=[1], action_source="servo_command")
     assert manifest == json.loads((tmp_path / "set/manifest.json").read_text())
     assert manifest["schema"] == TRAINING_SCHEMA and manifest["source"] == str(tmp_path / "real")
     assert (manifest["source_fps"], manifest["fps"], manifest["stride"]) == (30, 10, 3)
@@ -748,6 +749,84 @@ def test_export_strides_a_recording_to_the_training_rate_and_keeps_each_episode_
     assert train[3]["task"] == "wave back" and test[0]["task"] == "wait"
     picture = test[0]["observation.images.wrist"]
     assert picture.shape == (3, 48, 64) and abs(float(picture.mean()) * 255 - 100) < 4
+
+
+BAD_ROWS = {"NaN action": dict(action=np.array([0.1] * 6 + [np.nan], np.float32)),
+            "infinite state": {"observation.state": np.array([np.inf] + [0.1] * 6, np.float32)},
+            "second task": dict(task="wait")}
+
+
+def episode_with(shapes: dict, ticks: int, bad: dict, bad_tick: int = 1) -> list[dict]:
+    """Return an episode of the task "wave" whose row `bad_tick` holds the values of `bad`."""
+    row = {**{f"observation.images.{view}": np.full((*shape, 3), 80, np.uint8) for view, shape in shapes.items()},
+           "observation.state": np.full(7, 0.1, np.float32), "action": np.full(7, 0.2, np.float32), "task": "wave"}
+    return [dict(row, **(bad if tick == bad_tick else {})) for tick in range(ticks)]
+
+
+@pytest.mark.parametrize("fault", BAD_ROWS)
+def test_export_refuses_a_bad_source_row_even_on_a_skipped_tick(tmp_path, fault):
+    """One NaN command made a training set's mean NaN, and a changed label left a manifest naming only the last.
+    A recording of another program is refused before anything is written; its other episodes stay exportable."""
+    from data_collection.export import export
+    from lerobot.datasets import LeRobotDataset
+    from src.utils.dataset import features
+
+    shapes = {"fixed": (48, 64), "alternate": (48, 64), "wrist": (48, 64)}
+    source = tmp_path / "external"
+    recording = LeRobotDataset.create("external", 30, features(shapes), root=source, robot_type="piper_x")
+    for bad in ({}, BAD_ROWS[fault]):
+        for frame in episode_with(shapes, 6, bad):  # A stride of 3 skips the bad tick 1.
+            recording.add_frame(frame)
+        recording.save_episode()
+    recording.finalize()
+    before = {path: path.read_bytes() for path in source.rglob("*") if path.is_file()}
+
+    problem = "More than one task" if fault == "second task" else "Non-finite state or action"
+    with pytest.raises(ValueError, match=f"{problem} in episode 1 of"):
+        export(source, tmp_path / "set", 10, action_source="policy_target")
+    assert not (tmp_path / "set").exists()
+    manifest = export(source, tmp_path / "set", 10, episodes=[0], action_source="policy_target")
+    assert [row["task"] for row in manifest["splits"]["train"]] == ["wave"]
+    assert {path: path.read_bytes() for path in source.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize("fault", BAD_ROWS)
+def test_simulation_with_a_bad_row_is_not_saved_and_leaves_a_closed_dataset(tmp_path, fault):
+    """The bad episode is refused with its temporary pictures removed; the episode before it stays readable."""
+    from data_collection.recorder import write_simulation
+    from lerobot.datasets import LeRobotDataset
+    from src.utils.dataset import view_shapes
+
+    shapes = {view: size for view, (_, size) in view_shapes().items()}
+    problem = "More than one task" if fault == "second task" else "Non-finite state or action"
+    with pytest.raises(ValueError, match=f"{problem} in episode 1 of"):
+        write_simulation([episode_with(shapes, 3, {}), episode_with(shapes, 3, BAD_ROWS[fault])], 20, tmp_path)
+    dataset = LeRobotDataset("simulated", root=tmp_path / "simulated", video_backend="pyav")
+    assert dataset.num_episodes == 1 and len(dataset.hf_dataset) == 3 and dataset[2]["task"] == "wave"
+    assert not list(tmp_path.rglob("*.png"))
+
+
+def test_export_requires_the_action_source_on_the_command_line_and_in_python(tmp_path, monkeypatch, capsys):
+    """Recorded policy targets exported without a declaration were labelled as servo commands."""
+    from data_collection.export import export
+    from data_collection.recorder import write_simulation
+    from scripts.data_collection import export as command
+    from src.utils.dataset import ACTION_SOURCES, view_shapes
+
+    shapes = {view: size for view, (_, size) in view_shapes().items()}
+    source = write_simulation([episode_with(shapes, 2, {})], 20, tmp_path)
+    with pytest.raises(TypeError, match="action_source"):
+        export(source, tmp_path / "undeclared", 10)
+    monkeypatch.setattr(command, "REFINED_DIR", tmp_path)
+    arguments = ["export", str(source), str(tmp_path / "undeclared")]
+    monkeypatch.setattr("sys.argv", arguments)
+    with pytest.raises(SystemExit):
+        command.main()
+    assert "--action-source" in capsys.readouterr().err and not (tmp_path / "undeclared").exists()
+    for declared in ACTION_SOURCES:
+        monkeypatch.setattr("sys.argv", [*arguments[:2], str(tmp_path / declared), "--action-source", declared])
+        command.main()
+        assert json.loads((tmp_path / declared / "manifest.json").read_text())["action_source"] == declared
 
 
 def test_restart_refuses_an_episode_interrupted_before_finalize(tmp_path, monkeypatch):

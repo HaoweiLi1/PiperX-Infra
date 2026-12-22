@@ -5,13 +5,12 @@ the retained absolute frame indices and the digest of the split's export manifes
 time before it are retained; only the remaining stationary runs are thinned (config/bench.yaml data.sampling).
 """
 
-import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 
-from bench.recipe import admit_dataset
+from bench.recipe import admit_dataset, split_digest
 from src.utils.config import load
 
 
@@ -46,14 +45,6 @@ def selected_starts(states: np.ndarray, episodes: np.ndarray, fps: float, option
     return np.flatnonzero(keep), report
 
 
-def split_digest(dataset: Path) -> str:
-    """Return the digest that names one exported split: its export manifest (the recorded episodes it came from)
-    and its metadata."""
-    digest = hashlib.sha256((dataset.parent / "manifest.json").read_bytes())
-    digest.update((dataset / "meta/info.json").read_bytes())
-    return digest.hexdigest()
-
-
 def build(dataset: Path, output: Path, options: dict) -> dict:
     """Write one index file for a training set and return its motion and sampling counts."""
     import pyarrow.parquet as pq
@@ -77,13 +68,19 @@ def build(dataset: Path, output: Path, options: dict) -> dict:
     return report
 
 
-def install_sampler(trainer, dataset: Path, index_path: Path) -> None:
-    """Make LeRobot's seeded, resumable sampler draw only the saved start indices."""
+def load_starts(dataset: Path, index_path: Path) -> np.ndarray:
+    """Return the saved start indices; ValueError when they were selected from another training set."""
     with np.load(index_path, allow_pickle=False) as saved:
         indices = saved["indices"]
         digest = str(saved["split_sha256"])
     if digest != split_digest(dataset):
         raise ValueError("Sample indices belong to a different training dataset")
+    return indices
+
+
+def install_sampler(trainer, dataset: Path, index_path: Path) -> None:
+    """Make LeRobot's seeded, resumable sampler draw only the saved start indices."""
+    indices = load_starts(dataset, index_path)
     parent = trainer.EpisodeAwareSampler
 
     class SelectedStartSampler(parent):
