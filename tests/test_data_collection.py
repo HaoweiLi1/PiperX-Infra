@@ -7,6 +7,7 @@ Covers data_collection and src/camera with synthetic pictures, feedback and cach
 
 import copy
 import functools
+import gc
 import json
 import threading
 import time
@@ -497,8 +498,20 @@ def recorded_views(now_s=time.monotonic):
             for index, (view, camera) in enumerate(views.items())}
 
 
-def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_path, monkeypatch):
-    """Two episodes of one start and stop each become one LeRobot dataset that loads with its own reader."""
+@pytest.fixture(params=[True, False], ids=["gc on", "gc off"])
+def automatic_gc(request):
+    """Set automatic garbage collection as a caller may have it; the recorder must leave it so."""
+    before = gc.isenabled()
+    (gc.enable if request.param else gc.disable)()
+    yield request.param
+    (gc.enable if before else gc.disable)()
+
+
+def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_path, monkeypatch, automatic_gc):
+    """Two episodes of one start and stop each become one LeRobot dataset that loads with its own reader.
+
+    No automatic collection may run while samples are taken: one stopped the process for about 90 ms, which
+    refused a start or discarded the episode. It is back as it was before the save."""
     from data_collection.recorder import Recorder
     from src.robot.telemetry import read_state
     from src.robot.telemetry import ServoTelemetry
@@ -507,10 +520,15 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
     telemetry = ServoTelemetry(tmp_path / "servo.json", 200, simulation=True)
     monkeypatch.setitem(load("robot")["servo"], "telemetry_path", str(telemetry.path))
     rows = 0
+    sampling, saving = [], []  # Whether automatic collection was on at each sample and at each save.
+    save_episode = LeRobotDataset.save_episode
+    monkeypatch.setattr(LeRobotDataset, "save_episode",
+                        lambda dataset: saving.append(gc.isenabled()) or save_episode(dataset))
 
     def read_robot():
         """Publish a new servo row, whose command grows with every tick, and read it back."""
         nonlocal rows
+        sampling.append(gc.isenabled())
         row = servo_row()
         row["command_rad"] = [0.2 + 0.001 * rows] * 6
         rows += 1
@@ -531,6 +549,7 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
             time.sleep(0.05)
     recorder.close()
     assert path == tmp_path / "data" / settings["datasets"]["simulated"] and recorder.status()["error"] is None
+    assert sampling and not any(sampling) and saving == [automatic_gc] * 2 and gc.isenabled() == automatic_gc
 
     dataset = LeRobotDataset("simulated", root=path)
     assert dataset.meta.robot_type == "piper_x_simulated" and dataset.fps == 10 and dataset.num_episodes == 2
@@ -548,6 +567,7 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
     np.testing.assert_allclose(first["observation.state"], [0.1] * 6 + [0.02], atol=1e-6)
     np.testing.assert_allclose(first["action"][6], 0.01, atol=1e-6)
     assert last["action"][0] > first["action"][0] >= 0.2  # The command of each frame's own tick.
+    np.testing.assert_allclose(first["action"][0], 0.201, atol=1e-6)  # Sampled after the dataset was opened.
     # Each view keeps its own picture (constant shades 50, 100, 150 of 255) through the video codec.
     for index, view in enumerate(settings["images"]):
         picture = first[f"observation.images.{view}"]
@@ -651,7 +671,7 @@ def test_recorder_ends_after_a_failed_save_and_a_restart_appends_without_repeati
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 @pytest.mark.parametrize("fault", ["control process", "camera cache"])
-def test_recorder_discards_an_episode_of_two_control_processes_or_of_a_failed_thread(tmp_path, fault):
+def test_recorder_discards_an_episode_of_two_control_processes_or_of_a_failed_thread(tmp_path, fault, automatic_gc):
     """Rows of another control process than the episode started with, and an error that ends the recording
     thread, discard the episode instead of saving the frames before them."""
     from data_collection.recorder import Recorder
@@ -670,18 +690,19 @@ def test_recorder_discards_an_episode_of_two_control_processes_or_of_a_failed_th
                         dict(load("recording"), fps=20))
     path = recorder.begin("wave")
     time.sleep(0.2)
-    assert recorder.status()["frames"] > 0
+    assert recorder.status()["frames"] > 0 and not gc.isenabled()
     state.update(stream="b") if fault == "control process" else state.update(broken=True)
     time.sleep(0.2)
     status = recorder.status()
     assert status["state"] == "idle" and status["frames"] == 0
     assert ("Another control process" if fault == "control process" else "no coherent shared frame") in status["error"]
     assert recorder.finish() and not recorder.thread.is_alive() and not recorder.finish()
+    assert gc.isenabled() == automatic_gc
     recorder.close()
     assert LeRobotDataset.resume("simulated", root=path).meta.total_episodes == 0
 
 
-def test_recorder_never_reuses_the_previous_feedback_after_a_read_failure(tmp_path):
+def test_recorder_never_reuses_the_previous_feedback_after_a_read_failure(tmp_path, automatic_gc):
     """The second read failed during opening, while the preflight sample was still fresh."""
     from data_collection.recorder import Recorder
     from src.camera.cameras import StaleObservation
@@ -690,6 +711,7 @@ def test_recorder_never_reuses_the_previous_feedback_after_a_read_failure(tmp_pa
     recorder = Recorder(recorded_views(), lambda: next(rows), tmp_path)
     with pytest.raises(StaleObservation, match="broken telemetry"):
         recorder.begin("wave")
+    assert gc.isenabled() == automatic_gc
     recorder.close()
     assert recorder.status()["state"] == "idle" and recorder.status()["frames"] == 0
 
@@ -858,6 +880,98 @@ def test_restart_refuses_an_episode_interrupted_before_finalize(tmp_path, monkey
     with pytest.raises(ValueError, match="Incomplete recording"):
         restarted.begin("wave")
     assert restarted.dataset is None
+
+
+def test_restart_refuses_pictures_of_a_killed_recording_and_leaves_them(tmp_path):
+    """The pictures of a killed episode carry the next episode's index. Observed: a new episode of 16 rows was
+    encoded with them into a video of 366 frames."""
+    import shutil
+    from data_collection.recorder import Recorder
+
+    settings = dict(load("recording"), fps=10)
+    recorder = Recorder(recorded_views(), simulated_row, tmp_path / "work", settings)
+    path = recorder.begin("wave")
+    time.sleep(0.35)
+    killed = tmp_path / "killed"
+    shutil.copytree(path, killed / path.name)  # The disk as a SIGKILL leaves it.
+    recorder.finish()
+    recorder.close()
+    before = {file: file.read_bytes() for file in killed.rglob("*") if file.is_file()}
+    assert any(file.suffix == ".png" for file in before)
+    restarted = Recorder(recorded_views(), simulated_row, killed, settings)
+    try:
+        with pytest.raises(ValueError, match="interrupted episode"):
+            restarted.begin("wave")
+    finally:
+        restarted.close()
+    assert {file: file.read_bytes() for file in killed.rglob("*") if file.is_file()} == before
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("fault", [None, OSError("disk full"), KeyboardInterrupt()],
+                         ids=["saved", "disk full", "encoder interrupted"])
+def test_recorder_service_stop_saves_beside_an_idle_client_and_fails_with_the_save(tmp_path, monkeypatch, fault):
+    """A client that sends nothing cannot hold the stop, no start follows the last save, and a lost episode ends
+    the service with an error. An encoder that gets SIGINT raises KeyboardInterrupt in the saving thread."""
+    import socket
+    from data_collection.client import request_json
+    from data_collection.recorder import Recorder
+    from lerobot.datasets import LeRobotDataset
+    from lerobot.datasets.dataset_writer import DatasetWriter
+    from scripts.data_collection import recorder as service
+
+    interrupt, servers, recorders, outcome = threading.Event(), [], [], []
+
+    class Server(service.ThreadingHTTPServer):
+        """The service's server; the event stands for the unit's SIGINT, which ends serve_forever."""
+        def __init__(self, *args):
+            super().__init__(*args)
+            servers.append(self)
+
+        def service_actions(self):
+            if interrupt.is_set():
+                raise KeyboardInterrupt
+
+    def make_recorder(*args):
+        recorders.append(Recorder(recorded_views(), simulated_row, tmp_path, dict(load("recording"), fps=10)))
+        return recorders[0]
+
+    def run():
+        try:
+            service.main()
+            outcome.append(None)
+        except SystemExit as error:
+            outcome.append(error.code)
+
+    def fail(*args, **kwargs):
+        raise fault
+
+    monkeypatch.setitem(load("ports"), "recorder", 0)
+    monkeypatch.setattr(service, "ThreadingHTTPServer", Server)
+    monkeypatch.setattr(service, "Recorder", make_recorder)
+    if fault is not None:
+        monkeypatch.setattr(DatasetWriter, "_save_episode_video", fail)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline_s = time.monotonic() + 10
+    while not servers:
+        assert thread.is_alive() and time.monotonic() < deadline_s, "the service did not open its port"
+        time.sleep(0.01)
+    port = servers[0].server_address[1]
+    with socket.create_connection(("127.0.0.1", port)):
+        assert request_json(f"http://127.0.0.1:{port}/start", dict(label="wave"), timeout=20)["ok"]
+        time.sleep(0.25)
+        interrupt.set()
+        thread.join(15)
+        assert not thread.is_alive()
+    with pytest.raises(ValueError, match="stopping"):
+        recorders[0].begin("wave")
+    if fault is None:
+        assert outcome == [None] and LeRobotDataset("simulated", root=tmp_path / "simulated").num_episodes == 1
+    else:
+        reason, exit_reason = (("disk full", "(OSError: disk full)") if isinstance(fault, OSError) else
+                               ("KeyboardInterrupt", "(KeyboardInterrupt)"))
+        assert recorders[0].status()["error"] == f"Episode not saved: {reason}" and exit_reason in outcome[0]
 
 
 @pytest.mark.parametrize("failure", [TypeError, ValueError])

@@ -7,7 +7,7 @@
 #   scripts/station.sh start page                 station page on port 5001: camera views, calibration,
 #                                                 recording and arm status
 #   scripts/station.sh stop [cameras|recorder|page] | status
-# Each component also starts alone.
+# Each component also starts alone. Stopping the recorder waits until the save of an open episode ends or fails.
 # The arm is not a station service: the program that moves it (collection, a served model) drives it itself.
 # Units run from this checkout in Conda `socialarm` and are named socialarm-*.
 set -euo pipefail
@@ -36,8 +36,13 @@ run_unit() {
   fi
   local env=(--setenv=UNIT_CONDA_PREFIX="$SOCIALARM_PREFIX" --setenv=CONDA_EXE="$CONDA_EXE"
              --setenv=MUJOCO_GL=egl)
+  local stop=(--property=TimeoutStopSec=8)
+  if [[ "$unit" == socialarm-recorder ]]; then
+    # SIGINT to the main process only, as the video encoders die of it. No limit: a 50 s episode took 11 s to save.
+    stop=(--property=TimeoutStopSec=infinity --property=KillMode=mixed)
+  fi
   systemd-run --user --unit="$unit" --collect --property=Restart=on-failure --property=RestartSec=3 \
-    --property=TimeoutStopSec=8 --property=KillSignal=SIGINT --working-directory="$ROOT" "${env[@]}" \
+    "${stop[@]}" --property=KillSignal=SIGINT --working-directory="$ROOT" "${env[@]}" \
     /bin/bash -c 'eval "$("$CONDA_EXE" shell.bash activate "$UNIT_CONDA_PREFIX")" && exec python3 -m "$@"' \
     socialarm "$@"
 }
@@ -100,7 +105,10 @@ case "$ACTION" in
     ;;
   stop)
     case "${2:-all}" in
-      all) stop_units "${UNITS[@]}" ;;
+      all)
+        stop_units "${RECORDER_UNITS[@]}"  # First: an open episode needs the cameras until its last frame.
+        stop_units "${CAMERA_UNITS[@]}" "${PAGE_UNITS[@]}"
+        ;;
       cameras) stop_units "${CAMERA_UNITS[@]}" ;;
       recorder) stop_units "${RECORDER_UNITS[@]}" ;;
       page) stop_units "${PAGE_UNITS[@]}" ;;

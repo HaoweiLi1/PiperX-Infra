@@ -35,7 +35,10 @@ def handle(recorder: Recorder, method: str, path: str, payload: dict) -> dict:
 
 
 def main():
-    """Serve the recording routes until SIGINT, then save an open episode and close the dataset."""
+    """Serve the recording routes until SIGINT, then save an open episode and close the dataset.
+
+    After a failed save the process exits with status 1 and the reason on stderr.
+    """
     recorder = Recorder(cache_readers(), read_state, ORIGINAL_DIR)
 
     class Handler(BaseHTTPRequestHandler):
@@ -66,16 +69,18 @@ def main():
             """Keep per-request lines out of the service log."""
             pass
 
-    # Station units stop with SIGINT, which ends serve_forever through KeyboardInterrupt.
+    # Station units stop with SIGINT, which ends serve_forever through KeyboardInterrupt. Request threads are
+    # daemons: a client that sends nothing must not hold the stop. recorder.close() orders it with the starts.
     server = ThreadingHTTPServer(("127.0.0.1", load("ports")["recorder"]), Handler)
     try:
         with server:
-            server.daemon_threads = False  # Drain active start/stop requests before closing the writer.
             server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         recorder.close()
+    if recorder.failed is not None:
+        raise SystemExit(recorder.failed)
 
 
 if __name__ == "__main__":

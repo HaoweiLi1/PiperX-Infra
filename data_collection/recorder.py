@@ -4,9 +4,11 @@ Inputs are RGB readers with monotonic timestamps and fresh servo telemetry. Each
 radians and jaw metres with the command sent on that tick. Save and close each episode before the next one.
 """
 
+import gc
 import json
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from pathlib import Path
 
@@ -99,6 +101,7 @@ class Recorder:
         self.episodes: int | None = None  # Episodes of the dataset last opened.
         self.checked: set[Path] = set()  # Only this recorder appends during its lifetime.
         self.failed: str | None = None  # Why no further episode is recorded: a save failed.
+        self.closed = False  # Set by close(); no episode starts after it.
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None  # Records the open episode.
         self.task: str | None = None
@@ -152,6 +155,11 @@ class Recorder:
                 raise ValueError(f"{path} was recorded with another arm or view size")
             if path not in self.checked:
                 check_recording(path, info)
+                # A saved or discarded episode leaves no pictures. Observed: LeRobot encoded those of a killed
+                # recorder into the next episode's videos, or deleted them when that episode was discarded.
+                if any((path / "images").rglob("*.png")):
+                    raise ValueError(f"Pictures of an interrupted episode are left in {path / 'images'}; "
+                                     "move that folder out of the dataset before recording again")
                 self.checked.add(path)
             dataset = LeRobotDataset.resume(name, root=path, video_backend="pyav",
                                             image_writer_threads=WRITER_THREADS_PER_VIEW * len(self.shapes))
@@ -163,26 +171,40 @@ class Recorder:
     def begin(self, task: str) -> Path:
         """Open an episode labelled `task`; every view and the arm must be fresh. Return the dataset's path."""
         with self.lock:
+            if self.closed:
+                raise ValueError("The recorder is stopping")
             if self.status()["state"] != "idle":
                 raise ValueError("A recording is open or being saved")
             if self.failed is not None:
                 raise ValueError(self.failed)
-            row = self._row()
-            stream = row["command"]["stream_id"]
-            self._frame(row, stream)  # Refuse before a dataset is opened.
-            dataset = self._open(row["simulation"])
-            # Opening the dataset takes time. Start the frame clock with a fresh sample.
-            first = self._frame(self._row(), stream)
-            self.task, self.frames, self.last_error = task, 0, None
-            self.last_path = str(dataset.root)
-            self.stop.clear()
-            self.thread = threading.Thread(target=self._record, args=(dataset, first, stream),
-                                           name="episode-recorder")
-            self.thread.start()
+            # Observed: an automatic full garbage collection stops every thread for 74 to 105 ms, which refused a
+            # start or discarded the episode. None runs while samples are taken; _record ends the pause.
+            collecting = gc.isenabled()
+            gc.disable()
+            try:
+                row = self._row()
+                stream = row["command"]["stream_id"]
+                self._frame(row, stream)  # Refuse before a dataset is opened.
+                dataset = self._open(row["simulation"])
+                # Opening the dataset takes time. Start the frame clock with a fresh sample.
+                first = self._frame(self._row(), stream)
+                self.task, self.frames, self.last_error = task, 0, None
+                self.last_path = str(dataset.root)
+                self.stop.clear()
+                self.thread = threading.Thread(target=self._record, args=(dataset, first, stream, collecting),
+                                               name="episode-recorder")
+                self.thread.start()
+            except BaseException:
+                if collecting:
+                    gc.enable()
+                raise
             return Path(dataset.root)
 
-    def _record(self, dataset, frame: dict, stream: str) -> None:
-        """Add one frame per tick until asked to stop; stale data, a late tick or any error discards the episode."""
+    def _record(self, dataset, frame: dict, stream: str, collecting: bool) -> None:
+        """Add one frame per tick until asked to stop; stale data, a late tick or any error discards the episode.
+
+        `collecting` tells whether to turn automatic garbage collection on again once no more samples are taken.
+        """
         start_s = time.monotonic()
         try:
             while True:
@@ -203,17 +225,20 @@ class Recorder:
             if not isinstance(error, StaleObservation):
                 raise
             return
+        finally:
+            if collecting:
+                gc.enable()
 
         try:
             dataset.save_episode()
             dataset.finalize()
             self.episodes = dataset.num_episodes
             self.dataset = None
-        except Exception as error:
+        except (Exception, KeyboardInterrupt) as error:  # An encoder that got SIGINT raises the latter, without text.
             # LeRobot writes an episode's rows before its videos and its metadata. Observed: after a failure in
             # between, the next episode of the same writer repeated the frame indices.
-            self.last_error = f"Episode not saved: {error}"
-            self.failed = (f"A save into {dataset.root} failed ({type(error).__name__}: {error}); "
+            self.last_error = f"Episode not saved: {str(error) or type(error).__name__}"
+            self.failed = (f"A save into {dataset.root} failed ({traceback.format_exception_only(error)[-1].strip()}); "
                            "restart the recorder before recording again")
             dataset.clear_episode_buffer()
             raise
@@ -227,7 +252,9 @@ class Recorder:
             return True
 
     def close(self) -> None:
-        """Wait for the last save and close any writer left by a discarded episode."""
+        """Refuse further starts, save the open episode and close any writer left by a discarded one."""
+        with self.lock:  # A start in progress opens its episode first and is saved below.
+            self.closed = True
         self.finish()
         if self.thread is not None:
             self.thread.join()
