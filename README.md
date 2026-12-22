@@ -9,7 +9,24 @@
 | 数据采集 | 遥操作时把三路相机和机械臂录成 LeRobot 数据集；把录制导出成训练集 | [`data_collection/`](data_collection/README.md)、`scripts/data_collection/` |
 | bench | 在训练集上微调 π0.5（VLA）和 LaWAM（WAM），把 checkpoint 起成策略服务 | [`bench/`](bench/README.md)、`scripts/bench/` |
 
-现在没有的：任务仿真、评测、API 模型的接入、具体任务。**真机部署暂不执行**，真机入口保留。
+## 现状和路线
+
+目标是 PiPER-X 的数据采集和 VLA 等策略的接入。通用底座看接口本身是否成立，不取决于某个下游项目、某个模型训练过没有，
+也不取决于上没上真机。三个接口各有一项不需要设备的检查，2026-12-22 在本机通过（[命令](#在模拟臂上接入新实现)）：
+
+| 接口 | 成立的标准 | 检查 |
+| --- | --- | --- |
+| 分段策略 | 只提供 `metadata` 和 `infer`，不改 `src/`，就能用渲染的三路画面在模拟臂上闭环 | `rendered_policy` |
+| 数据 | 仿真按自己的帧率写入，导出后帧的对应和动作来源不变，并通过训练集的准入检查 | `simulation_round_trip` |
+| 相机缓存 | 录制和策略从同一份缓存得到相同的观测 | `camera_cache_feeds` |
+
+下面几项用到时再做，互不排队，结果单独报告（[各自能证明什么](#各项检查能证明什么)）：
+
+- **模型**：π0.5 和 LaWAM 有训练命令、`--dry-run` 和服务代码，还没有实际训练和加载过。
+- **真实相机**：采集和录制的代码都有，还没有用真实相机录过。
+- **真机**：入口、限值和防护的代码都有，**暂不部署**，[缺口](src/README.md#没有验证过的)要在真机上测。
+
+不在这里做：具体任务、任务仿真、评测、API 模型的接入。它们属于使用这个底座的项目，通过策略协议或 LeRobot 数据集对接。
 
 ## 三层架构
 
@@ -30,7 +47,7 @@
 ```
 
 - **底层**不知道是谁在控制。限值、防护、Stop、夹爪、遥测都在这里，只有一份，对所有来源相同。
-- **中间层**只做翻译：把一种输入（主臂读数、手柄位姿、模型输出、规划路径）变成 `Action`。新增一种控制方式就是写一个 `Policy`。
+- **中间层**只做翻译：把一种输入（主臂读数、手柄位姿、模型输出、规划路径）变成 `Action`，可以把自己的输出裁到关节限位和夹爪范围内。新增一种控制方式就是写一个 `Policy`。
 - **上层**不直接给机械臂发指令。
 
 三份约定各有名字，名字不带版本号；字段改了就是一次提交，以前的样子在 git 历史里：
@@ -48,7 +65,8 @@
 | 要换或要加 | 写什么 | 在哪里接上 | 别的不用动 |
 | --- | --- | --- | --- |
 | 控制方式（新的遥操设备、规则、模型） | 一个 `Policy` | 自己的程序里 `follow(arm, policy, leave)`；要录数据就在 `scripts/data_collection/collect.py` 加一个会话 | servo、限值、录制 |
-| 模型 | LeRobot 里有的模型：`config/bench.yaml` 加一节，`bench/recipe.py` 加它的训练参数。别的模型：一个按 `socialarm-policy` 应答的策略服务 | `bench/`，客户端只认端口 | `src/policy`、`scripts/bench/run_policy.py` |
+| 分段预测的模型，自己训练和加载 | 一个按 `socialarm-policy` 应答的策略服务，或进程内的 `metadata` 和 `infer` | 服务的端口；进程内的在自己的程序里交给 `ModelPolicy` 和 `follow` | `bench/`、`src/policy`、`scripts/bench/run_policy.py` |
+| 模型，用 bench 微调 | 只加配置不够：`config/bench.yaml` 一节，加上它的训练命令、相对动作处理和 checkpoint 加载；现在只适配了 π0.5 和 LaWAM | `bench/`、`scripts/bench/finetune.py`、`install/weights.py` | `src/policy`、`scripts/bench/run_policy.py` |
 | 机械臂驱动（SDK、总线） | 一个 `Arm` | `src/robot/motion.py` 的 `station_arm` | servo、规划、policy |
 | 机械臂型号 | URDF、`config/robot.yaml`、标定 | `src/robot/model.py` 的 URDF、标定、碰撞和渲染；主臂反馈的 CAN 帧在 `dual_feedback.py` | servo、policy；代码按六个关节加一个夹爪写 |
 | 录制的视角 | 不写代码 | `config/recording.yaml` 的 `images`；相机在 `config/camera.yaml`；bench 里视角的角色在 `config/bench.yaml` 的 `data` | 采集、录制 |
@@ -112,8 +130,7 @@ quest3 没有 Resume，要退出采集程序再启动，停住的原因以 `ARM 
 | `weights/` | 指向 `~/hdd1/SocialArm/weights` 的链接，不入库：基座权重、下载缓存、`finetuned/` 是微调结果 |
 | `logs/` | 运行输出和运行时状态，不入库：`runtime/`（相机的独占锁）、`calibration/<相机>/<时间>/`（标定会话）、`arm_check/<时间>/`（上机测量） |
 
-- `src`、`data_collection`、`bench` 不引用 `scripts`、`tests`、`webpage`；`data_collection` 和 `bench` 互不引用，也不被 `src` 引用。
-- 路径只从 `src.utils.paths` 取，配置只用 `src.utils.config.load` 读。
+- 引用方向、路径和配置的规则见 [AGENTS.md](AGENTS.md#structure)。
 - 数据盘没挂时，需要数据或权重的程序直接报路径不存在。
 
 ## 在模拟臂上接入新实现
@@ -174,15 +191,7 @@ python -m pytest tests/test_data_collection.py -k 'simulation_round_trip or came
 
 端口登记在 `config/ports.yaml`。
 
-检查：修改时只跑相关的关键词，提交前跑所改部分的那个文件，并对改动的文件跑 ruff。
-
-```bash
-python -m pytest tests/test_bench.py -k "schedule"     # 修改时
-python -m pytest tests/test_bench.py                   # 提交前，所改部分的文件
-python -m ruff check <改动的文件>
-```
-
-环境有疑问时跑只读的 `python -m install.check_environment`（[查什么、不查什么](install/README.md)）。
+修改代码时跑哪些检查见 [AGENTS.md](AGENTS.md#tests-and-delivery)。环境有疑问时跑只读的 `python -m install.check_environment`（[查什么、不查什么](install/README.md)）。
 `python -m install.sources` 会克隆源码、打补丁，只在安装时用。
 
 ### 各项检查能证明什么
@@ -196,7 +205,7 @@ python -m ruff check <改动的文件>
 | [接入示例](#在模拟臂上接入新实现)的 `simulation_round_trip`、`camera_cache_feeds` | 环境 | 合成数据写入、导出、读回一致；录制和策略从缓存取到相同的观测 | 真实相机的画面和时序 |
 | `export`、`sample`、`finetune --dry-run` | 一份录制或仿真数据，基座的 `config.json` | 输入符合格式，声明的动作来源原样保留，训练命令能生成 | 动作来源声明得对不对，训练能跑 |
 
-下面几项用现在的代码还没有做过，动手前先按 [AGENTS.md](AGENTS.md#scope-and-authorization) 征得同意，列在这里不等于已经可以部署：
+下面几项用现在的代码还没有做过，按需要做，不是底座的验收条件。动手前先按 [AGENTS.md](AGENTS.md#scope-and-authorization) 征得同意，列在这里不等于已经可以部署：
 
 | 检查 | 依赖 | 能证明 | 不能证明 |
 | --- | --- | --- | --- |

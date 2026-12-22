@@ -120,6 +120,100 @@ def test_select_action_inference_returns_one_action_of_the_policys_own_queue():
     assert response["actions"].shape == (1, 7)
 
 
+@pytest.mark.parametrize("name", ["pi05", "lawam"])
+def test_a_served_chunk_starts_one_period_after_the_command_paired_with_the_observation(tmp_path, monkeypatch, name):
+    """Label 0 of a same-tick servo command was played one period late. Only that source is aligned, and once."""
+    import torch
+    from lerobot.policies.lawam.configuration_lawam import LaWAMConfig
+    from lerobot.policies.pi05.configuration_pi05 import PI05Config
+    from lerobot.processor import AbsoluteActionsProcessorStep, DeviceProcessorStep, RelativeActionsProcessorStep
+    from lerobot.processor.factory import make_policy_processor_pipelines
+
+    from bench.server import load_policy
+    from src.policy.model import ModelPolicy
+    from src.utils.config import load
+    from src.utils.dataset import ACTION_CONTRACT, VALUE_NAMES
+    from src.utils.paths import POLICY_CONTRACT
+
+    recipe = load("bench")[name]
+    trained, horizon = recipe["executed_actions"], recipe["action_horizon"]
+
+    class Network:
+        """Predict label i as 0.01 i: a joint offset in radians and an absolute jaw opening in metres."""
+
+        def __init__(self, config):
+            self.config, self.queue = config, []
+
+        @classmethod
+        def from_pretrained(cls, source, config):
+            return cls(config)
+
+        def eval(self):
+            pass
+
+        def count_queued_actions(self):
+            return len(self.queue)
+
+        def predict_action_chunk(self, batch):
+            steps = self.config.action_horizon if name == "lawam" else self.config.chunk_size
+            return 0.01 * torch.arange(steps)[None, :, None].expand(1, steps, 7)
+
+        def select_action(self, batch):
+            self.queue = self.queue or list(self.predict_action_chunk(batch)[0, :self.config.n_action_steps])
+            return self.queue.pop(0)[None]
+
+    monkeypatch.setattr("lerobot.policies.factory.get_policy_class", lambda policy_type: Network)
+    relative = RelativeActionsProcessorStep(enabled=True, exclude_joints=["gripper"], action_names=VALUE_NAMES)
+    for pipeline in make_policy_processor_pipelines(
+            [relative, DeviceProcessorStep(device="cpu")],
+            [AbsoluteActionsProcessorStep(enabled=True, relative_step=relative)]):
+        pipeline.save_pretrained(tmp_path)
+
+    def serve(declared, steps=trained, length=horizon, **options):
+        """Load a checkpoint of this declaration, trained steps and horizon as the server does."""
+        size = dict(action_horizon=length) if name == "lawam" else dict(chunk_size=length)
+        (LaWAMConfig if name == "lawam" else PI05Config)(device="cpu", n_action_steps=steps, **size).save_pretrained(
+            tmp_path)
+        (tmp_path / POLICY_CONTRACT).write_text(json.dumps(dict(
+            action_contract=ACTION_CONTRACT, inference="chunk", fps=10, instruction_mode="scenario", **declared)))
+        return load_policy(str(tmp_path), "cpu", **options)
+
+    state = np.array([0.1, 1.0, -1.0, 1.2, 0.0, 0.0, 0.05], np.float32)
+    limits = np.tile([-3.0, 3.0], (6, 1)), 0.1
+    same_tick = dict(action_source="servo_command")
+    for declared, first in ((same_tick, 1), (dict(action_source="policy_target"), 0), (dict(action_source=None), 0),
+                            ({}, 0)):
+        server, metadata = serve(declared)
+        model = SimpleNamespace(metadata=metadata, infer=lambda request: server.infer(request)["actions"])
+        policy = ModelPolicy(model, lambda row: {"observation.state": state}, "wave", *limits)
+        for observed_s in (5.0, 5.0 + trained / 10):  # Every chunk is aligned alike.
+            action = policy.act(dict(t_s=observed_s), observed_s)
+            labels = np.arange(first, horizon)
+            np.testing.assert_allclose(policy.raw[:, :6], state[:6] + 0.01 * labels[:, None], atol=1e-6)
+            np.testing.assert_allclose(policy.raw[:, 6], 0.01 * labels, atol=1e-6)
+            assert (metadata["chunk_size"], metadata["n_action_steps"]) == (len(policy.raw), trained)
+            assert len(action.joints_rad) == trained and action.start_s == pytest.approx(observed_s + 0.1)
+            assert policy.next_s == pytest.approx(observed_s + trained / 10)
+        # Everything the server delivers can be executed, and nothing more.
+        _, longest = serve(declared, execute_steps=horizon - first)
+        assert longest["n_action_steps"] == longest["chunk_size"] == horizon - first
+        for refused in (0, horizon - first + 1):
+            with pytest.raises(ValueError, match=f"Cannot execute {refused} actions .* {horizon - first} available"):
+                serve(declared, execute_steps=refused)
+
+    # A trained step count or horizon that leaves too few actions is refused at load, not served short or empty.
+    with pytest.raises(ValueError, match=f"Cannot execute {horizon} actions .* {horizon - 1} available"):
+        serve(same_tick, steps=horizon)
+    with pytest.raises(ValueError, match="Cannot execute 1 actions .* 0 available with chunk"):
+        serve(same_tick, steps=1, length=1)
+    # The policy's own queue keeps every label, whatever the source.
+    server, metadata = serve(same_tick, steps=horizon, inference="select_action")
+    assert (metadata["chunk_size"], metadata["n_action_steps"]) == (horizon, horizon)
+    request = {"task": "wave", "observation.state": state}
+    served = [server.infer(request)["actions"] for _ in range(horizon + 1)]
+    np.testing.assert_allclose(np.concatenate(served)[:, 6], 0.01 * (np.arange(horizon + 1) % horizon), atol=1e-6)
+
+
 def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tmp_path):
     """Each chunk becomes one action stamped with its observation, clipped to the limits; an older one is dropped;
     when no new chunk arrives the arm holds."""

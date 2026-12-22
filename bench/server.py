@@ -2,13 +2,13 @@
 
 Request: the observation of `src.policy.model` (`observation.images.<view>` as uint8 RGB, `observation.state`,
 `task`) and an optional nonnegative integer `sampling_seed`. Response: `actions`, the unnormalized
-(horizon, 7) array of absolute joint radians and jaw metres, plus server timing. A `chunk` server returns the
-whole predicted chunk; in `select_action` inference the policy keeps its own action queue, as LeRobot's
-evaluator does, and each request returns one action. The checkpoint's `policy_contract.json` (written by
-bench.run) declares the action contract, the action rate, the views and the instruction mode; a checkpoint
-trained with the neutral instruction is always given that instruction, whatever the request says. A pi0.5
-checkpoint is a LoRA adapter and is loaded onto the base weights it names. Importing this module loads no
-model library.
+(steps, 7) array of absolute joint radians and jaw metres, plus server timing. A `chunk` server returns the
+predicted chunk, without its label 0 when the checkpoint's `action_source` is `servo_command`; in
+`select_action` inference the policy keeps its own action queue, as LeRobot's evaluator does, and each request
+returns one action. The checkpoint's `policy_contract.json` (written by bench.run) declares the action contract
+and source, the action rate, the views and the instruction mode; a checkpoint trained with the neutral
+instruction is always given that instruction, whatever the request says. A pi0.5 checkpoint is a LoRA adapter
+and is loaded onto the base weights it names. Importing this module loads no model library.
 """
 
 from __future__ import annotations
@@ -27,17 +27,19 @@ from src.utils.paths import POLICY_CONTRACT
 class LeRobotPolicy:
     """Map one observation to one LeRobot policy and return unnormalized actions."""
 
-    def __init__(self, policy, preprocessor, postprocessor, inference: str, instruction: str | None = None):
-        """`instruction`, when given, replaces the task text of every request."""
+    def __init__(self, policy, preprocessor, postprocessor, inference: str, instruction: str | None = None,
+                 first_label: int = 0):
+        """`instruction`, when given, replaces the task text of every request; `first_label` is the index of the
+        first predicted action each response returns."""
         self.policy, self.preprocessor, self.postprocessor = policy, preprocessor, postprocessor
-        self.inference, self.instruction = inference, instruction
+        self.inference, self.instruction, self.first_label = inference, instruction, first_label
 
     def reset(self) -> None:
         """Clear the policy's queued actions at an episode boundary."""
         self.policy.reset()
 
     def infer(self, request: dict) -> dict:
-        """Return {"actions": (horizon, 7) float64}; a seed fixes the sampling noise."""
+        """Return {"actions": (steps, 7) float64}, one step in `select_action`; a seed fixes the sampling noise."""
         import torch
 
         inputs = dict(request)
@@ -56,15 +58,16 @@ class LeRobotPolicy:
         predict = self.policy.select_action if self.inference == "select_action" else self.policy.predict_action_chunk
         with torch.inference_mode():
             actions = self.postprocessor(predict(self.preprocessor(batch)))
-        return {"actions": actions.reshape(-1, actions.shape[-1]).float().cpu().numpy().astype(np.float64)}
+        actions = actions.reshape(-1, actions.shape[-1])[self.first_label:]
+        return {"actions": actions.float().cpu().numpy().astype(np.float64)}
 
 
 def load_policy(source: str, device: str, execute_steps: int | None = None,
                 inference: str | None = None) -> tuple[LeRobotPolicy, dict]:
     """Load a fine-tuned LeRobot checkpoint and its contract; return the policy and the server metadata.
 
-    execute_steps replaces the trained number of chunk actions run before the next prediction;
-    inference replaces the contract's inference mode.
+    execute_steps replaces the trained number of actions run before the next prediction, in `select_action` the
+    length of the policy's own queue; inference replaces the contract's inference mode.
     """
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.policies.factory import get_policy_class, make_pre_post_processors
@@ -77,11 +80,18 @@ def load_policy(source: str, device: str, execute_steps: int | None = None,
     if config.type == "pi05":
         # Training may compile; a compilation at the first request takes minutes and outlasts the client.
         config.compile_model = False
-    horizon = config.action_horizon if config.type == "lawam" else config.chunk_size
+    inference = inference or contract["inference"]
+    if inference not in INFERENCE_MODES:
+        raise ValueError(f"Inference mode {inference} must be one of {INFERENCE_MODES}")
+    # The first action of a served chunk is due one period after the observation. Label 0 of a servo command was sent
+    # at the observation itself. A policy target or an undeclared source does not say when its label was due.
+    first_label = int(inference == "chunk" and contract.get("action_source") == "servo_command")
+    horizon = (config.action_horizon if config.type == "lawam" else config.chunk_size) - first_label
     if execute_steps is not None:
-        if not 1 <= execute_steps <= horizon:
-            raise ValueError(f"Execute 1 to {horizon} actions per prediction")
         config.n_action_steps = execute_steps
+    if not 1 <= config.n_action_steps <= horizon:
+        raise ValueError(f"Cannot execute {config.n_action_steps} actions per prediction: {horizon} available with "
+                         f"{inference} inference, at least 1 required")
     policy_class = get_policy_class(config.type)
     if config.use_peft:
         from peft import PeftConfig, PeftModel
@@ -96,11 +106,8 @@ def load_policy(source: str, device: str, execute_steps: int | None = None,
         config, pretrained_path=source, preprocessor_overrides={"device_processor": {"device": device}})
     # Offsets of a queued chunk stay relative to the joints observed when that chunk was predicted.
     bind_relative_anchor(policy, preprocessor)
-    inference = inference or contract["inference"]
-    if inference not in INFERENCE_MODES:
-        raise ValueError(f"Inference mode {inference} must be one of {INFERENCE_MODES}")
     instruction = contract["neutral_instruction"] if contract["instruction_mode"] == "neutral" else None
-    return LeRobotPolicy(policy, preprocessor, postprocessor, inference, instruction), {
+    return LeRobotPolicy(policy, preprocessor, postprocessor, inference, instruction, first_label), {
         **contract,
         "protocol": PROTOCOL,
         "model": config.type,
