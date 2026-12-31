@@ -33,7 +33,8 @@ def observations(source: str):
 
 def run(policy: ModelPolicy, arm: ArmMotion, ready: np.ndarray | None, leave: threading.Event) -> None:
     """Only the mock arm moves to ready (rad). The station starts from the measured pose."""
-    policy.require_chunk()
+    if ready is not None:
+        policy.require_chunk()
     try:
         if ready is not None:
             arm.move_joints(ready, "free", leave.is_set)

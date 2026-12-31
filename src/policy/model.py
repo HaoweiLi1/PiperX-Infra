@@ -13,9 +13,11 @@ waypoints (six joint radians and a jaw opening in metres), one action period apa
 after the observation. A `chunk` server returns its whole chunk and `n_action_steps` says how many of its
 actions run before the next prediction (without it they all run); a `select_action` server returns one action
 per request. In real time, act() predicts from the first servo row at or after the last executed waypoint.
-The control process continues to tick during inference. Times are monotonic seconds.
+Interpolation starts at the command from the observation row. The servo keeps ticking during inference.
+Times are monotonic seconds.
 """
 
+from dataclasses import replace
 import logging
 import time
 import urllib.request
@@ -107,7 +109,7 @@ class ModelPolicy:
             raise ValueError("n_action_steps must be a positive integer")
         self.hold_s = load("policy")["hold_after_chunk_s"]
         self.period_s = 1 / load("robot")["servo"]["rate_hz"]
-        self.next_s = -np.inf
+        self.next_s: float | None = None
         self.raw: np.ndarray | None = None  # The model's own actions of the latest prediction, before clipping.
         self.chunks = 0
         self.last_inference_s = 0.0
@@ -116,7 +118,8 @@ class ModelPolicy:
     def predict(self, state: dict) -> Action:
         """Predict once from a servo row, with the first action due one period after observation."""
         started = time.monotonic()
-        self.raw = checked_actions(self.model.infer(dict(self.observe(state), task=self.task)))
+        values = self.model.infer(dict(self.observe(state), task=self.task))
+        self.raw = values if isinstance(self.model, PolicyClient) else checked_actions(values)
         self.last_inference_s = time.monotonic() - started
         self.inference_s += self.last_inference_s
         actions = self.raw[: self.execute_steps]
@@ -129,10 +132,13 @@ class ModelPolicy:
         """Validate the scheduling mode before the first move or a standalone scheduled prediction."""
         if self.inference != "chunk":
             raise ValueError("Scheduled inference needs a server of whole chunks")
+        if self.next_s is None:
+            self.next_s = -np.inf
 
     def act(self, state: dict, now_s: float) -> Action | None:
         """Predict one chunk when due. Repeated or older rows cannot restart the current chunk."""
-        self.require_chunk()
+        if self.next_s is None:
+            self.require_chunk()
         if state.get("fault"):
             raise ActionRejected(state["fault"])
         if state["t_s"] < self.next_s:
@@ -144,4 +150,8 @@ class ModelPolicy:
             logging.warning("Skipped prediction after its last scheduled waypoint (%.0f ms old)",
                             1000 * (now_s + self.last_inference_s - state["t_s"]))
             return None
-        return action
+        # Include the observation-time command for interpolation up to the first prediction.
+        # It is already on the arm and consumes no prediction or time slot.
+        return replace(action, start_s=state["t_s"],
+                       joints_rad=np.vstack((state["command_rad"], action.joints_rad)),
+                       gripper_m=np.r_[state["command_gripper_m"], action.gripper_m])

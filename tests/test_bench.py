@@ -189,12 +189,16 @@ def test_a_served_chunk_starts_one_period_after_the_command_paired_with_the_obse
         model = SimpleNamespace(metadata=metadata, infer=lambda request: server.infer(request)["actions"])
         policy = ModelPolicy(model, lambda row: {"observation.state": state}, "wave", *limits)
         for observed_s in (5.0, 5.0 + trained / 10):  # Every chunk is aligned alike.
-            action = policy.act(dict(t_s=observed_s), observed_s)
+            row = dict(t_s=observed_s, command_rad=state[:6], command_gripper_m=state[6])
+            action = policy.act(row, observed_s)
             labels = np.arange(first, horizon)
             np.testing.assert_allclose(policy.raw[:, :6], state[:6] + 0.01 * labels[:, None], atol=1e-6)
             np.testing.assert_allclose(policy.raw[:, 6], 0.01 * labels, atol=1e-6)
             assert (metadata["chunk_size"], metadata["n_action_steps"]) == (len(policy.raw), trained)
-            assert len(action.joints_rad) == trained and action.start_s == pytest.approx(observed_s + 0.1)
+            assert len(action.joints_rad) - 1 == trained
+            assert action.start_s + action.period_s == pytest.approx(observed_s + 0.1)
+            np.testing.assert_allclose(action.at(observed_s).joints_rad, state[:6])
+            np.testing.assert_allclose(action.at(observed_s + 0.1).joints_rad, policy.raw[0, :6])
             assert policy.next_s == pytest.approx(observed_s + trained / 10)
         # Everything the server delivers can be executed, and nothing more.
         _, longest = serve(declared, execute_steps=horizon - first)
@@ -270,7 +274,9 @@ def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tm
     assert policy.next_s == pytest.approx(first + 0.5)  # All five run before the next observation.
     assert policy.act(state, first) is None
     servo.set_action(chunk)
-    assert chunk.start_s == pytest.approx(first + 0.1) and len(chunk.joints_rad) == 5  # Waypoint i after i + 1 periods.
+    assert chunk.start_s + chunk.period_s == pytest.approx(first + 0.1) and len(chunk.joints_rad) - 1 == 5
+    np.testing.assert_allclose(chunk.at(first + 0.05).joints_rad, (chunk.joints_rad[0] + chunk.joints_rad[1]) / 2)
+    assert chunk.at(first + 0.05).gripper_m == pytest.approx((state["command_gripper_m"] + 0.02) / 2)
     start = len(rows)
     for _ in range(round(1.0 / servo.period_s)):  # 1.0 s: the 0.5 s chunk, the hold after it, then silence.
         now[0] += servo.period_s
@@ -297,7 +303,7 @@ def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tm
     assert paced.next_s == pytest.approx(rows[-1]["t_s"] + 0.2)
     assert paced.act(rows[-1], paced.next_s + 1.0) is None  # A late caller still needs a new row.
     assert paced.act(dict(rows[-1], t_s=paced.next_s), paced.next_s) is not None
-    assert len(executed.joints_rad) == len(executed.gripper_m) == 2 and len(paced.raw) == 5
+    assert len(executed.joints_rad) - 1 == len(executed.gripper_m) - 1 == 2 and len(paced.raw) == 5
     # A regressed jaw value half a millimetre below zero ended the run: the arm refuses it. It is clipped.
     from src.robot.arm import check_action
 
@@ -945,6 +951,7 @@ def test_station_policy_checks_inputs_before_opening_arm_and_skips_ready_motion(
 
     # With a healthy row, the first observation must use the measured pose. No move_joints exists on this arm.
     arm.row = dict(fault=None, measured_rad=np.array([0, 1, -1, 0, 0, 0]), measured_gripper_m=0.03,
+                   command_rad=[0.01, 1, -1, 0, 0, 0], command_gripper_m=0.04,
                    t_s=time.monotonic(), feedback_stamp_s=time.monotonic())
 
     def infer(observation):
@@ -954,6 +961,9 @@ def test_station_policy_checks_inputs_before_opening_arm_and_skips_ready_motion(
 
     def accept(action):
         assert action.source == "policy"
+        np.testing.assert_allclose(action.joints_rad[0], arm.row["command_rad"])
+        np.testing.assert_allclose(action.joints_rad[1:], np.tile(arm.row["measured_rad"], (4, 1)))
+        assert action.gripper_m[0] == arm.row["command_gripper_m"]
         arm.row["fault"] = "done"
 
     client.infer = infer
@@ -983,4 +993,5 @@ def test_late_prediction_cannot_start_motion_in_the_hold_interval(monkeypatch):
     client = SimpleNamespace(metadata=metadata, infer=lambda request: np.zeros((10, 7)))
     policy = model.ModelPolicy(client, lambda row: {}, "test", np.tile([-1, 1], (6, 1)), 0.1)
     assert policy.act(dict(t_s=0), 0) is None
-    assert policy.act(dict(t_s=0.52), 0.52).start_s == pytest.approx(0.62)
+    chunk = policy.act(dict(t_s=0.52, command_rad=np.zeros(6), command_gripper_m=0.04), 0.52)
+    assert chunk.start_s + chunk.period_s == pytest.approx(0.62)

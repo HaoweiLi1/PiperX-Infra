@@ -118,7 +118,9 @@ commands together. The timing notes distinguish earlier hardware measurements fr
 ## Control limits
 
 The [servo](src/robot/servo.py) uses [robot.yaml](config/robot.yaml) and URDF joint limits.
-Malformed or out-of-range chunks are rejected. The servo limits joint speed to 170°/s and
+Model predictions are checked for shape and finite values, then clipped to the arm ranges. The servo
+rejects invalid actions. Model fps sets the waypoint timeline. Each axis advances on measured progress
+and uses the shared servo ramp across chunk boundaries. The servo limits joint speed to 170°/s and
 acceleration to 720°/s². The configured jaw force is 5 N. The CAN writer is exclusive.
 
 - Expired actions, feedback older than 0.5 s and worsening model collisions trigger holds.
