@@ -1,5 +1,30 @@
 # Measurements
 
+## Feedback and station page · 2026-12-31
+
+The same one-second linear J1 trajectory (0 to 0.4 rad) was sampled at 5, 10, 20, 30, 50 and 100 Hz.
+A 200 Hz servo drove a first-order MockArm with 52 ms lag. J1 measured 0.372781 rad after one second
+at every rate. At 50 Hz the previous per-waypoint travel calculation gave 0.045388 rad.
+A new prediction still needs to arrive before its last scheduled waypoint.
+
+With feedback fixed at the start, repeated 0.4 rad predictions from rest sent a maximum of 0.015394 rad
+and advanced the jaw 1 mm. These are outcomes of the existing arrival tolerance and servo ramp in this
+test. Stalling during motion also incurs the braking distance at the current speed.
+Rounding the mock encoder to 0.3° while commanding a 0.4 rad step gave 0.397935 rad at one second,
+compared with 0.178024 rad when each unchanged reading counted as a stall. One isolated new count
+after 80 static samples advanced the command by one acceleration step. Sustained drift in the commanded
+direction still counts as measured progress.
+
+A synthetic 30 Hz test used three native-size camera caches, high-entropy RGB, and sloped depth with noise.
+Two five-second runs, without and with preview, each saved 151 samples including the initial frame.
+All 453 depth maps per run matched bit for bit. Compressed depth took 51.5% of raw bytes on this input.
+The Flask test client requested each RGB view at 4 Hz and state at 2 Hz. Preview response construction
+took 2.12 ms median and 3.58 ms p95 over 60 requests. The requesting thread used 2.60% of one core.
+The mock servo tick interval p95 was 5.028 ms without preview and 5.082 ms with it. Earlier pairs
+gave 5.024 and 5.026 ms, then 5.097 and 5.023 ms. These short runs cannot resolve a small latency effect.
+They exclude USB traffic, HTTP transport and browser decoding. In a fresh process loading the page and requesting
+state and calibration status, peak RSS fell from 265 to 121 MiB by deferring simulation and solver imports.
+
 ## Model client timing · 2026-12-31
 
 Two RTX 5090s served one short-run checkpoint each. For each process start, the client sent six
@@ -13,8 +38,9 @@ model execution, excluding rendering and checkpoint loading.
 
 The four scheduled steps at 10 Hz cover 400 ms. The cold clients skipped both first responses.
 With one warm-up before opening the socket, both first responses arrived within the window.
-Repeated warm starts gave 123 ms for π0.5 and 96–114 ms for LaWAM. Warm-up shifts work to
-server startup. These small samples do not measure sustained throughput or task performance.
+With interpolation from the observation command, two more runs gave 119 and 127 ms for π0.5,
+95 and 96 ms for LaWAM. In the last run, service startup including model loading and warm-up took
+163 s and 12 s respectively. These small samples do not measure sustained throughput or task performance.
 
 ## Tracking a model command · 2026-11-21
 

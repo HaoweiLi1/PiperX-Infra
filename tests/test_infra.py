@@ -39,8 +39,11 @@ def test_camera_route_serves_only_a_fresh_picture_of_a_known_camera(tmp_path, mo
     assert client.get("/camera/dabai/frame").status_code == 503
     meta = dict(sequence=0, stream_id="s", received_monotonic_s=time.monotonic())
     publish_shared(np.zeros((8, 8, 3), np.uint8), meta, tmp_path / "dabai")
-    body = client.get("/camera/dabai/frame").get_json()
-    assert body["ok"] and (body["width"], body["height"]) == (8, 8) and body["image"].startswith("data:image/jpeg")
+    frame = client.get("/camera/dabai/frame")
+    assert frame.status_code == 200 and frame.mimetype == "image/jpeg"
+    assert cv2.imdecode(np.frombuffer(frame.data, np.uint8), cv2.IMREAD_COLOR).shape == (8, 8, 3)
+    body = json.loads(frame.headers["X-Frame"])
+    assert (body["width"], body["height"]) == (8, 8)
     assert 0 <= body["age_s"] < 1
     stale = dict(meta, sequence=1, received_monotonic_s=time.monotonic() - 60.0)
     publish_shared(np.zeros((8, 8, 3), np.uint8), stale, tmp_path / "dabai")
@@ -1842,3 +1845,83 @@ def test_position_changes_distinguish_coarse_encoders_from_a_stall(monkeypatch, 
     # After a long halt a single new count is one observation, not 80 ticks of motion.
     delta = servo.command[1] - rows[79]["command_rad"][1]
     assert delta == pytest.approx(servo.max_acceleration * servo.period_s**2)
+
+
+def test_diagnostics_maps_measured_and_sent_poses_only_on_request(monkeypatch):
+    from webpage.station import app
+
+    q = np.deg2rad(load("policy")["ready_joints_deg"])
+
+    def pose(joints):
+        return dict(joint_positions_rad=joints.tolist(), gripper_opening_m=0.04)
+
+    monkeypatch.setattr(app, "read_state", lambda: dict(pose(q), fresh=True, simulation=True, command=pose(q + 0.03)))
+    page = app.create_app().test_client()
+    assert "mapping" not in page.get("/state").json["robot"]
+    mapping = page.get("/state?map").json["robot"]["mapping"]
+    for key, angles in (("measured", q), ("commanded", q + 0.03)):
+        np.testing.assert_allclose(mapping[key]["tcp"], tcp_kinematics(angles)[0][:3, 3], atol=1e-9)
+        assert len(mapping[key]["links"]) == 7 and len(mapping[key]["jaws"]) == 2
+
+
+def test_replay_locates_a_later_episode_in_shared_video_and_serves_ranges(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from webpage.station import app, replay
+
+    monkeypatch.setattr(replay, "ORIGINAL_DIR", tmp_path)
+    page = app.create_app().test_client()
+    assert page.get("/episodes").json["datasets"] == {}
+    root = tmp_path / load("recording")["datasets"]["simulated"]
+    shard = root / "meta/episodes/chunk-000"
+    shard.mkdir(parents=True)
+    key = "observation.images.fixed"
+    info = dict(total_episodes=2, fps=20, features={key: {}},
+                video_path="videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4")
+    (root / "meta/info.json").write_text(json.dumps(info))
+    columns = {"episode_index": [0, 1], "tasks": [["first"], ["second"]], "length": [30, 12],
+               f"videos/{key}/chunk_index": [0, 0], f"videos/{key}/file_index": [2, 2],
+               f"videos/{key}/from_timestamp": [0.0, 1.5]}
+    pq.write_table(pa.table(columns), shard / "file-000.parquet")
+    video = root / info["video_path"].format(video_key=key, chunk_index=0, file_index=2)
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"abcdef")
+    assert page.get("/episodes").json["datasets"] == {"simulated": 2}
+    missing = page.get("/episodes/simulated/2")
+    assert missing.status_code == 404 and missing.json == {"ok": False, "error": "Episode not found"}
+    clip = page.get("/episodes/simulated/1").json
+    assert (clip["task"], clip["fps"], clip["frames"], clip["depth_views"]) == ("second", 20, 12, [])
+    view = clip["videos"]["fixed"]
+    assert view["start_s"] == 1.5
+    with page.get(view["url"], headers={"Range": "bytes=2-4"}) as reply:
+        assert reply.status_code == 206 and reply.data == b"cde"
+
+
+def test_live_and_archived_depth_show_the_same_metric_scale(tmp_path, monkeypatch):
+    from data_collection.recorder import depth_writer
+    from src.utils.dataset import depth_path
+    from webpage.station import app, replay
+
+    monkeypatch.setattr(replay, "ORIGINAL_DIR", tmp_path)
+    root = tmp_path / load("recording")["datasets"]["simulated"]
+    raw = np.array([[0, 1], [900, 65535]], dtype=np.uint16)
+    stamp = time.monotonic()
+    meta = dict(intrinsics=dict(height=2, width=2), scale_mm=0.1, depth_monotonic_s=stamp)
+    with depth_writer(depth_path(root, 0), {"fixed": raw.shape}) as write:
+        write({"fixed": (raw, meta)})
+    page = app.create_app().test_client()
+    saved = page.get("/episodes/simulated/0/depth/fixed/0")
+    assert saved.status_code == 200 and json.loads(saved.headers["X-Frame"])["far_mm"] == 6553.5
+
+    def read(camera, *, depth):
+        assert depth
+        return None, dict(received_monotonic_s=time.monotonic(), depth_raw=raw, depth=meta)
+
+    monkeypatch.setattr(app, "read_shared", read)
+    url = "/camera/fixed_gemini335l/frame?depth"
+    meta["depth_monotonic_s"] = time.monotonic()
+    live = page.get(url)
+    assert live.data == saved.data and live.headers["X-Frame"] == saved.headers["X-Frame"]
+    meta["depth_monotonic_s"] -= app.MAX_FRAME_AGE_S + 1
+    assert page.get(url).status_code == 503

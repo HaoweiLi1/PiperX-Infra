@@ -6,7 +6,7 @@
     <title>PiperX-Infra · Station</title>
     <link rel="stylesheet" href="/static/station.css">
 </head>
-<body>
+<body data-view="live">
 <header>
     <div class="brand">
         <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -14,6 +14,11 @@
         </svg>
         <h1>PiperX-Infra</h1><span class="context">Station</span>
     </div>
+    <nav aria-label="Station views">
+        {% for name in ["Live", "Diagnostics", "Calibration", "Replay"] %}
+        <button data-tab="{{ name|lower }}" aria-pressed="{{ 'true' if loop.first else 'false' }}">{{ name }}</button>
+        {% endfor %}
+    </nav>
     <div class="summary">
         <span id="arm-link" class="badge" role="status">Checking arm</span>
         <span id="feedback">Waiting</span>
@@ -21,17 +26,20 @@
 </header>
 <main>
     <div class="monitor">
-        <section id="live-cameras" aria-label="Recorded camera views">
+        <section id="live-cameras" data-pane="live" aria-label="Recorded camera views">
             <div class="heading">
-                <h2>Camera views</h2>
+                <h2>Camera monitor</h2>
                 <span id="feed-count" class="mono"></span>
             </div>
             <div class="camera-grid">
                 {% for view, camera in views.items() %}
-                <figure data-camera="{{ camera }}">
+                <figure data-camera="{{ camera }}" data-name="{{ view }}">
                     <figcaption>
                         <span class="index">0{{ loop.index }}</span> <strong>{{ view|capitalize }}</strong>
                         <span role="status" class="badge">Waiting</span>
+                        {% if view in depth %}
+                        <button class="depth" aria-pressed="false" aria-label="Toggle {{ view }} depth">Depth</button>
+                        {% endif %}
                         <button class="expand" aria-label="Focus {{ view }} camera" aria-pressed="false">
                             <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor"
                                  stroke-width="1.6" aria-hidden="true">
@@ -55,12 +63,40 @@
                 {% endfor %}
             </div>
         </section>
-        <section id="calibration-view" hidden>
+        <section data-pane="diagnostics" hidden>
+            <div class="heading"><h2>Arm mapping</h2><span id="map-origin"></span></div>
+            <canvas id="arm-map" width="1000" height="340" aria-label="Side and top views of the arm"></canvas>
+            <div class="map-key mono"><span>● Measured</span> <span>┄ Command</span> <span id="tcp"></span></div>
+            <div class="heading"><h2>Servo feedback</h2><span id="source"></span></div>
+            <div class="scroll">
+                <table>
+                    <thead><tr><th>Axis</th><th>Target °</th><th>Sent °</th><th>Actual °</th>
+                        <th>Speed °/s</th><th>Torque N·m</th></tr></thead>
+                    <tbody id="readings"></tbody>
+                </table>
+            </div>
+        </section>
+        <section data-pane="replay" hidden>
+            <div class="heading"><h2 id="replay-title">Episode replay</h2><span id="clip-info" class="mono"></span></div>
+            <div class="screen">
+                <video id="clip" playsinline muted preload="metadata"></video>
+                <img id="depth-still" hidden alt="Depth at the selected frame">
+                <p id="empty" role="status">Choose a saved episode</p>
+            </div>
+            <div id="transport">
+                <button id="play" disabled>Play</button>
+                <button id="previous" disabled aria-label="Previous frame">‹</button>
+                <input id="seek" type="range" min="0" max="0" value="0" aria-label="Frame" disabled>
+                <button id="next" disabled aria-label="Next frame">›</button>
+                <span id="time" class="mono"></span>
+            </div>
+        </section>
+        <section data-pane="calibration" id="calibration-view" hidden>
             <div class="heading"><h2 id="calibration-title">Board detection</h2></div>
             <canvas id="calibration-canvas" width="640" height="480" aria-label="Detected board corners"></canvas>
             <p id="calibration-frame-status" role="status"></p>
         </section>
-        <section id="telemetry">
+        <section id="telemetry" data-pane="live calibration">
             <div class="heading">
                 <h2>Joint positions</h2>
                 <span id="arm-status" role="status"></span>
@@ -76,7 +112,15 @@
         </section>
     </div>
     <aside>
-        <section id="recording-panel">
+        <section data-pane="replay" hidden>
+            <div class="heading"><h2>Saved episodes</h2><button id="refresh">Refresh</button></div>
+            <label for="dataset">Source</label><select id="dataset"></select>
+            <label for="episode">Episode index</label><input id="episode" type="number" min="0" step="1">
+            <label for="view">Camera</label><select id="view"></select>
+            <button id="show-depth" hidden>Inspect depth</button>
+            <p id="replay-status" role="status"></p>
+        </section>
+        <section id="recording-panel" data-pane="live diagnostics calibration">
             <div class="heading"><h2>Recording</h2><span id="recording-state" class="badge">Checking</span></div>
             <div class="metrics mono">
                 <span><strong id="frames">—</strong> frames</span>
@@ -84,16 +128,39 @@
             </div>
             <label for="recording-label">Episode task</label>
             <input id="recording-label" type="text" maxlength="80" placeholder="Describe the task" autocomplete="off">
-            <button id="recording-toggle" class="primary">Record episode</button>
+            <div id="channels" class="hint">RGB{% if depth %} + depth · {{ depth|join(', ') }}{% endif %}</div>
+            <button id="recording-toggle" class="primary" aria-keyshortcuts="Alt+R" disabled>Record episode</button>
+            <div class="hint keys">Web <kbd>Alt + R</kbd> · Leader <kbd>Enter</kbd> · Quest <kbd>Left grip</kbd></div>
             <p id="recording-status" class="hint" role="status"></p>
         </section>
-        <section id="calibration-panel">
-            <div class="heading"><h2>Hand-eye calibration</h2><span id="calibration-status" class="mono"></span></div>
+        <section data-pane="live diagnostics">
+            <div class="heading"><h2>Telemetry</h2><span id="stream" class="mono"></span></div>
+            <dl id="stats">
+                {% for id, name in [("age","Feedback age"), ("rate","Servo rate"), ("tracking","Tracking error"),
+                    ("force","Grip force"), ("enabled","Gripper"), ("bus","CAN receive")] %}
+                <dt>{{ name }}</dt><dd id="{{ id }}">—</dd>
+                {% endfor %}
+            </dl>
+            <p id="reason" class="hint" role="status"></p>
+        </section>
+        <section data-pane="calibration" id="calibration-panel" hidden>
+            <div class="heading"><h2>Calibration</h2><span id="calibration-status" class="mono"></span></div>
             <p id="calibration-error" role="alert"></p>
             <label for="calibration-camera">Camera</label>
             <select id="calibration-camera"></select>
+            <label for="method">Method</label>
+            <select id="method"><option value="hand-eye">Hand–eye</option>
+                <option value="touch-board">Touch points</option></select>
+            <div id="tip" hidden>
+                <label for="offset">Probe beyond TCP · mm</label>
+                <input id="offset" type="number" step="any" value="0">
+            </div>
             <p id="calibration-guide" class="hint"></p>
-            <button id="calibration-start">Start calibration</button>
+            <button id="calibration-start" disabled>Start calibration</button>
+            <div id="verify" hidden>
+                <button id="calibration-verify">Verify applied calibration</button>
+                <p id="check" role="status"></p>
+            </div>
             <div id="calibration-controls" hidden>
                 <progress id="poses" value="0" max="1" aria-label="Recorded poses"></progress>
                 <p id="calibration-next" role="status"></p>
@@ -109,6 +176,7 @@
     </aside>
 </main>
 <script src="/static/station.js"></script>
+<script src="/static/replay.js"></script>
 <script src="/static/calibration.js"></script>
 <script src="/static/recording.js"></script>
 <script src="/static/cameras.js"></script>

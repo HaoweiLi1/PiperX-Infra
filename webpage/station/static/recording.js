@@ -12,12 +12,22 @@
         $("recording-state").textContent = saving ? "Saving" : recording ? "Recording" : "Idle";
         $("frames").textContent = state.frames.toLocaleString("en-US");
         $("recording-config").textContent = state.fps + " Hz · " + Object.keys(state.views).length + " views";
+        label.disabled = saving || recording;
+        if (state.depth_views) $("channels").textContent = state.depth_views.length
+            ? "RGB + depth · " + state.depth_views.join(", ") : "RGB";
         button.disabled = saving;
         button.textContent = saving ? "Saving…" : recording ? "Save episode" : "Record episode";
         const episodes = state.episodes === null ? "" : state.episodes + " episodes";
         $("recording-status").textContent = [state.error, recording ? state.task : state.path, episodes]
             .filter(Boolean).join(" · ");
     }
+
+    document.addEventListener("keydown", event => {
+        if (event.altKey && event.code === "KeyR" && !event.repeat && button.offsetWidth) {
+            event.preventDefault();
+            button.click();
+        }
+    });
 
     button.onclick = async () => {
         changing = true;
@@ -39,10 +49,10 @@
             if (!changing) show(reply.recording);
         } catch (error) {
             $("recording-panel").dataset.state = "offline";
+            button.disabled = true;
             $("recording-state").textContent = "Offline";
             $("recording-status").textContent = error.message;
         }
-        setTimeout(poll, 1000);
     }
-    poll();
+    watch(poll, 1000, () => tab() !== "replay" && !changing);
 })();

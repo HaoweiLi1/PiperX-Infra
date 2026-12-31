@@ -1,65 +1,81 @@
-"""Flask app of the station page: the recorded camera views, hand-eye calibration, episode recording, arm status.
+"""Station monitor for shared RGB-D frames, robot telemetry, calibration and local episodes.
 
-Input: the shared camera caches, robot feedback and the recording service. Output: one page on its
-config/ports.yaml port and five JSON routes: /state, /camera/<camera>/frame, /calibration, /calibration/frame
-and /recording. The page opens no camera and sends no robot command; calibration writes the camera's calibration
-block of config/camera.yaml when the operator applies it. Run as a station unit (scripts/station.sh start page).
+Only the recording service and calibration session accept commands. All arm data is read-only.
 """
 
-import base64
+import json
+import threading
 import time
 from urllib.parse import urlsplit
 
 import cv2
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
 
 from data_collection import client as recording_client
 from src.camera.calibration import CalibrationSession, RobotReader
 from src.camera.camera import MAX_FRAME_AGE_S, cache_dir, read_shared
 from src.robot.can_link import CanLink, arm_connection
-from src.robot.model import joint_position_limits
+from src.robot.model import FINGERS, StationModel, joint_position_limits
 from src.robot.telemetry import read_state
 from src.utils.config import load
 from src.utils.paths import REPO_ROOT
+from webpage.station.replay import install_replay_routes
 
 CAMERAS = load("camera")["cameras"]
 
 
-def image_packet(image, **metadata) -> dict:
-    """Return a BGR image as a JPEG data URL with its size and the given metadata."""
-    ok, encoded = cv2.imencode(".jpg", image)
+def picture(bgr, **metadata):
+    """Binary preview with geometry and timing in a small header. Calibration keeps its original pixel grid."""
+    ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
     if not ok:
         raise ValueError("Could not encode the camera image")
-    image_url = "data:image/jpeg;base64," + base64.b64encode(encoded.tobytes()).decode("ascii")
-    return dict(image=image_url, width=image.shape[1], height=image.shape[0], **metadata)
+    return Response(encoded.tobytes(), mimetype="image/jpeg",
+                    headers={"Cache-Control": "no-store", "X-Frame": json.dumps(metadata)})
 
 
-def camera_picture(camera: str) -> dict:
-    """Return the fresh RGB picture of one camera.
-
-    A missing, stopped or expired picture raises ValueError; an old picture is never served in its place.
-    """
-    bgr, meta = read_shared(cache_dir(camera))
-    if not meta.get("ok", True):
-        raise ValueError(meta["error"])
-    age_s = time.monotonic() - meta["received_monotonic_s"]
-    if not 0 <= age_s <= MAX_FRAME_AGE_S:
-        raise ValueError("Waiting for a fresh picture")
-    return dict(image_packet(bgr), age_s=age_s)
+def depth_preview(raw, metadata):
+    """False colour for display only. Keep invalid zeros black and show the metric scale."""
+    far = float(raw.max())
+    colors = cv2.applyColorMap(cv2.convertScaleAbs(raw, alpha=255 / (far or 1)), cv2.COLORMAP_TURBO)
+    colors[raw == 0] = 0
+    return picture(colors, far_mm=far * metadata["scale_mm"])
 
 
-def install_camera_routes(app) -> None:
-    """Register GET /camera/<camera>/frame for every camera of config/camera.yaml."""
+def install_camera_routes(app):
+    """Read only the requested stream from its camera worker."""
     @app.get("/camera/<camera>/frame")
     def camera_frame(camera):
-        """Return the fresh picture of one camera, or 503 with the reason."""
-        headers = {"Cache-Control": "no-store"}
         if camera not in CAMERAS:
-            return jsonify(ok=False, error="Unknown camera"), 404, headers
+            return jsonify(ok=False, error="Unknown camera"), 404
         try:
-            return jsonify(ok=True, **camera_picture(camera)), 200, headers
+            depth = "depth" in request.args
+            bgr, meta = read_shared(cache_dir(camera), depth=depth)
+            if not meta.get("ok", True):
+                raise ValueError(meta["error"])
+            if depth and "depth_raw" not in meta:
+                raise ValueError("Depth capture is off")
+            stamp = meta["depth"]["depth_monotonic_s"] if depth else meta["received_monotonic_s"]
+            age_s = time.monotonic() - stamp
+            if not 0 <= age_s <= MAX_FRAME_AGE_S:
+                raise ValueError("Waiting for a fresh picture")
+            if depth:
+                return depth_preview(meta["depth_raw"], meta["depth"])
+            height, width = bgr.shape[:2]
+            preview = load("recording")["width_px"]
+            if width > preview and "full" not in request.args:
+                bgr = cv2.resize(bgr, (preview, round(height * preview / width)), interpolation=cv2.INTER_AREA)
+            return picture(bgr, width=width, height=height, age_s=age_s, sequence=meta["sequence"])
         except (ValueError, OSError) as exc:
-            return jsonify(ok=False, error=str(exc)), 503, headers
+            return jsonify(ok=False, error=str(exc)), 503
+
+
+def arm_map(station, pose):
+    """Joint origins, fingertips and TCP in base-frame metres, from the simulator's encoder mapping."""
+    station.place(pose["joint_positions_rad"], pose["gripper_opening_m"])
+    data = station.data
+    links = ["base_link", *(f"link{i}" for i in range(1, 7))]
+    return dict(links=[data.body(name).xpos.tolist() for name in links],
+                jaws=[data.body(name).xpos.tolist() for name in FINGERS], tcp=data.site("tcp").xpos.tolist())
 
 
 def cache_frames(camera):
@@ -70,7 +86,11 @@ def cache_frames(camera):
 def create_app():
     """Return the station page app with its camera, calibration, recording and state routes."""
     app = Flask(__name__)
+    app.json.sort_keys = False
     install_camera_routes(app)
+    install_replay_routes(app, depth_preview)
+    station = None
+    map_lock = threading.Lock()
     session = CalibrationSession(cache_frames, REPO_ROOT, RobotReader(read_state))
     can_link = CanLink(load("robot")["can"]["arm"])
 
@@ -86,12 +106,21 @@ def create_app():
     @app.get("/")
     def page():
         """Serve the station page."""
-        return render_template("station.html", views=load("recording")["images"], limits=joint_position_limits())
+        settings = load("recording")
+        return render_template("station.html", views=settings["images"], depth=settings["depth_views"],
+                               limits=joint_position_limits())
 
     @app.get("/state")
     def state():
         """Return robot feedback and the arm connection status."""
+        nonlocal station
         feedback = read_state()
+        if "map" in request.args and feedback["fresh"]:
+            with map_lock:
+                if station is None:
+                    station = StationModel()
+                feedback["mapping"] = dict(measured=arm_map(station, feedback),
+                                           commanded=arm_map(station, feedback["command"]))
         backend = "sim" if feedback.get("simulation") else "real"
         link = arm_connection(can_link.state(), backend, feedback["fresh"])
         return jsonify(ok=True, robot=feedback, robot_link=link)
@@ -116,9 +145,8 @@ def create_app():
         """Return the calibration preview image with the detected board corners."""
         try:
             frame, observation = session.preview()
-            packet = image_packet(frame["rgb"][..., ::-1], corners=observation["corners"].tolist(),
-                                  ids=observation["ids"].tolist(), reason=observation["reason"])
-            return jsonify(ok=True, **packet), 200, {"Cache-Control": "no-store"}
+            return picture(frame["rgb"][..., ::-1], corners=observation["corners"].tolist(),
+                           ids=observation["ids"].tolist(), reason=observation["reason"])
         except (ValueError, OSError) as exc:
             return jsonify(ok=False, error=str(exc)), 503
 

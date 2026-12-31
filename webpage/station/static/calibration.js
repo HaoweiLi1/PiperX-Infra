@@ -1,133 +1,140 @@
-/* Hand-eye calibration of one camera: the session controls and the live picture with the detected board corners. The
-   operator moves the arm by hand; the page sends no robot command. */
+/* Manual hand–eye poses or a stationary touch board. Verification reads a new sample without refitting. */
 (() => {
-    "use strict";
-    const canvas = $("calibration-canvas"),
-        context = canvas.getContext("2d");
-    const FRAME_INTERVAL_MS = 250,
-        STATUS_INTERVAL_MS = 500;
-    let calibration = { active: false },
-        commandBusy = false,
-        stateBusy = false;
-    function render(packet, image) {
-        canvas.width = packet.width;
-        canvas.height = packet.height;
-        context.drawImage(image, 0, 0);
-        packet.corners.forEach(([x, y], i) => {
-            context.fillStyle = "#40ff80";
-            context.beginPath();
-            context.arc(x, y, 4, 0, Math.PI * 2);
-            context.fill();
-            context.fillStyle = "#ffdf43";
-            context.font = "16px sans-serif";
-            context.fillText(String(packet.ids[i]), x + 5, Math.max(16, y - 5));
-        });
-        $("calibration-frame-status").textContent = packet.reason
-            ? `Not usable · ${packet.reason}`
-            : `Board found · ${packet.ids.length} corners`;
-    }
-    async function frames() {
-        try {
-            if (!calibration.active) return;
-            const packet = await stationRequest("/calibration/frame");
-            const image = new Image();
-            image.src = packet.image;
-            await image.decode();
-            render(packet, image);
-        } catch (error) {
-            $("calibration-frame-status").textContent = "Image unavailable · " + error.message;
-        } finally {
-            setTimeout(frames, FRAME_INTERVAL_MS);
+    const camera = $("calibration-camera"), method = $("method");
+    const canvas = $("calibration-canvas"), ctx = canvas.getContext("2d");
+    let session, busy = false, anchor;
+    function paint({image, meta}) {
+        canvas.width = image.width;
+        canvas.height = image.height;
+        let scale = 1, left = 0, top = 0;
+        if (anchor) {
+            // The printed board occupies only a small part of a fixed view. Keep all six marks in the crop.
+            const xs = meta.corners.map(p => p[0]), ys = meta.corners.map(p => p[1]);
+            const width = Math.max(...xs) - Math.min(...xs), height = Math.max(...ys) - Math.min(...ys);
+            scale = Math.min(canvas.width / (3 * width), canvas.height / (3 * height));
+            left = canvas.width / 2 - (Math.min(...xs) + width / 2) * scale;
+            top = canvas.height / 2 - (Math.min(...ys) + height / 2) * scale;
         }
+        ctx.drawImage(image, left, top, image.width * scale, image.height * scale);
+        const next = session.next_corner_id;
+        meta.ids?.forEach((id, i) => {
+            const x = left + meta.corners[i][0] * scale, y = top + meta.corners[i][1] * scale;
+            ctx.fillStyle = id === next ? "#ffb51a" : "#10bb93";
+            ctx.beginPath();
+            ctx.arc(x, y, id === next ? 18 : 6, 0, 2 * Math.PI);
+            ctx.fill();
+            ctx.font = anchor ? "bold 32px monospace" : "bold 18px monospace";
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = "black";
+            ctx.strokeText(id, x + 8, y - 6);
+            ctx.fillText(id, x + 8, y - 6);
+        });
+        $("calibration-frame-status").textContent = anchor ? "Reference image · keep the board fixed"
+            : meta.reason || (meta.ids ? meta.ids.length + " corners detected" : "Live preview");
     }
-    const mm = (value) => (value * 1000).toFixed(1);
-    function resultSummary(result) {
-        const error = mm(result.heldout_max_error_m);
-        return `Check error ${error} mm · reference ${mm(result.reference_point_error_m)} mm`;
-    }
-    // The single next physical step, from the recorded poses and their required counts.
-    function nextStep(state, count, total) {
-        const result = state.result;
-        if (result)
-            return result.validation_passed
-                ? [`Within the reference · ${resultSummary(result)} · Apply to use it`, "calibration-passed"]
-                : [`Outside the reference · ${resultSummary(result)}`, "calibration-failed"];
-        if (count >= total) return [`All ${total} poses recorded · Solve`, ""];
-        const stage = count < state.required.training ? "fit" : "check";
-        const pose = `Pose ${count + 1} of ${total} (${stage})`;
-        return [pose + " · Turn the gripper, keep the board in view, release and record.", ""];
-    }
+
+    const score = (result, error) => (result.validation_passed ? "Within" : "Outside") + " reference · "
+        + (error * 1000).toFixed(2) + " mm / " + (result.reference_point_error_m * 1000).toFixed(1) + " mm";
+
     function show(state) {
-        calibration = state;
-        const select = $("calibration-camera");
-        if (!select.options.length) for (const camera of state.cameras || []) select.add(new Option(camera, camera));
-        if (state.active) select.value = state.camera_id;
-        select.disabled = state.active;
-        $("calibration-start").hidden = state.active;
-        $("calibration-view").hidden = !state.active;
-        $("calibration-title").textContent = "Calibration" + (state.active ? ` · ${state.camera_id}` : "");
-        $("calibration-guide").textContent = state.active
-            ? state.fixed
-                ? "The board is fastened to the gripper."
-                : "The board lies on the table and stays there."
-            : "Use charuco_board_A4.pdf. Attach it to the gripper for a fixed camera " +
-              "or lay it on the table for the wrist camera.";
-        $("calibration-controls").hidden = !state.active;
-        const count = (state.samples || []).length,
-            total = state.active ? state.required.training + state.required.holdout : 0;
-        $("poses").max = total || 1;
+        session = state;
+        const active = state.active;
+        if (!camera.options.length) for (const id of state.cameras) camera.add(new Option(id, id));
+        if (active) {
+            camera.value = state.camera_id;
+            method.value = state.method;
+            if (state.tip_offset_mm != null) $("offset").value = state.tip_offset_mm;
+        }
+        const fixed = state.fixed_cameras.includes(camera.value);
+        method.options[1].disabled = !fixed;
+        if (!fixed) method.value = "hand-eye";
+        const touch = method.value === "touch-board";
+        $("tip").hidden = !touch;
+        camera.disabled = method.disabled = $("offset").disabled = active || busy;
+        $("calibration-title").textContent = camera.value;
+        $("calibration-start").hidden = active;
+        $("calibration-controls").hidden = !active;
+        $("calibration-guide").textContent = touch
+            ? "Lay the board flat. Measure the probe extension along tool Z. Leave every corner visible at start."
+            : fixed ? "Attach the A4 ChArUco board to the gripper." : "Keep the A4 ChArUco board still on the table.";
+        const applied = state.calibration_methods[camera.value];
+        $("verify").hidden = active || !applied;
+        const check = state.verification;
+        const boardOnly = applied === "touch-board";
+        $("calibration-verify").textContent = boardOnly ? "Check board position" : "Verify applied calibration";
+        $("check").textContent = check?.camera_id === camera.value
+            ? (boardOnly ? "Board repeatability · " : "") + score(check, check.point_max_m)
+            : boardOnly ? "Clear the original board without moving it."
+            : "Choose a fresh pose with the original board attachment.";
+        const count = state.samples?.length || 0;
+        const total = active ? state.required.training + state.required.holdout : 0;
+        $("calibration-status").textContent = active ? count + " / " + total : applied ? "Applied" : "Ready";
+        const working = busy || state.busy;
+        $("calibration-start").disabled = $("calibration-end").disabled = $("calibration-verify").disabled = working;
+        if (!active) {
+            anchor?.image.close();
+            anchor = null;
+            return;
+        }
+        $("poses").max = total;
         $("poses").value = count;
-        const busy = commandBusy || state.busy,
-            complete = count >= total;
-        $("calibration-start").disabled = busy;
-        $("calibration-end").disabled = busy;
-        $("calibration-capture").disabled = busy || complete;
-        $("calibration-undo").disabled = busy || !count;
-        $("calibration-solve").disabled = busy || !complete;
-        $("calibration-apply").disabled = !state.result || busy;
-        const [text, kind] = state.active ? nextStep(state, count, total) : ["", ""];
-        $("calibration-next").textContent = text + (busy ? " · working…" : "");
-        $("calibration-next").className = "calibration-next" + (kind ? " " + kind : "");
-        $("calibration-status").textContent = state.active
-            ? count + " / " + total
-            : state.applied
-              ? "Applied"
-              : "Ready";
-        if (state.applied) $("calibration-guide").textContent = state.camera_id + " · " + resultSummary(state.result);
+        $("calibration-capture").textContent = touch ? "Record point" : "Record pose";
+        $("calibration-capture").disabled = working || count === total;
+        $("calibration-undo").disabled = working || !count;
+        $("calibration-solve").disabled = working || count < total;
+        $("calibration-apply").disabled = working || !state.result;
+        const stage = count < state.required.training ? "Fit" : "Check";
+        const result = state.result;
+        $("calibration-next").textContent = working ? "Working…"
+            : result ? score(result, result.heldout_max_error_m) + (touch
+                ? " · Board repeat " + (result.repeat_error_m * 1000).toFixed(2) + " mm"
+                    + " · Pose error gap " + result.pose_margin_px.toFixed(2) + " px (near zero is ambiguous)"
+                : "")
+            : count === total ? (touch ? "Clear the board and solve." : "All poses recorded. Solve to check the fit.")
+            : stage + (touch ? (stage === "Check" ? " · Change wrist angle" : "") + " · Touch corner " + state.next_corner_id + " and settle."
+                : " · Turn the gripper, keep the board visible and settle.");
+        $("calibration-next").className = result ? (result.validation_passed ? "calibration-passed" : "calibration-failed") : "";
+        if (anchor) paint(anchor);
     }
-    async function command(action) {
-        if (commandBusy) return;
-        const data = { action };
-        if (action === "start") data.camera = $("calibration-camera").value;
-        commandBusy = true;
-        show(calibration);
+    method.onchange = camera.onchange = () => show(session);
+
+    async function update(action) {
+        const data = action ? {action, camera: camera.value} : null;
+        if (action === "start") {
+            data.method = method.value;
+            if (method.value === "touch-board") data.tip_offset_mm = $("offset").valueAsNumber;
+        }
+        if (action) {
+            busy = true;
+            show(session);
+        }
         try {
             const reply = await stationRequest("/calibration", data);
-            calibration = reply.calibration;
-            $("calibration-error").textContent = "";
+            if (!busy || action) session = reply.calibration;
+            if (action) $("calibration-error").textContent = "";
         } catch (error) {
             $("calibration-error").textContent = error.message;
         } finally {
-            commandBusy = false;
-            show(calibration);
+            if (action) busy = false;
+            if (session) show(session);
         }
     }
-    for (const action of ["start", "capture", "undo", "solve", "apply", "end"])
-        $("calibration-" + action).onclick = () => command(action);
-    async function status() {
-        if (stateBusy) return;
-        stateBusy = true;
+    for (const action of ["start", "capture", "undo", "solve", "apply", "end", "verify"])
+        $("calibration-" + action).onclick = () => update(action);
+    watch(() => update(), 1000, () => tab() === "calibration" && !busy);
+    watch(async () => {
+        const active = session.active, id = camera.value;
         try {
-            const session = await stationRequest("/calibration");
-            if (!commandBusy) show(session.calibration);
+            const {blob, meta} = await frame(active ? "/calibration/frame" : "/camera/" + id + "/frame?full");
+            const image = await createImageBitmap(blob);
+            if (active === session.active && id === camera.value) {
+                if (active && session.method === "touch-board") anchor = {image, meta};
+                paint({image, meta});
+            }
+            if (!anchor) image.close();
         } catch (error) {
-            $("calibration-error").textContent = error.message;
-        } finally {
-            stateBusy = false;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            $("calibration-frame-status").textContent = error.message;
         }
-    }
-    show(calibration);
-    frames();
-    status();
-    setInterval(status, STATUS_INTERVAL_MS);
+    }, 250, () => tab() === "calibration" && session && !anchor);
 })();

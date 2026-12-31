@@ -1,6 +1,6 @@
 # PiperX-Infra
 
-Control, recording and policy execution for one PiPER-X arm with three RGB cameras.
+Control, recording and policy execution for one PiPER-X arm with three RGB views and optional registered depth.
 A leader arm, a Quest 3 controller and a learned policy all drive the same servo. The mock arm
 uses measured-state feedback with simulated lag. MuJoCo supplies kinematics, collision geometry
 and three rendered views. Tasks and success criteria belong to the application.
@@ -26,7 +26,7 @@ whether recording and inference see the same pixels and joint measurements.
 | Stage | Input | Output | Entry |
 | --- | --- | --- | --- |
 | Control | Leader, Quest or model | Timed joint and gripper commands, servo telemetry | [src](src/README.md) |
-| Record | Three RGB views, feedback, command and task text | Append-only LeRobot v3.0 episodes | [collect](scripts/data_collection/collect.py) |
+| Record | RGB, optional depth, feedback, command and task text | Append-only LeRobot v3.0 episodes | [collect](scripts/data_collection/collect.py) |
 | Export | Whole recorded episodes and action source | Training split, optional test split and manifest | [export](scripts/data_collection/export.py) |
 | Fine-tune | Training split, base weights and optional sample starts | π0.5 or LaWAM checkpoint with provenance | [finetune](scripts/bench/finetune.py) |
 | Serve | Checkpoint and its policy contract | Loopback WebSocket server | [serve](scripts/bench/serve.py) |
@@ -50,9 +50,15 @@ to interpolate, enforce limits, and hold when an action expires. The recorder an
 [the same observation builder](src/camera/cameras.py). The bench consumes exported files
 and serves predictions without importing the collection library.
 
+The [station page](webpage/README.md) monitors camera caches and servo telemetry, projects measured and sent
+poses with the same MuJoCo model, calibrates cameras, controls recording and replays saved episodes.
+The page never writes to CAN. Its simulation view uses the current encoder mapping.
+
 ### Data and timing
 
 - RGB views are `fixed` and `alternate` at 640 × 400, and `wrist` at 640 × 480.
+- [Optional depth](data_collection/README.md#可选深度) is full-resolution registered uint16 with per-frame scale and
+  timestamps. Lossless Zstandard storage is separate from RGB video and learning inputs.
 - `observation.state` holds six measured joint angles in radians and jaw opening in metres.
   `action` uses the same order and absolute units. `task` is the episode instruction.
 - Station recording runs at a configured 30 Hz. Export uses the source metadata and defaults to 10 Hz.

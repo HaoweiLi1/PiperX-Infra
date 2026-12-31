@@ -10,9 +10,7 @@ import xml.etree.ElementTree as ET
 from functools import cache
 from typing import cast
 
-import mujoco
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from src.robot.arm import JOINTS
 from src.utils.config import load
@@ -50,14 +48,6 @@ def load_calibration() -> dict:
     return config
 
 
-def corrected_origin_quat(rpy, axis, offset):
-    """MuJoCo wxyz quaternion for origin * rotation(joint axis, offset)."""
-    axis = np.asarray(axis, dtype=float)
-    axis /= np.linalg.norm(axis)
-    rotation = Rotation.from_euler("xyz", rpy) * Rotation.from_rotvec(axis * offset)
-    return rotation.as_quat()[[3, 0, 1, 2]]
-
-
 def _numbers(values):
     """Format values as a space-separated MJCF attribute."""
     return " ".join(str(float(value)) for value in values)
@@ -70,6 +60,8 @@ def _tag(parent, element, **attributes):
 
 def arm_xml(*, calibrated: bool = True, table: bool = False, cameras: dict | None = None) -> str:
     """Return the arm and gripper as MJCF; `calibrated` applies the live joint-origin calibration."""
+    from scipy.spatial.transform import Rotation
+
     root = ET.Element("mujoco", model="PiPER-X")
     _tag(root, "compiler", angle="radian", autolimits="true", balanceinertia="true")
     assets = _tag(root, "asset")
@@ -90,11 +82,12 @@ def arm_xml(*, calibrated: bool = True, table: bool = False, cameras: dict | Non
             assert origin is not None
             rpy = np.fromstring(origin.get("rpy", "0 0 0"), sep=" ")
             offset = offsets.get(joint.attrib["name"], 0.0)
-            quat = Rotation.from_euler("xyz", rpy).as_quat()[[3, 0, 1, 2]]
+            rotation = Rotation.from_euler("xyz", rpy)
             if offset:
                 axis = joint.find("axis")
                 assert axis is not None
-                quat = corrected_origin_quat(rpy, np.fromstring(axis.attrib["xyz"], sep=" "), offset)
+                rotation *= Rotation.from_rotvec(np.fromstring(axis.attrib["xyz"], sep=" ") * offset)
+            quat = rotation.as_quat()[[3, 0, 1, 2]]
             attributes.update(pos=origin.get("xyz", "0 0 0"), quat=_numbers(quat))
         body = _tag(parent, "body", **attributes)
         link = links[name]
@@ -164,6 +157,8 @@ class StationModel:
     """Calibrated arm and table at an encoder pose for rendering or collision queries."""
 
     def __init__(self, cameras: dict | None = None):
+        import mujoco
+
         self.model = mujoco.MjModel.from_xml_string(arm_xml(table=True, cameras=cameras))
         self.data = mujoco.MjData(self.model)
         self.arm = [self.model.joint(name).qposadr[0] for name in JOINTS]
@@ -171,6 +166,8 @@ class StationModel:
 
     def place(self, joints_rad, gripper_m: float) -> None:
         """Set the six encoder angles and split the total opening between the two sliding fingers."""
+        import mujoco
+
         self.data.qpos[self.arm] = joints_rad
         self.data.qpos[self.fingers] = gripper_m / 2, -gripper_m / 2
         mujoco.mj_kinematics(self.model, self.data)
@@ -189,6 +186,8 @@ class CollisionModel(StationModel):
 
     def penetration(self, joints_rad: np.ndarray, gripper_m: float) -> tuple[float, str | None]:
         """Return the deepest unintended penetration beyond the tolerance (m) and the touching parts."""
+        import mujoco
+
         self.place(joints_rad, gripper_m)
         mujoco.mj_collision(self.model, self.data)
         deepest, pair = 0.0, None
