@@ -67,7 +67,6 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
     for name, config in cameras.items():
         monkeypatch.setitem(config, "cache", str(tmp_path / name))
     telemetry = ServoTelemetry(tmp_path / "servo.json", 200, simulation=False)
-    telemetry.details = dict(deadman=True)
     monkeypatch.setitem(load("robot")["servo"], "telemetry_path", str(telemetry.path))
     monkeypatch.setattr(module, "CONFIG_DIR", tmp_path)
     params = _CameraParam()
@@ -104,6 +103,7 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
             publish_shared(bgr, metadata, Path(cfg["cache"]))
         now = time.monotonic()
         telemetry(dict(t_s=now, source="teleop", hold=None, fault=None, command_rad=[0.2] * 6,
+                       velocity_rad_s=[0.1] * 6, details=dict(deadman=True),
                        command_gripper_m=0.01, command_gripper_force_n=5.0, target_gripper_m=0.03,
                        target_rad=[0.25] * 6, measured_rad=[0.1] * 6, measured_gripper_m=0.02,
                        measured_velocity_rad_s=[0.05] * 6, measured_effort_nm=[tick / 10] * 6,

@@ -128,9 +128,10 @@ commands together. The timing notes distinguish earlier hardware measurements fr
 
 The [servo](src/robot/servo.py) uses [robot.yaml](config/robot.yaml) and URDF joint limits.
 Model predictions are checked for shape and finite values, then clipped to the arm ranges. The servo
-rejects invalid actions. Model fps sets the waypoint timeline. Each axis advances on measured progress
-and uses the shared servo ramp across chunk boundaries. [Synthetic feedback tests](docs/MEASUREMENTS.md)
-show that drift or noise can still advance a command to its full target. The servo limits joint speed to 170°/s and
+rejects invalid actions. Model fps sets the waypoint timeline. The servo uses signed encoder displacement
+over the arm response time to follow each axis, preserving the ramp across predictions. A stalled axis
+still has a braking distance. [Synthetic feedback tests](docs/MEASUREMENTS.md) cover both a frozen
+start and a stall at speed. The servo limits joint speed to 170°/s and
 acceleration to 720°/s². The configured jaw force is 5 N. The CAN writer is exclusive.
 
 - Expired actions, feedback older than 0.5 s and worsening model collisions trigger holds.

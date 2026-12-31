@@ -7,21 +7,40 @@ A 200 Hz servo drove a first-order MockArm with 52 ms lag. J1 measured 0.372781 
 at every rate. At 50 Hz the previous per-waypoint travel calculation gave 0.045388 rad.
 A new prediction still needs to arrive before its last scheduled waypoint.
 
-With feedback fixed at the start, repeated 0.4 rad predictions from rest sent a maximum of 0.015394 rad
-and advanced the jaw 1 mm. These are outcomes of the existing arrival tolerance and servo ramp in this
-test. Stalling during motion also incurs the braking distance at the current speed.
-Rounding the mock encoder to 0.3° while commanding a 0.4 rad step gave 0.397935 rad at one second,
-compared with 0.178024 rad when each unchanged reading counted as a stall. One isolated new count
-after 80 static samples advanced the command by one acceleration step. Sustained drift in the commanded
-direction still counts as measured progress.
+For a 0.4 rad step from rest, the 200 Hz servo accelerated through the existing 0.5° arrival
+tolerance in seven ticks. With fixed readings the command stopped at 0.015394 rad (49 acceleration
+increments) and the jaw advanced 1 mm. The displacement window is the 52 ms MOVE J lag measured
+on 2026-11-20 rounded to ten ticks. The jaw uses the same interval as an approximation.
+A 0.4 rad step with feedback held back ten ticks, then played at its original rate, also reached
+the goal. Pure transport delay and a first-order response have different startup transients.
 
-A second test drove the same servo with a single 0.4 rad step and supplied J1 readings directly.
-At 200 Hz over one second, a ramp of 0.001 rad/s and a drift of just 1e-10 rad per tick each
-allowed the full command after 350 ms. With the 0.001 rad/s ramp quantized to 0.0001 rad it
-took 545 ms. With a stationary axis and independent Gaussian noise (standard deviation 0.0001 rad,
-NumPy default_rng seeds 0 through 99, 201 readings per run relative to the first), 8 of 100 runs
-reached the full command. The median final command was 0.099 rad. These synthetic counterexamples
-give no estimate of station noise or failure probabilities. The cadence rule does not bound lead by actual travel.
+The table gives final J1 commands relative to the starting pose after one second (201 readings).
+The target was 0.4 rad. The cadence-based controller counted positive changes toward the command.
+The displacement controller uses the difference of two encoder readings over the response interval.
+
+| Synthetic reading | Cadence (rad) | Displacement (rad) |
+| --- | ---: | ---: |
+| Constant | 0.015394 | 0.015394 |
+| Drift of 1e-10 rad/tick | 0.400000 | 0.015394 |
+| 0.001 rad/s | 0.400000 | 0.016544 |
+| 0.001 rad/s in steps of 0.0001 rad | 0.400000 | 0.016608 |
+| Two advances of 0.0001 rad at ticks 80 and 160 | 0.272894 | 0.015594 |
+| Stationary, Gaussian noise, median of 100 runs | 0.098960 | 0.015522 |
+
+Noise had standard deviation 0.0001 rad, NumPy default_rng seeds 0 through 99, relative to
+the first reading. Eight cadence runs and zero displacement runs reached the full target.
+These are counterexamples, not station failure probabilities.
+
+At speed the command can still reach the target during braking. In the same step test with
+52 ms first-order lag, freezing J1 after 35 ticks at 0.118751 rad gave a peak command of
+0.400000 rad and a settled command of 0.134145 rad. A freeze after 15 ticks at 0.014559 rad
+gave 0.113411 rad peak and 0.029953 rad settled. The displacement estimate assumes acceleration
+from rest over two equal intervals. It can overestimate continuing motion. The jaw retains its
+last command at contact. At tick 35 the simulated opening froze at 43.67 mm and the command
+reached 58.89 mm. Position alone cannot identify a grasp.
+
+Across 6,000 ticks each at 20, 52 and 100 ms first-order lag, alternating random absolute targets
+every 50 ticks gave peak commanded speed 170°/s, acceleration 720°/s² and jaw speed 0.2 m/s.
 
 A synthetic 30 Hz test used three native-size camera caches, high-entropy RGB, and sloped depth with noise.
 Two five-second runs, without and with preview, each saved 151 samples including the initial frame.

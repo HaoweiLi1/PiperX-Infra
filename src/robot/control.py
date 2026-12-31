@@ -21,10 +21,9 @@ reflects its effect. Neither publication nor shutdown needs a running reader.
 - None or a closed connection brakes the running trajectory and stops sending.
 
 Rows: the servo row (src.robot.servo.Servo.step) plus `plan` (the id of the last planned action), `plan_state`
-(running, done, stopped, or why the motion was refused or ended), `fault` and `velocity_rad_s` (the command's
-velocity). A separate exit reason names why the process stopped. A start-up refusal ends
-the process before its first row, with nothing sent to the arm. Units are radians, metres, newtons and seconds
-on the host monotonic clock shared by both processes.
+(running, done, stopped, or why the motion was refused or ended). A separate exit reason names why the process stopped.
+A start-up refusal ends the process before its first row, with nothing sent to the arm. Units are radians, metres,
+newtons and seconds on the host monotonic clock shared by both processes.
 """
 
 import math
@@ -106,13 +105,13 @@ def brake_along(samples: np.ndarray, index: int, velocity: np.ndarray, period_s:
 class Control:
     """The actions of one servo, ticked by the control process."""
 
-    def __init__(self, servo: Servo, telemetry: ServoTelemetry | None):
-        self.servo, self.telemetry = servo, telemetry
+    def __init__(self, servo: Servo):
+        self.servo = servo
         self.index = 0
         self.stopping = False
         self.plan: int | None = None
         self.plan_state = "done"
-        self.gripper_goal = servo.gripper_command
+        self.gripper_goal = None
         servo.watch_collisions(station_model())
 
     @property
@@ -140,10 +139,9 @@ class Control:
         if number is not None and action.gripper_m is not None and servo.feedback.gripper_enabled is False:
             return "The gripper reports itself disabled"
         servo.set_action(action)
-        if action.gripper_m is not None:
-            self.gripper_goal = float(action.gripper_m[-1])
-        if action.details is not None and self.telemetry is not None:
-            self.telemetry.details = action.details
+        # Only a separate gripper request can continue through a subsequent joint plan.
+        separate = number is not None and action.joints_rad is None and action.gripper_m is not None
+        self.gripper_goal = float(action.gripper_m[-1]) if separate else None
         return None
 
     def handle(self, message: dict) -> str | None:
@@ -161,7 +159,7 @@ class Control:
             if self.plan_state == "running":
                 self.plan_state = "stopped"
             self.servo.watch_collisions(station_model())
-            self.gripper_goal = self.servo.gripper_command
+            self.gripper_goal = None
         else:
             raise ValueError(f"Unknown control command {kind}")
         return None
@@ -170,7 +168,7 @@ class Control:
         """Keep the jaws at their command, drop the current action and brake a running planned one to rest
         along its waypoints."""
         servo = self.servo
-        self.gripper_goal = servo.gripper_command
+        self.gripper_goal = None
         path = self.trajectory
         if path is None:
             servo.action = None
@@ -193,14 +191,14 @@ class Control:
         """Advance one tick and report the plan's progress with the servo row."""
         servo = self.servo
         path = self.trajectory
-        row = servo.step(plan_index=self.index, opening_m=self.gripper_goal)
+        opening = servo.gripper_command if self.gripper_goal is None else self.gripper_goal
+        row = servo.step(plan_index=self.index, opening_m=opening)
         if path is not None:
             self.index += 1
             if row["hold"] is not None or self.index == len(path):
                 self.plan_state = row["hold"] or ("stopped" if self.stopping else "done")
                 servo.action = None
-        return dict(row, plan=self.plan, plan_state=self.plan_state, fault=servo.fault,
-                    velocity_rad_s=servo.velocity.tolist())
+        return dict(row, plan=self.plan, plan_state=self.plan_state)
 
 
 class ArmLink:
@@ -399,7 +397,7 @@ def serve(spec: ControlSpec, snapshot: Path, ready: int, connection: Connection)
         spec.telemetry_path, load("robot")["servo"]["rate_hz"], simulation=spec.simulation)
     servo = Servo(spec.arm(), telemetry or (lambda row: None), source=spec.source)
     servo.start()
-    control = Control(servo, telemetry)
+    control = Control(servo)
     threading.Thread(target=receive, name="control-commands", daemon=True).start()
     pacer = Pacer(servo.period_s)
     leaving = False

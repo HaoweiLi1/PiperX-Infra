@@ -123,6 +123,7 @@ def servo_row(stamp: float | None = None) -> dict:
     """Provide one servo tick with distinct measured and commanded positions, as the servo records it."""
     stamp = time.monotonic() - 0.01 if stamp is None else stamp
     return dict(t_s=stamp, source="teleop", hold=None, command_rad=[0.2] * 6, command_gripper_m=0.01,
+                velocity_rad_s=[0.1] * 6, details=None,
                 command_gripper_force_n=5.0, target_gripper_m=0.03, fault=None,
                 target_rad=[0.25] * 6, measured_rad=[0.1] * 6,
                 measured_gripper_m=0.02, measured_velocity_rad_s=[0.0] * 6, measured_effort_nm=[0.3] * 6,
@@ -139,8 +140,7 @@ def teleop_snapshot() -> dict:
 
     with tempfile.TemporaryDirectory() as directory:
         telemetry = ServoTelemetry(Path(directory) / "servo.json", 50, simulation=False)
-        telemetry.details = dict(deadman=False, gripper_hold=True)
-        telemetry(servo_row())
+        telemetry(dict(servo_row(), details=dict(deadman=False, gripper_hold=True)))
         return read_servo_rows(telemetry.path, 0.5, None)[-1]
 
 
@@ -166,6 +166,7 @@ def test_servo_source_returns_each_row_once_and_refuses_a_stale_or_foreign_file(
         assert states[0]["joint_positions_rad"] == [0.1] * 6 and states[0]["gripper_force_n"] == 0.4
         assert states[0]["command"]["source"] == "teleop" and states[0]["simulation"] is False
         assert states[0]["command"]["joint_positions_rad"] == [0.2] * 6
+        assert states[0]["command"]["joint_velocities_rad_s"] == [0.1] * 6
         assert states[0]["command"]["target_gripper_opening_m"] == 0.03 and states[0]["fault"] is None
         last = (states[-1]["command"]["stream_id"], states[-1]["sequence"])
         assert read_servo_rows(telemetry.path, 0.5, last) == []

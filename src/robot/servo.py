@@ -13,12 +13,13 @@ The arm is any `src.robot.arm.Arm`. Units: joint radians and radians/second, gri
 the host monotonic clock.
 """
 
+from collections import deque
 import time
 from typing import Callable, Protocol
 
 import numpy as np
 
-from src.robot.arm import SOURCES, Action, Arm, ArmState, Setpoint, check_action
+from src.robot.arm import SOURCES, Action, Arm, Setpoint, check_action
 from src.robot.model import joint_position_limits
 from src.utils.config import load
 
@@ -61,6 +62,11 @@ class CollisionCheck(Protocol):
         ...
 
 
+def acceleration_ticks(distance, increment):
+    """Full acceleration ticks from rest whose triangular sum fits in the given distance."""
+    return np.floor((np.sqrt(1 + 8 * distance / increment) - 1) / 2)
+
+
 def limit_step(
     position: np.ndarray,
     velocity: np.ndarray,
@@ -70,6 +76,7 @@ def limit_step(
     max_acceleration: float,
     dt: float,
     joint_limits: np.ndarray,
+    feedback: tuple[np.ndarray, np.ndarray, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Advance one tick toward goal within the speed and acceleration limits.
 
@@ -81,10 +88,23 @@ def limit_step(
 
     def stopping_speed(remaining):
         # Full deceleration ticks after this one must fit in the remaining distance.
-        ticks = np.floor((np.sqrt(1 + 8 * remaining / (step * dt)) - 1) / 2)
+        ticks = acceleration_ticks(remaining, step * dt)
         return remaining / (dt * (ticks + 1)) + ticks * step / 2
 
     desired = goal_velocity + np.sign(distance) * stopping_speed(np.abs(distance))
+    if feedback is not None:
+        measured, travel, tolerance = feedback
+        low = measured + np.minimum(travel, 0) - tolerance
+        high = measured + np.maximum(travel, 0) + tolerance
+
+        def bound(distance, displacement):
+            # Brake to the stationary reference. A moving reference can advance the next step
+            # up to its current position. When it recedes, brake and return to it.
+            stopped = np.sign(distance) * stopping_speed(np.abs(distance))
+            return np.where(distance <= 0, stopped, np.minimum(stopped + displacement / dt, distance / dt))
+
+        desired = np.clip(desired, -bound(position - low, np.maximum(0, -travel)),
+                          bound(high - position, np.maximum(0, travel)))
     # A moving target may keep going right up to a joint limit. The command must be able to stop there.
     boundary = np.where(desired > 0, joint_limits[:, 1], joint_limits[:, 0])
     speed = np.minimum(max_speed, stopping_speed(np.abs(boundary - position)))
@@ -93,29 +113,6 @@ def limit_step(
     # Roundoff on the last braking tick must not put the next plan's start outside the URDF.
     low, high = joint_limits.T
     return np.clip(position + velocity * dt, np.minimum(low, position), np.maximum(high, position)), velocity
-
-
-class MeasuredProgress:
-    """Use successive changes of position as the sampling clock of each axis."""
-
-    def __init__(self, measured):
-        self.reached = measured
-        self.interval = 1
-        self.elapsed = self.remaining = 0
-        self.motion = 0.0
-
-    def pending(self, measured, lead, tolerance=0.0):
-        """A change can represent several ticks. An isolated pause cannot extend the previous cadence."""
-        outstanding = np.abs(lead) > tolerance
-        delta = measured - self.reached
-        changed = (delta != 0) & (~outstanding | (delta * lead > 0))
-        self.elapsed += 1
-        self.remaining = np.where(changed, np.minimum(self.interval, self.elapsed), self.remaining - 1)
-        self.interval = np.where(changed, self.elapsed, self.interval)
-        self.elapsed = np.where(changed, 0, self.elapsed)
-        self.motion = np.where(changed, delta, self.motion)
-        self.reached = np.where(changed, measured, self.reached)
-        return outstanding & ~((self.remaining > 0) & (self.motion * lead > 0))
 
 
 class Servo:
@@ -145,7 +142,11 @@ class Servo:
         self.gripper_max_m = settings["gripper"]["max_opening_m"]
         self.gripper_force_n = limits["gripper_force_n"]
         self.feedback_max_age_s = settings["protection"]["feedback_max_age_s"]
+        self.response_ticks = round(servo["response_s"] / self.period_s)
         self.arrival_rad = np.deg2rad(servo["position_tolerance_deg"])
+        tick = self.max_acceleration * self.period_s**2
+        # Preserve the travel from rest through the first tick beyond arrival, including braking.
+        self.start_rad = (1 + acceleration_ticks(self.arrival_rad, tick)) ** 2 * tick
         self.path_tolerance = float(np.deg2rad(settings["protection"]["tracking_tolerance_deg"]))
         self.joint_limits = np.array(joint_position_limits())
         self.source = source  # Of the latest action.
@@ -158,10 +159,9 @@ class Servo:
 
     def start(self) -> None:
         """Begin at the measured joints and the measured jaw opening."""
-        self.feedback = state = self._fresh_state()
-        self.command, self.velocity = state.joints_rad.copy(), np.zeros(6)
+        self._reset_joints()
         # The open jaws can read slightly past the commanded maximum; the command stays inside its range.
-        self.gripper_command = min(max(float(state.gripper_m), 0.0), self.gripper_max_m)
+        self.gripper_command = min(max(float(self.feedback.gripper_m), 0.0), self.gripper_max_m)
 
     def watch_collisions(self, collision: CollisionCheck | None) -> None:
         """Check every later step against this model; the pose the arm is in now is where it may retreat to."""
@@ -173,25 +173,22 @@ class Servo:
     def set_action(self, action: Action) -> None:
         """Follow this action from now on; ValueError when a waypoint is outside the joint or jaw limits."""
         check_action(action, self.joint_limits, self.gripper_max_m)
-        if action.source == "policy" and (self.action is None or self.source != "policy" or self.action.planned):
-            state = self.feedback
-            self.progress = MeasuredProgress(state.joints_rad)
-            self.jaw_progress = MeasuredProgress(state.gripper_m)
         self.action, self.source = action, action.source
         if action.freeze:
             self.velocity = np.zeros(6)
 
     def resume(self) -> None:
         """Clear a fault and continue from the measured joints, waiting for a new action."""
-        state = self._fresh_state()
+        self._reset_joints()
         self.action = None
-        self.command, self.velocity = state.joints_rad.copy(), np.zeros(6)
         self.fault = None
 
     def step(self, *, plan_index: int | None = None, opening_m: float | None = None) -> dict:
         """Tick the current action. A planned path advances by sample index, independent of wall-clock jitter."""
         self.feedback = state = self.arm.read()
         now = self.clock()
+        past = self.history[0]
+        self.history.append(state)
         action = self.action
         if action is None:
             # Between plans the jaws may still be moving toward the previous goal.
@@ -223,20 +220,18 @@ class Servo:
         goal, opening = (due.joints_rad, due.gripper_m) if hold is None else (None, None)
         goal_velocity = 0.0 if goal is None or due.velocity_rad_s is None else due.velocity_rad_s
         jaw_step = self.gripper_speed * self.period_s
+        feedback = None
         if action is not None and action.source == "policy" and not action.planned:
-            # Only extend an outstanding command while the encoder advances toward it.
-            # Retraction is always possible. Keep the original target in telemetry.
+            # Under constant acceleration from rest, the second response interval covers
+            # (2² - 1²) times the first. Project signed net travel, never accumulated positive deltas.
             if goal is not None:
-                lead = self.command - state.joints_rad
-                pending = self.progress.pending(state.joints_rad, lead, self.arrival_rad)
-                goal = np.where(pending & ((goal - self.command) * lead > 0), self.command, goal)
-                if due.velocity_rad_s is not None:
-                    goal_velocity = np.where(pending & (goal_velocity * lead > 0), 0.0, goal_velocity)
+                travel = (state.joints_rad - past.joints_rad) * 3
+                feedback = state.joints_rad, travel, self.start_rad
             if opening is not None:
-                measured = min(state.gripper_m, self.gripper_max_m)
-                lead = self.gripper_command - measured
-                if self.jaw_progress.pending(measured, lead) and (opening - self.gripper_command) * lead > 0:
-                    opening = self.gripper_command
+                travel = (state.gripper_m - past.gripper_m) * 3
+                opening = np.clip(opening,
+                                  min(self.gripper_command, state.gripper_m - jaw_step + min(travel, 0)),
+                                  max(self.gripper_command, state.gripper_m + jaw_step + max(travel, 0)))
         if opening is not None:
             self.gripper_command += float(np.clip(opening - self.gripper_command, -jaw_step, jaw_step))
         if goal is not None and action.planned:
@@ -259,6 +254,7 @@ class Servo:
                 self.max_acceleration,
                 self.period_s,
                 self.joint_limits,
+                feedback,
             )
         if goal is None:
             brake = self.max_acceleration * self.period_s
@@ -280,6 +276,8 @@ class Servo:
         row = dict(
             t_s=now,
             source=self.source,
+            details=action.details if action is not None and due is not None else None,
+            velocity_rad_s=self.velocity.tolist(),
             hold=hold,
             fault=self.fault,
             target_gripper_m=None if due is None else due.gripper_m,
@@ -308,9 +306,11 @@ class Servo:
             self.step()
             self.sleep(self.period_s)
 
-    def _fresh_state(self) -> ArmState:
-        """Read feedback and require it to be fresh."""
+    def _reset_joints(self) -> None:
+        """Start the position reference and its displacement history at the same fresh sample."""
         state = self.arm.read()
         if self.clock() - state.stamp_s > self.feedback_max_age_s:
             raise StaleFeedback("Arm feedback is stale; the servo did not start")
-        return state
+        self.feedback = state
+        self.command, self.velocity = state.joints_rad.copy(), np.zeros(6)
+        self.history = deque([state] * self.response_ticks, maxlen=self.response_ticks)

@@ -32,7 +32,6 @@ class ServoTelemetry:
         self.stream_id = uuid.uuid4().hex
         self.sequence = 0
         self.rows: deque[bytes] = deque(maxlen=max(1, round(WINDOW_S * rate_hz)))
-        self.details: dict = {}  # Set by the program: flags of its controller stored with each command.
         # Named by process: two control processes (a real and a simulated arm) must not share the temporary file.
         self.temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,7 +49,8 @@ class ServoTelemetry:
             gripper_force_n=row["command_gripper_force_n"],
             target_joint_positions_rad=row["target_rad"],
             target_gripper_opening_m=row["target_gripper_m"],
-            **self.details,
+            joint_velocities_rad_s=row["velocity_rad_s"],
+            **(row["details"] or {}),
         )
         sample = dict(
             sequence=self.sequence,
