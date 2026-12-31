@@ -1583,3 +1583,18 @@ def test_station_distinguishes_mock_feedback_from_live_can(monkeypatch):
     assert page.get("/state").json["robot_link"]["status"] == "on_bus"
     monkeypatch.setattr(app, "read_state", lambda: dict(fresh=True, simulation=False))
     assert page.get("/state").json["robot_link"]["status"] == "connected"
+
+
+def test_recording_dispatch_only_stops_on_explicit_stop(monkeypatch):
+    from webpage.station import app
+
+    calls = []
+    client = app.create_app().test_client()
+    monkeypatch.setattr(app.recording_client, "start", lambda label: calls.append(label) or dict(ok=True))
+    monkeypatch.setattr(app.recording_client, "stop", lambda: calls.append("stop") or dict(ok=True))
+    assert client.post("/recording", json=dict(action="start", label="reach")).status_code == 200
+    for payload in (dict(action="stats"), {}, ["stop"]):
+        assert client.post("/recording", json=payload).status_code == 400
+    assert calls == ["reach"]
+    assert client.post("/recording", json=dict(action="stop")).status_code == 200
+    assert calls == ["reach", "stop"]
