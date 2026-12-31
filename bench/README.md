@@ -60,6 +60,8 @@
   服务读它，客户端 `src/policy/model.py` 不认就拒绝连接。
 - π0.5 的 checkpoint 是 LoRA 适配器，服务时加载到它记下的基座上（运行目录的 `base/`），所以运行目录和
   `weights/pi05_base` 都要在。
+- 服务加载 checkpoint 后，在推理线程用三路录制尺寸的黑帧和零状态预热一次，再开放端口和 `/healthz`。
+  预热输出丢弃，首次连接照常重置模型队列。预热不读取相机、不连接机械臂，也不计入回合的推理耗时。
 - 策略服务的请求：`observation.images.<视角>`（uint8 RGB，高×宽×3）、`observation.state`、`task`，可选 `sampling_seed`。
   应答：`actions`，形状（步数, 7）。连接时发元数据：契约加 `protocol`、`model`、`chunk_size`、`n_action_steps`。
 - `chunk` 推理：一次应答是一段，`chunk_size` 是它的步数，客户端执行前 `n_action_steps` 步，最后一步到点时再取观测做下一次预测。

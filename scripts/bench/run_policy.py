@@ -17,13 +17,7 @@ from src.robot.control import follow
 from src.robot.model import joint_position_limits
 from src.robot.motion import ArmMotion, open_arm
 from src.utils.config import load
-from src.utils.dataset import ACTION_SOURCES, ROBOT_TYPES, observation, view_shapes
-
-
-def mock_observation(row: dict) -> dict:
-    """Return black views of the recorded sizes and the measured state, for a run without cameras."""
-    images = {view: np.zeros((*size, 3), np.uint8) for view, (_, size) in view_shapes().items()}
-    return observation(images, row["measured_rad"], row["measured_gripper_m"])
+from src.utils.dataset import ACTION_SOURCES, ROBOT_TYPES, mock_observation
 
 
 def observations(source: str):

@@ -2,19 +2,19 @@
 
 ## Model client timing · 2026-12-31
 
-Each checkpoint ran through the loopback WebSocket client with three rendered RGB views and a mock arm.
-One GPU served each model after the two-GPU short run. Times below measure the client call after rendering,
-including transport and model execution. Six requests per model are enough to exercise the interface.
-They do not establish sustained throughput, physical tracking or task performance.
+Two RTX 5090s served one short-run checkpoint each. For each process start, the client sent six
+requests with three MuJoCo views and mock arm feedback. Times cover the WebSocket call including
+model execution, excluding rendering and checkpoint loading.
 
-| Model | First call | Range of next five | Response shape | Observation age at first rejection |
+| Model | First call without warm-up | First call after warm-up | Next five after warm-up | Shape |
 | --- | --- | --- | --- | --- |
-| π0.5 | 502 ms | 119–123 ms | 10 × 7 | 520 ms |
-| LaWAM | 745 ms | 95–102 ms | 8 × 7 | 765 ms |
+| π0.5 | 495 ms | 123 ms | 122–130 ms | 10 × 7 |
+| LaWAM | 723 ms | 93 ms | 92–116 ms | 8 × 7 |
 
-The configured four steps at 10 Hz cover 400 ms. Both first responses arrived after that window.
-The client skipped them and requested fresh observations. Subsequent predictions changed measured mock
-joints and rendered views. The first call excludes model loading time.
+The four scheduled steps at 10 Hz cover 400 ms. The cold clients skipped both first responses.
+With one warm-up before opening the socket, both first responses arrived within the window.
+Repeated warm starts gave 123 ms for π0.5 and 96–114 ms for LaWAM. Warm-up shifts work to
+server startup. These small samples do not measure sustained throughput or task performance.
 
 ## Tracking a model command · 2026-11-21
 

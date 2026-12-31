@@ -66,3 +66,9 @@ def observation(images: dict, joints_rad, opening_m: float) -> dict:
     """Pack RGB views by short name and the measured encoder angles and total jaw opening."""
     return {**{f"observation.images.{view}": image for view, image in images.items()},
             "observation.state": np.array([*joints_rad, opening_m], np.float32)}
+
+
+def mock_observation(row: dict) -> dict:
+    """Return black views of the recorded sizes and the measured state, for a run without cameras."""
+    images = {view: np.zeros((*size, 3), np.uint8) for view, (_, size) in view_shapes().items()}
+    return observation(images, row["measured_rad"], row["measured_gripper_m"])

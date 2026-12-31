@@ -844,11 +844,20 @@ def test_server_keeps_one_episode_while_another_client_connects(monkeypatch):
     from openpi_client import msgpack_numpy
     from bench.server import serve
 
-    reset = []
-    policy = SimpleNamespace(reset=lambda: reset.append(True), infer=lambda request: {})
+    reset, predictions = [], []
+    policy = SimpleNamespace(reset=lambda: reset.append(True), infer=predictions.append)
 
     @asynccontextmanager
     async def listener(handler, *args, **kwargs):
+        # No client can observe a cold model or inherit the warm-up episode.
+        from src.utils.dataset import view_shapes
+
+        warmup, = predictions
+        assert warmup["task"] and warmup["observation.state"].shape == (7,) and not reset
+        for view, (_, size) in view_shapes().items():
+            image = warmup["observation.images." + view]
+            assert image.shape == (*size, 3) and image.dtype == np.uint8
+
         async def exercise():
             entered, release = asyncio.Event(), asyncio.Event()
 

@@ -21,7 +21,7 @@ from typing import Protocol
 import numpy as np
 
 from src.policy.model import INFERENCE_MODES, PROTOCOL
-from src.utils.dataset import ACTION_SOURCES
+from src.utils.dataset import ACTION_SOURCES, mock_observation
 from src.utils.paths import POLICY_CONTRACT
 
 
@@ -180,6 +180,9 @@ def serve(policy: ServedPolicy, metadata: dict, port: int) -> None:
                 raise
 
     async def run():
+        # Exercise the inference worker before /healthz opens. Each connection resets the policy.
+        sample = mock_observation(dict(measured_rad=np.zeros(6), measured_gripper_m=0.0))
+        await asyncio.to_thread(policy.infer, dict(sample, task="Hold position."))
         async with server.serve(
             handler, "127.0.0.1", port, compression=None, max_size=None, process_request=health
         ) as listener:
