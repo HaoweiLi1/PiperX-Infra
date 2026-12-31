@@ -35,7 +35,8 @@
     "patches": [
       "install/patches/lerobot-lawam-stop-on-oom.patch",
       "install/patches/lerobot-pi05-initial-dtype.patch",
-      "install/patches/lerobot-pi05-load-errors.patch"
+      "install/patches/lerobot-pi05-load-errors.patch",
+      "install/patches/lerobot-streaming-episode.patch"
     ],
     "purpose": "dataset format v3.0 (recording, export), the pi0.5 and LaWAM policies, their trainer and processors; installed editable without its declared dependencies"
   }

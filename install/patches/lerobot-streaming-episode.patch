@@ -1,0 +1,55 @@
+--- a/src/lerobot/datasets/video_utils.py
++++ b/src/lerobot/datasets/video_utils.py
+@@ -836,11 +836,6 @@
+             logging.getLogger("libav").setLevel(av.logging.WARNING)
+
+-            while True:
+-                try:
+-                    frame_data = self.frame_queue.get(timeout=1)
+-                except queue.Empty:
+-                    if self.stop_event.is_set():
+-                        break
+-                    continue
++            while not self.stop_event.is_set():
++                frame_data = self.frame_queue.get()
+
+                 if frame_data is None:
+@@ -1087,20 +1082,9 @@
+         # Wait for all threads and collect results
+         for video_key in self._threads:
+-            self._threads[video_key].join(timeout=120)
+-            if self._threads[video_key].is_alive():
+-                logger.error(f"Encoder thread for {video_key} did not finish in time")
+-                self._stop_events[video_key].set()
+-                self._threads[video_key].join(timeout=5)
+-                results[video_key] = (self._video_paths[video_key], None)
+-                continue
+-
+-            try:
+-                status, data = self._result_queues[video_key].get(timeout=5)
+-                if status == "error":
+-                    raise RuntimeError(f"Encoder thread for {video_key} failed: {data}")
+-                results[video_key] = (self._video_paths[video_key], data)
+-            except queue.Empty:
+-                logger.error(f"No result from encoder thread for {video_key}")
+-                results[video_key] = (self._video_paths[video_key], None)
++            self._threads[video_key].join()
++            status, data = self._result_queues[video_key].get_nowait()
++            if status == "error":
++                raise RuntimeError(f"Encoder thread for {video_key} failed: {data}")
++            results[video_key] = (self._video_paths[video_key], data)
+
+         self._cleanup()
+@@ -1116,8 +1100,11 @@
+         for video_key in self._stop_events:
+             self._stop_events[video_key].set()
++            # Wake a waiting consumer. A full queue already has work to wake it.
++            if not self._frame_queues[video_key].full():
++                self._frame_queues[video_key].put_nowait(None)
+
+         # Wait for threads to finish
+         for video_key in self._threads:
+-            self._threads[video_key].join(timeout=5)
++            self._threads[video_key].join()
+
+             # Clean up temp MP4 files

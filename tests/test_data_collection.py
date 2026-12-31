@@ -613,6 +613,82 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
         assert picture.shape[0] == 3 and abs(float(picture.mean()) * 255 - (50 * index + 50)) < 4
 
 
+def test_recording_keeps_sampling_while_storage_is_blocked(tmp_path, monkeypatch):
+    """Hold an Arrow write across multiple camera periods, then stop with a backlog."""
+    from contextlib import contextmanager
+    import av
+    import pyarrow.parquet as pq
+    from data_collection import recorder as recording
+    from src.utils.dataset import iter_servo, read_sensors
+
+    blocked, release, sampled = threading.Event(), threading.Event(), threading.Event()
+    original = recording.sensor_writer
+
+    @contextmanager
+    def slow_storage(*args):
+        with original(*args) as write:
+            def store(sample, rows):
+                blocked.set()
+                release.wait()
+                write(sample, rows)
+
+            yield store
+
+    def robot(last):
+        if blocked.is_set() and last[1] >= 6:
+            sampled.set()
+        return simulated_rows(last)
+
+    monkeypatch.setattr(recording, "sensor_writer", slow_storage)
+    recorder = recording.Recorder(recorded_views(), robot, tmp_path, dict(load("recording"), depth_views=[]))
+    path = recorder.begin("Reach")
+    try:
+        assert blocked.wait(2)
+        assert sampled.wait(2)
+        assert recorder.finish()
+        assert recorder.status()["state"] == "finalizing"
+    finally:
+        release.set()
+        recorder.close()
+
+    assert recorder.status()["error"] is None and recorder.episodes == 1
+    count = recorder.frames
+    assert count >= 6 and pq.read_table(path / "data").num_rows == count
+    assert [t["sequence"] for t in iter_servo(path, 0)] == list(range(count))
+    assert read_sensors(path, 0, count - 1)["arm"]["sequence"] == count - 1
+    videos = list((path / "videos").rglob("*.mp4"))
+    assert len(videos) == 3
+    for video in videos:
+        with av.open(str(video)) as container:
+            assert sum(1 for _ in container.decode(video=0)) == count
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_writer_failure_ends_capture_and_reports_the_original_error(tmp_path, monkeypatch):
+    """A writer can fail before the sampling thread receives Stop."""
+    from contextlib import contextmanager
+    from data_collection import recorder as recording
+
+    @contextmanager
+    def broken_storage(*args):
+        def fail(sample, rows):
+            raise OSError("disk full")
+
+        yield fail
+
+    monkeypatch.setattr(recording, "sensor_writer", broken_storage)
+    recorder = recording.Recorder(recorded_views(), simulated_rows, tmp_path, dict(load("recording"), depth_views=[]))
+    path = recorder.begin("Reach")
+    try:
+        recorder.thread.join(3)
+        assert recorder.status()["state"] == "idle"
+        assert recorder.status()["error"] == "Episode discarded: disk full"
+        assert not list(path.rglob("*.parquet"))
+        assert recorder.episodes == 0
+    finally:
+        recorder.close()
+
+
 def test_servo_history_deduplicates_repeated_samples(tmp_path):
     from data_collection.recorder import sensor_writer
     from src.utils.dataset import iter_servo, sensor_path
@@ -998,16 +1074,21 @@ def test_restart_refuses_pictures_of_a_killed_recording_and_leaves_them(tmp_path
     """The pictures of a killed episode carry the next episode's index. Observed: a new episode of 16 rows was
     encoded with them into a video of 366 frames."""
     import shutil
-    from data_collection.recorder import Recorder
+    from data_collection.recorder import Recorder, create_dataset
+    from src.utils.dataset import ROBOT_TYPES, view_shapes
 
     settings = dict(load("recording"), depth_views=[], fps=10)
-    recorder = Recorder(recorded_views(), simulated_rows, tmp_path / "work", settings)
-    path = recorder.begin("wave")
-    time.sleep(0.35)
+    # The offline writer still stages PNG files. Reproduce the interrupted layout with a real writer.
+    path = tmp_path / "work" / settings["datasets"]["simulated"]
+    shapes = {view: size for view, (_, size) in view_shapes().items()}
+    dataset = create_dataset(path, settings["fps"], ROBOT_TYPES[True], shapes)
+    images = {f"observation.images.{key}": np.zeros((*shape, 3), np.uint8) for key, shape in shapes.items()}
+    dataset.add_frame({**images, "observation.state": np.zeros(7, np.float32), "action": np.zeros(7, np.float32),
+                       "task": "wave"})
+    dataset.writer.stop_image_writer()
     killed = tmp_path / "killed"
-    shutil.copytree(path, killed / path.name)  # The disk as a SIGKILL leaves it.
-    recorder.finish()
-    recorder.close()
+    shutil.copytree(path, killed / path.name)
+    dataset.finalize()
     before = {file: file.read_bytes() for file in killed.rglob("*") if file.is_file()}
     assert any(file.suffix == ".png" for file in before)
     restarted = Recorder(recorded_views(), simulated_rows, killed, settings)

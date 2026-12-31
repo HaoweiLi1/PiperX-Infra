@@ -14,8 +14,8 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
+from queue import SimpleQueue
 
 import cv2  # Load the Conda JPEG library before LeRobot imports Pillow.
 import numpy as np
@@ -233,6 +233,9 @@ class Recorder:
                 return self.dataset
             self.dataset.finalize()
             self.dataset = None
+        # Each view already has its own encoder. Starting three machine-wide thread pools delayed feedback reads.
+        # Zero gives LeRobot an unbounded FIFO. Its default drops RGB frames when the encoder falls behind.
+        video = dict(video_backend="pyav", streaming_encoding=True, encoder_queue_maxsize=0, encoder_threads=1)
         if (path / "meta/info.json").exists():
             info = json.loads((path / "meta/info.json").read_text())
             shapes = {f"observation.images.{view}": (*shape, 3) for view, shape in self.shapes.items()}
@@ -248,10 +251,10 @@ class Recorder:
                     raise ValueError(f"Pictures of an interrupted episode are left in {path / 'images'}; "
                                      "move that folder out of the dataset before recording again")
                 self.checked.add(path)
-            dataset = LeRobotDataset.resume(name, root=path, video_backend="pyav",
-                                            image_writer_threads=WRITER_THREADS_PER_VIEW * len(self.shapes))
+            dataset = LeRobotDataset.resume(name, root=path, **video)
         else:
-            dataset = create_dataset(path, self.fps, ROBOT_TYPES[simulated], self.shapes)
+            dataset = LeRobotDataset.create(name, self.fps, features(self.shapes), root=path,
+                                            robot_type=ROBOT_TYPES[simulated], **video)
         self.dataset, self.episodes = dataset, dataset.num_episodes
         return dataset
 
@@ -289,25 +292,20 @@ class Recorder:
             return Path(dataset.root)
 
     def _record(self, dataset, frame: dict, stream: str, collecting: bool) -> None:
-        """Add one frame per tick until asked to stop; stale data, a late tick or any error discards the episode.
-
-        `collecting` tells whether to turn automatic garbage collection on again once no more samples are taken.
-        """
-        sensors = sensor_path(Path(dataset.root), self.episodes)
-        outputs = [sensors]
+        """Keep disk I/O off the sampling clock and drain the writer before committing the episode."""
+        root = Path(dataset.root)
+        outputs = [sensor_path(root, self.episodes)]
         if self.depth_shapes:
-            depth = depth_path(Path(dataset.root), self.episodes)
-            outputs.append(depth)
+            outputs.append(depth_path(root, self.episodes))
+        frames = SimpleQueue()
         try:
-            with ExitStack() as writers:
-                write_sensors = writers.enter_context(sensor_writer(sensors.with_suffix(".tmp"), self.station))
-                submit_depth = None
-                if self.depth_shapes:
-                    write_depth = writers.enter_context(depth_writer(depth.with_suffix(".tmp"), self.depth_shapes))
-                    worker = writers.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="depth"))
-                    submit_depth = partial(worker.submit, write_depth)
-
-                self._sample(dataset, frame, stream, write_sensors, submit_depth)
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="episode-writer") as worker:
+                writer = worker.submit(self._persist, dataset, frames, *outputs)
+                try:
+                    self._sample(frame, stream, frames, writer)
+                finally:
+                    frames.put(None)
+                writer.result()
         except Exception as error:
             # A failed camera read once left a prefix that finish() then saved as a complete episode.
             self.last_error = f"Episode discarded: {error}"
@@ -338,46 +336,42 @@ class Recorder:
             dataset.clear_episode_buffer()
             raise
 
-    def _sample(self, dataset, frame: dict, stream: str, write_sensors, submit_depth) -> None:
-        """Sample the latest camera slots on the recording clock and drain every servo tick.
+    def _persist(self, dataset, frames: SimpleQueue, sensors: Path, depth: Path | None = None) -> None:
+        """Write RGB, depth and telemetry in the order they were sampled."""
+        with ExitStack() as files:
+            write_sensors = files.enter_context(sensor_writer(sensors.with_suffix(".tmp"), self.station))
+            if depth is not None:
+                write_depth = files.enter_context(depth_writer(depth.with_suffix(".tmp"), self.depth_shapes))
+            for frame, intervening in iter(frames.get, None):
+                write_sensors(frame.pop("sensors"), intervening)
+                if depth is not None:
+                    write_depth(frame.pop("depth"))
+                dataset.add_frame(dict(frame, task=self.task))
 
-        A camera sequence can repeat or skip between reads. Each RGB image and its depth
-        share a slot, while the servo sequence determines which commands belong to this frame.
-        """
+    def _sample(self, frame: dict, stream: str, frames: SimpleQueue, writer) -> None:
+        """Hand off each frame once the next servo read closes its telemetry interval."""
         start_s = time.monotonic()
-        pending = None
         while True:
-            sample = frame.pop("sensors")
-            if submit_depth:
-                # One write can overlap the next capture. Waiting here bounds the backlog,
-                # so a slow write still counts against this frame's deadline.
-                if pending is not None:
-                    pending.result()
-                pending = submit_depth(frame.pop("depth"))
-            dataset.add_frame(dict(frame, task=self.task))
             self.frames += 1
-            wait_s = start_s + self.frames / self.fps - time.monotonic()
-            if wait_s < -1 / self.fps:
-                raise StaleObservation(f"Frame {self.frames} started {-1000 * wait_s:.0f} ms late; "
-                                       f"this computer does not keep {self.fps} frames per second")
-            self.stop.wait(max(0.0, wait_s))
-            arm = sample["arm"]
+            self.stop.wait(start_s + self.frames / self.fps - time.monotonic())
+            if writer.done():
+                writer.result()
+            sequence = frame["sensors"]["arm"]["sequence"]
             with self.lock:
                 stopped = self.stop.is_set()
-                rows = self._rows(stream, arm["sequence"])
+                rows = self._rows(stream, sequence)
             if stopped:
                 # A tick is timestamped before the send and published afterwards. The next tick
                 # proves that the last command due at Stop is already in the snapshot.
                 while not rows or rows[-1]["command"]["monotonic_s"] <= self.stopped_s:
                     time.sleep(1 / self.station["servo_rate_hz"])
-                    rows = self._rows(stream, arm["sequence"])
-                write_sensors(sample, [row for row in rows if row["command"]["monotonic_s"] <= self.stopped_s])
-                break
+                    rows = self._rows(stream, sequence)
+                frames.put((frame, [row for row in rows if row["command"]["monotonic_s"] <= self.stopped_s]))
+                return
             # The next frame owns the newest tick. Repeated observations share a sequence.
-            frame = self._frame(rows[-1] if rows else arm)
-            write_sensors(sample, rows[:-1])
-        if pending is not None:
-            pending.result()
+            arm = rows[-1] if rows else frame["sensors"]["arm"]
+            frames.put((frame, rows[:-1]))
+            frame = self._frame(arm)
 
     def finish(self) -> bool:
         """Signal the recording worker to finish its last frame and save exactly once."""
