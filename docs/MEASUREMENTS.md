@@ -17,31 +17,64 @@ at 0.815941 rad after braking. Both model and teleoperation now command 0.473054
 hold the grip and latch the fault. This is a discontinuous reset of the host position reference.
 These tests do not measure impact force, firmware detection latency or physical stopping distance.
 
-## RGB-D and servo history · 2026-12-31
+## Servo history and capture · 2026-12-31
 
-A stop request can land between timestamping a command and publishing it. A read as soon as
-Stop arrived missed sequence 1007 in a five-second run. Draining through the first post-stop
-timestamp and excluding it preserved the entire interval. With a 200 Hz MockArm, 30 Hz recording
-and three camera caches, the following independent checks compared sequences and command times
-from just after recording began through Stop. The episode also includes the first sampled ticks
-before the independent monitor started. All camera samples matched their recorded arm sequence.
+On tmpfs, alternating three runs of 500 calls each with synthetic rows and a 200-sample window
+gave these median times. A paused reader resumed after 2,000 writes and read sequences 2000–2199.
+Three readers also checked 30,000 publications across stream restarts, wrap and slot growth.
 
-| Input | Frames | Servo ticks saved | Matched monitor ticks | Tick p95 (ms) | Depth write p50 / p95 (ms) |
+| Operation | JSON snapshot (µs) | Shared ring (µs) |
+| --- | ---: | ---: |
+| Publish one tick | 52.88 | 9.46 |
+| Read latest | 734.63 | 18.24 |
+| Read seven new ticks | 741.65 | 43.91 |
+
+Stop can fall between timestamping and publishing a command. An immediate read missed sequence 1007
+in one run. Reading through the first post-stop timestamp and excluding it preserved the full interval.
+The following five-second runs used a 200 Hz MockArm and 30 Hz image sampling. An independent poller
+compared each command sequence and timestamp from just after Start through Stop. The saved interval also
+includes the ticks at the first sample. Preview requested three RGB views at 4 Hz each and state at 2 Hz.
+
+| CPU allocation and input | Frames | Ticks saved | Matched ticks | Tick p95 (ms) | Depth write p50 / p95 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| RGB-D | 150 | 1003 | 1001/1001 | 5.027 | 2.50 / 4.62 |
-| RGB-D with preview | 151 | 1005 | 1003/1003 | 5.037 | 2.53 / 4.06 |
-| RGB with preview | 151 | 1003 | 1001/1001 | 5.026 | — |
+| Host, RGB-D | 151 | 1001 | 999/999 | 5.031 | 4.24 / 5.06 |
+| Host, RGB-D with preview | 151 | 1005 | 1003/1003 | 5.031 | 5.10 / 5.97 |
+| Host, RGB with preview | 151 | 1003 | 1001/1001 | 5.026 | — |
+| Four CPUs, RGB-D | 150 | 992 | 990/990 | 6.362 | 4.30 / 5.04 |
+| Four CPUs, RGB-D with preview | 151 | 996 | 995/995 | 6.610 | 4.37 / 5.29 |
+| Four CPUs, RGB with preview | 151 | 999 | 998/998 | 5.075 | — |
+| One CPU for servo, three for RGB-D and preview | 151 | 1008 | 1005/1005 | 5.135 | 4.98 / 10.03 |
 
-All 903 depth maps matched bit for bit. In a separate pair of runs an injected 45 ms delay
-during depth write 55 changed consecutive sampling intervals to 54.38 and 12.25 ms when
-writing inline. With the depth worker the intervals were 33.28 and 33.46 ms. This covers a
-single stall. Sustained throughput below the image rate still delays collection.
+All depth maps matched bit for bit. The four-CPU test used Linux affinity on CPUs 20–23
+for synthetic camera publishers, capture, preview and servo. With preview, the RGB-D sampling
+interval p95 was 33.44 ms sharing all four and 35.06 ms reserving one for the servo.
+Host load and scheduling vary. Affinity was set only for this experiment. The recorder saves
+every published tick, including timing jitter. It cannot restore cycles the servo never ran.
 
-An isolated comparison kept the Arrow layout, byte separation and 151 writes per case fixed.
-For sloped depth with noise, disabling compression used 141.3 MB/s and took 4.81 ms median,
-versus 72.8 MB/s and 6.50 ms with Zstandard level 1. Uniform random depth took 141.3 MB/s
-either way. Host scheduling, CPU clocks and disk cache affect the timings. These short
-temporary-file tests exclude camera transfer and sustained storage load.
+Inserting a single 45 ms sleep in depth write 55 on four CPUs gave a 49.24 ms write.
+The four surrounding capture intervals were 33.42, 33.30, 33.23 and 33.38 ms.
+A prior inline test gave 54.38 and 12.25 ms. A prolonged slowdown will still delay sampling.
+The temporary-file tests exclude camera transfer and sustained storage load.
+
+## Lossless depth · 2026-12-31
+
+The same three synthetic uint16 images (two 1280 × 800, one 640 × 480) used a horizontal
+ramp plus uniform noise from 0 through 24 codes. The table measures encoding and transforms
+on one CPU, excluding file writes. Delta uses adjacent pixels within a row and a reversible
+128-code offset. Each view can be decoded independently at any frame.
+
+| Encoding | Fraction of raw bytes | Median CPU time per three views (ms) |
+| --- | ---: | ---: |
+| Byte planes + Zstandard 1 | 51.5% | 3.04 |
+| Delta planes + Zstandard 1 | 34.0% | 3.97 |
+| Delta planes + Zstandard 3 | 33.9% | 4.09 |
+| Delta planes + LZ4 frame | 50.2% | 3.07 |
+| PNG 1 | 46.6% | 64.62 |
+
+Recorded depth including Arrow overhead was 242 MB for 151 frames, about 48 MB/s at 30 Hz.
+Delta and Zstandard 1 took 18.1% of raw on a smoother ramp, 29.5% on a scene with holes and
+depth edges and about 100% on uniformly random uint16 codes. Real scene content determines
+the savings. A separate test round-tripped all 65,536 codes and the previous byte-plane layout.
 
 ## Station preview · 2026-12-31
 

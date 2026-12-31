@@ -66,7 +66,7 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
     cameras = load("camera")["cameras"]
     for name, config in cameras.items():
         monkeypatch.setitem(config, "cache", str(tmp_path / name))
-    telemetry = ServoTelemetry(tmp_path / "servo.json", 200, simulation=False)
+    telemetry = ServoTelemetry(tmp_path / "servo.ring", 200, simulation=False)
     monkeypatch.setitem(load("robot")["servo"], "telemetry_path", str(telemetry.path))
     monkeypatch.setattr(module, "CONFIG_DIR", tmp_path)
     params = _CameraParam()
@@ -184,3 +184,26 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
     assert latest["arm"]["command"]["target_gripper_opening_m"] == 0.03
     assert latest["cameras"]["wrist"]["calibration"] is None and "depth_stamp_us" not in latest["cameras"]["wrist"]
     assert read_sensors(root, 0, 0)["cameras"]["wrist"]["calibration"] is not None
+
+
+def test_depth_predictor_preserves_every_code_and_reads_existing_planes(tmp_path):
+    import pyarrow as pa
+
+    from data_collection.recorder import depth_writer
+
+    raw = np.random.default_rng(3).permutation(65536).astype(np.uint16).reshape(256, 256)
+    original = raw.copy()
+    metadata = dict(intrinsics=dict(height=256, width=256), scale_mm=0.1)
+    with depth_writer(depth_path(tmp_path, 0), {"fixed": raw.shape}) as write:
+        write({"fixed": (raw, metadata)})
+    np.testing.assert_array_equal(original, raw)
+
+    schema = pa.schema({"metadata": pa.string(), "fixed": pa.binary(raw.nbytes)},
+                       metadata={"layout": "uint16, low then high byte planes"})
+    planes = raw.view(np.uint8).reshape(-1, 2).T.tobytes()
+    with pa.ipc.new_file(str(depth_path(tmp_path, 1)), schema) as writer:
+        writer.write_batch(pa.record_batch([[json.dumps({"fixed": metadata})], [planes]], schema=schema))
+    for episode in (0, 1):
+        decoded, info = read_depth(tmp_path, episode, 0, view="fixed")["fixed"]
+        np.testing.assert_array_equal(decoded, original)
+        assert info == metadata

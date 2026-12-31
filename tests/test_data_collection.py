@@ -139,26 +139,28 @@ def teleop_snapshot() -> dict:
     from src.robot.telemetry import ServoTelemetry
 
     with tempfile.TemporaryDirectory() as directory:
-        telemetry = ServoTelemetry(Path(directory) / "servo.json", 50, simulation=False)
+        telemetry = ServoTelemetry(Path(directory) / "servo.ring", 50, simulation=False)
         telemetry(dict(servo_row(), details=dict(deadman=False, gripper_hold=True)))
         return read_servo_rows(telemetry.path, 0.5, None)[-1]
 
 
-@pytest.mark.parametrize("fault", [None, "stale", "list", "partial_json"])
-def test_servo_source_returns_each_row_once_and_refuses_a_stale_or_foreign_file(tmp_path, fault):
+@pytest.mark.parametrize("fault", [None, "stale", "foreign", "truncated"])
+def test_servo_source_returns_each_row_once_and_refuses_a_stale_or_foreign_file(tmp_path, monkeypatch, fault):
     """A history reader sees each published row once; a stale file or one of another kind is refused."""
     from src.robot.telemetry import read_servo_rows
     from src.robot.telemetry import ServoTelemetry
 
-    telemetry = ServoTelemetry(tmp_path / "servo.json", 50, simulation=False)
+    telemetry = ServoTelemetry(tmp_path / "servo.ring", 50, simulation=False)
     stamp = time.monotonic() - 0.05
     for sequence in range(3):
         telemetry(servo_row(stamp + sequence * 0.02))
-    value = json.loads(telemetry.path.read_text())
     if fault == "stale":
-        value["published_monotonic_s"] -= 2
-    text = "{" if fault == "partial_json" else json.dumps([] if fault == "list" else value)
-    telemetry.path.write_text(text)
+        monkeypatch.setattr(time, "monotonic", lambda: stamp + 2)
+    elif fault:
+        bad = tmp_path / "invalid"
+        data = telemetry.path.read_bytes()
+        bad.write_bytes(data[:-1] if fault == "truncated" else b"[]" + data[2:])
+        bad.replace(telemetry.path)
     states = read_servo_rows(telemetry.path, 0.5, None)
     if fault is None:
         assert [state["sequence"] for state in states] == [0, 1, 2] and all(state["fresh"] for state in states)
@@ -174,6 +176,38 @@ def test_servo_source_returns_each_row_once_and_refuses_a_stale_or_foreign_file(
         assert [state["sequence"] for state in read_servo_rows(telemetry.path, 0.5, last)] == [3]
     else:
         assert len(states) == 1 and states[0]["error"] and not states[0]["available"]
+
+
+def test_recent_hold_on_old_encoders_is_history_but_not_live_feedback(tmp_path, monkeypatch):
+    from src.robot.telemetry import ServoTelemetry, read_history, read_state
+
+    writer = ServoTelemetry(tmp_path / "servo.ring", 200, simulation=False)
+    monkeypatch.setitem(load("robot")["servo"], "telemetry_path", str(writer.path))
+    writer(dict(servo_row(), hold="stale feedback", feedback_stamp_s=time.monotonic() - 1))
+    live = read_state()
+    assert not live["fresh"] and not live["gripper_fresh"]
+    assert read_history()[0]["command"]["hold"] == "stale feedback"
+
+
+def test_servo_ring_wrap_growth_and_producer_restart(tmp_path):
+    """Retain one second across wrap and variable controller details. A new producer resets the cursor."""
+    from src.robot.telemetry import ServoTelemetry, read_servo_rows
+
+    path = tmp_path / "servo.ring"
+    producer = ServoTelemetry(path, 3, simulation=True)
+    for sequence in range(8):
+        producer(dict(servo_row(), details={"tag": sequence}))
+    cursor = (producer.stream_id, 1)
+    assert [row["sequence"] for row in read_servo_rows(path, 0.5, cursor)] == [5, 6, 7]
+    large = "x" * 65536
+    producer(dict(servo_row(), details={"tag": large}))
+    rows = read_servo_rows(path, 0.5, (producer.stream_id, 5))
+    assert [row["command"]["tag"] for row in rows] == [6, 7, large]
+    assert [row["sequence"] for row in read_servo_rows(path, 0.5, cursor, latest=True)] == [8]
+    restarted = ServoTelemetry(path, 3, simulation=False)
+    restarted(servo_row())
+    row, = read_servo_rows(path, 0.5, (producer.stream_id, 8))
+    assert row["sequence"] == 0 and row["command"]["stream_id"] == restarted.stream_id and not row["simulation"]
 
 
 def test_calibration_pairs_delayed_image_with_stationary_feedback(monkeypatch):
@@ -244,7 +278,7 @@ def test_collection_drives_the_simulated_arm_from_a_headset_stream_and_records_a
     settings["ik"]["time_budget_s"] = 5.0  # The wall-clock solver budget must not decide this check on a busy host.
     chain = Chain.station()
     home = np.deg2rad(np.asarray(settings["home"]["joints_deg"], float))
-    telemetry = tmp_path / "servo.json"
+    telemetry = tmp_path / "servo.ring"
     link = ArmLink(ControlSpec(functools.partial(MockArm, home, settings["gripper"]["open_m"], lag_s=0.02),
                                "teleop", telemetry, simulation=False))
     link.start()
@@ -522,7 +556,7 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
     from src.robot.telemetry import ServoTelemetry
     from lerobot.datasets import LeRobotDataset
 
-    telemetry = ServoTelemetry(tmp_path / "servo.json", 200, simulation=True)
+    telemetry = ServoTelemetry(tmp_path / "servo.ring", 200, simulation=True)
     monkeypatch.setitem(load("robot")["servo"], "telemetry_path", str(telemetry.path))
     rows = 0
     sampling, saving = [], []  # Whether automatic collection was on at each sample and at each save.
@@ -600,7 +634,7 @@ def test_named_recording_preserves_each_servo_tick_through_stop(tmp_path, monkey
     from src.robot.telemetry import ServoTelemetry, read_history
     from src.utils.dataset import iter_servo, read_sensors, sensor_path
 
-    telemetry = ServoTelemetry(tmp_path / "servo.json", 200, simulation=True)
+    telemetry = ServoTelemetry(tmp_path / "servo.ring", 200, simulation=True)
     monkeypatch.setitem(load("robot")["servo"], "telemetry_path", str(telemetry.path))
     views = recorded_views()
     read_wrist = views["wrist"]

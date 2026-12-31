@@ -19,6 +19,7 @@ from types import SimpleNamespace as S
 
 from src.robot.arm import JointBlock, MockArm, waypoint
 from src.robot.model import arm_xml
+from src.robot.telemetry import read_servo_rows
 from src.utils.config import load
 from src.robot.arm import JOINTS
 
@@ -1289,7 +1290,7 @@ def test_servo_stops_short_of_a_collision_and_can_move_back_out(monkeypatch, tmp
 
 def recorded_commands(path, first):
     """Read every command since the start of a move, with no gap in the telemetry window."""
-    rows = [row for row in json.loads(path.read_text())["rows"] if row["sequence"] >= first]
+    rows = [row for row in read_servo_rows(path, 5.0, None) if row["sequence"] >= first]
     assert [row["sequence"] for row in rows] == list(range(first, rows[-1]["sequence"] + 1))
     return np.array([row["command"]["joint_positions_rad"] for row in rows])
 
@@ -1339,7 +1340,7 @@ def start_motion(arm, telemetry_path=None):
 def motion_rig(tmp_path_factory):
     """Start one ArmMotion control process on a simulated arm at the READY pose."""
     home = READY_JOINTS_RAD
-    telemetry = tmp_path_factory.mktemp("servo") / "servo.json"
+    telemetry = tmp_path_factory.mktemp("servo") / "servo.ring"
     motion = start_motion(functools.partial(MockArm, home, 0.05, lag_s=0.03), telemetry)
     time.sleep(0.1)
     yield S(motion=motion, chain=motion.planner.chain, home=home, telemetry=telemetry)
@@ -1455,13 +1456,13 @@ def test_motion_runs_a_plan_to_measured_arrival_and_stops_on_interruption(motion
     np.testing.assert_allclose(state["joint_positions_rad"], plan["end_rad"], atol=1e-9)
     assert np.max(np.abs(np.array(state["measured_joint_positions_rad"]) - plan["end_rad"])) <= rig.motion.planner.position_tolerance
     # The control process publishes its rows for the recorder with the program's source.
-    published = json.loads(rig.telemetry.read_text())["rows"]
+    published = read_servo_rows(rig.telemetry, 5.0, None)
     assert {row["command"]["source"] for row in published[-20:]} == {"program"}
     with pytest.raises(ValueError, match="changed since"):
         rig.motion.execute(plan, lambda: False)  # The arm is no longer at the start of this plan.
     back = rig.motion.planner.plan(plan["end_rad"], [motion_step("Back", pose["position_m"], pose["quaternion_xyzw"], "PTP")],
                            0.05)
-    first = json.loads(rig.telemetry.read_text())["rows"][-1]["sequence"]
+    first = read_servo_rows(rig.telemetry, 5.0, None, latest=True)[0]["sequence"]
     begun = time.monotonic()
     rig.motion.execute(back, lambda: time.monotonic() - begun > 0.3)
     # Execute returns with the command at rest, short of the end, on the planned path.
@@ -1577,7 +1578,7 @@ def test_control_process_follows_actions_within_the_limits_and_holds_when_they_r
     from src.robot.control import ArmLink, ControlSpec
 
     home = READY_JOINTS_RAD
-    telemetry = tmp_path / "servo.json"
+    telemetry = tmp_path / "servo.ring"
     link = ArmLink(ControlSpec(functools.partial(MockArm, home, 0.05, lag_s=0.03), "teleop", telemetry, True))
     link.start()
     try:
@@ -1631,7 +1632,7 @@ def test_motion_refuses_the_gripper_while_it_reports_itself_disabled():
 
 def test_control_exits_with_an_unread_connection_and_preserves_the_last_reply(tmp_path):
     """A stalled receiver must neither delay braking and exit nor lose the final acknowledgement."""
-    telemetry = tmp_path / "servo.json"
+    telemetry = tmp_path / "servo.ring"
     motion = start_motion(functools.partial(MockArm, READY_JOINTS_RAD, 0.05), telemetry)
     try:
         with motion.changed:
@@ -1640,7 +1641,7 @@ def test_control_exits_with_an_unread_connection_and_preserves_the_last_reply(tm
             motion.connection.send(dict(kind="stop", id=44))
             motion.connection.send(None)
             assert motion.process.wait(timeout=3) == 0
-            rows = json.loads(telemetry.read_text())["rows"]
+            rows = read_servo_rows(telemetry, 5.0, None)
             assert rows[-1]["sequence"] > 0
             assert motion.row["t_s"] == rows[-1]["command"]["monotonic_s"]
         motion.receiver.join(3)
@@ -1897,12 +1898,12 @@ def test_controller_flags_follow_the_active_action(monkeypatch, tmp_path):
     from src.robot.telemetry import ServoTelemetry
 
     _, servo, arm, clock, _, home = servo_on_mock(monkeypatch, tmp_path)
-    servo.record = ServoTelemetry(tmp_path / "arm.json", 200, simulation=True)
+    servo.record = ServoTelemetry(tmp_path / "arm.ring", 200, simulation=True)
     servo.set_action(waypoint(home, 0.02, "teleop", clock(), 1, details=dict(deadman=True)))
     servo_ticks(servo, clock, 1)
     servo.set_action(waypoint(home, 0.02, "policy", clock(), 1))
     servo_ticks(servo, clock, 1)
-    first, second = json.loads(servo.record.path.read_text())["rows"]
+    first, second = read_servo_rows(servo.record.path, 5.0, None)
     assert first["command"]["deadman"] and "deadman" not in second["command"]
 
 

@@ -74,7 +74,9 @@ CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这
   报告和每拍记录写到 `logs/arm_check/<MMDD_HHMM>/`。真机要加 `--confirm-clear`。
 - `robot/ik.py`：标定后的 TCP 模型（URDF 加 `pose_calibration` 的关节原点修正和 `tcp_offset`）的正解、
   6×6 雅可比和带限位的逆解；`Chain.station()` 复用 MuJoCo 的 TCP 位姿和雅可比计算。各线程独立保存关节状态。相机标定始终使用工位配置中的编码器映射。
-- `robot/telemetry.py`：原子更新最近一秒的记录。页面和标定用 `read_state()` 取最新反馈与同拍指令。
+- `robot/telemetry.py`：通过 `servo.telemetry_path` 的 Linux 共享内存环保留最近一秒的记录。
+  单个写者逐拍写入空槽，用系统 `libatomic.so.1` 发布已完成的序号。每个读者独立读取，读者暂停不阻塞伺服。
+  页面和标定用 `read_state()` 取最新反馈与同拍指令。
   录制器用 `read_history(last)` 从首帧开始依序读取，停止时读到第一条晚于停止请求的指令，保留此前的每一拍。
   要逐拍分析时用 `read_servo_rows(path, max_age_s, last)`，用上一条的 `(stream_id, sequence)` 读取窗口中的后续记录。
 - `robot/model.py`：在标定后的 MuJoCo 机械臂和夹爪模型上检查一个位姿是否撞到测绘的桌面或机械臂自身。

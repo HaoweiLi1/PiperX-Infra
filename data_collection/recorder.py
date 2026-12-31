@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
-import cv2  # noqa: F401  Load the Conda JPEG library before LeRobot imports Pillow.
+import cv2  # Load the Conda JPEG library before LeRobot imports Pillow.
 import numpy as np
 import yaml
 from lerobot.datasets import LeRobotDataset
@@ -24,7 +24,7 @@ from lerobot.datasets import LeRobotDataset
 from src.camera.cameras import CameraViews, Reader, StaleObservation
 from src.robot.model import load_calibration
 from src.utils.config import load
-from src.utils.dataset import ROBOT_TYPES, depth_path, features, sensor_path, validate_layout, view_shapes
+from src.utils.dataset import DEPTH_LAYOUT, ROBOT_TYPES, depth_path, features, sensor_path, validate_layout, view_shapes
 from src.utils.paths import CONFIG_DIR, ORIGINAL_DIR, recording_path
 
 WRITER_THREADS_PER_VIEW = 4  # Image writer threads per view, as LeRobot's own recorder uses.
@@ -50,7 +50,8 @@ def sensor_writer(path: Path, station: dict):
 
     path.parent.mkdir(parents=True, exist_ok=True)
     schema = pa.schema({"sample": pa.string(), "intervening": pa.string()}, metadata={"station": json.dumps(station)})
-    with pa.ipc.new_file(str(path), schema, options=pa.ipc.IpcWriteOptions(compression="zstd")) as writer:
+    options = pa.ipc.IpcWriteOptions(compression="zstd", use_threads=False)
+    with pa.ipc.new_file(str(path), schema, options=options) as writer:
         encode = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
 
         def write(sample, intervening):
@@ -66,15 +67,21 @@ def depth_writer(path: Path, shapes: dict):
 
     path.parent.mkdir(parents=True, exist_ok=True)
     fields = {view: pa.binary(height * width * 2) for view, (height, width) in shapes.items()}
-    schema = pa.schema({"metadata": pa.string(), **fields}, metadata={"layout": "uint16, low then high byte planes"})
-    options = pa.ipc.IpcWriteOptions(compression=pa.Codec("zstd", compression_level=1))
+    schema = pa.schema({"metadata": pa.string(), **fields}, metadata={"layout": DEPTH_LAYOUT})
+    options = pa.ipc.IpcWriteOptions(compression=pa.Codec("zstd", compression_level=1), use_threads=False)
     with pa.ipc.new_file(str(path), schema, options=options) as writer:
         def write(samples):
             meta = {view: info for view, (_, info) in samples.items()}
             columns = [pa.array([json.dumps(meta, separators=(",", ":"))])]
             for view, dtype in fields.items():
-                # Adjacent depths often share their high byte. Grouping it improves both ratio and throughput.
-                planes = samples[view][0].view(np.uint8).reshape(-1, 2).T.copy()
+                # Modulo 2^16 preserves every code. Biasing [-128, 127] puts small deltas in one byte.
+                raw = samples[view][0]
+                delta = np.empty_like(raw)
+                delta[:, 0] = raw[:, 0]
+                np.subtract(raw[:, 1:], raw[:, :-1], out=delta[:, 1:])
+                delta += 128
+                planes = np.empty((2, *raw.shape), dtype=np.uint8)
+                cv2.mixChannels([delta.view(np.uint8).reshape(*raw.shape, 2)], planes, [0, 0, 1, 1])
                 pixels = pa.py_buffer(planes)
                 columns.append(pa.Array.from_buffers(dtype, 1, [None, pixels]))
             writer.write_batch(pa.record_batch(columns, schema=schema))

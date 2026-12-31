@@ -16,6 +16,7 @@ from src.utils.config import load
 ROBOT_TYPES = {False: "piper_x", True: "piper_x_simulated"}  # Simulated arm -> the dataset's robot type.
 ACTION_CONTRACT = "absolute_joint_jaw_m"
 ACTION_SOURCES = ("servo_command", "policy_target")
+DEPTH_LAYOUT = "uint16, horizontal delta + 128, low then high byte planes"
 TRAINING_SCHEMA = "piperx-infra-training-set"
 VALUE_NAMES = [*JOINTS, "gripper"]  # Names of the seven values of `observation.state` and `action`.
 
@@ -109,8 +110,12 @@ def read_depth(root: Path, episode: int, frame: int, *, view: str | None = None)
             info = metadata[view]
             intrinsic = info["intrinsics"]
             planes = np.frombuffer(batch.column(view)[0].as_buffer(), dtype=np.uint8)
-            raw = planes.reshape(2, -1).T.copy().view("<u2")
-            samples[view] = raw.reshape(intrinsic["height"], intrinsic["width"]), info
+            shape = intrinsic["height"], intrinsic["width"]
+            raw = planes.reshape(2, -1).T.copy().view("<u2").reshape(shape)
+            if reader.schema.metadata[b"layout"] == DEPTH_LAYOUT.encode():
+                raw -= 128
+                np.cumsum(raw, axis=1, dtype=np.uint16, out=raw)
+            samples[view] = raw, info
         return samples
 
 
