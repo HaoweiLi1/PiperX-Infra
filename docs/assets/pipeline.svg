@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="598" viewBox="0 0 960 598"
+     role="img" aria-labelledby="title desc">
+  <title id="title">PiperX-Infra control, recording and training</title>
+  <desc id="desc">A policy commands the servo. The recorder pairs its telemetry with three cameras.
+    Exported episodes train a model whose predictions return to the policy.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #142f38; text-anchor: middle }
+      .label { font-size: 17px; font-weight: 700; letter-spacing: 1.6px; text-anchor: start }
+      .node { fill: white; stroke: #b8c9cd; stroke-width: 1.5 }
+      .name { font-size: 24px; font-weight: 700 }
+      .detail { font-size: 18px; fill: #425b64 }
+      .wire { fill: none; stroke: #294751; stroke-width: 3; marker-end: url(#tip) }
+      .back { stroke: #087b6d; marker-end: url(#green) }
+      .signal { font-size: 17px; font-weight: 600; fill: #087064; text-anchor: start }
+      .active { fill: #fff }
+      .light { fill: #b0efe1 }
+      .compact { display: none }
+      @media (max-width: 640px) {
+        .wide, .signal, .detail { display: none }
+        .label { font-size: 26px; letter-spacing: 0 }
+        .name { font-size: 36px; transform: translateY(18px) }
+        .compact { display: inline }
+      }
+    </style>
+    <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4" markerHeight="4" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#294751"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4" markerHeight="4" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#087b6d"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="598" fill="#f6f9f9" rx="12"/>
+  <path d="M51 228h889v152H51z" fill="#e3f2ef"/>
+  <path d="M51 428h889v152H51z" fill="#f6efdf"/>
+
+  <!-- Each arrow starts at the producer. Feedback returns on its own line. -->
+  <g class="wire">
+    <path d="M309 98H375"/>
+    <path d="M619 98H685"/>
+    <path class="back" d="M377 131H310"/>
+    <path class="back" d="M687 131H620"/>
+    <path class="back" d="M254 260V169"/>
+    <path d="M498 169V260"/>
+    <path d="M309 314H375"/>
+    <path d="M619 314H685"/>
+    <path d="M808 369V460"/>
+    <path d="M687 514H620"/>
+    <path d="M377 514H310"/>
+    <path class="back" d="M67 514H26V114H67"/>
+  </g>
+  <text x="268" y="202" class="signal">Latest RGB</text>
+  <text x="514" y="202" class="signal" style="fill:#294751">Every servo tick</text>
+  <text x="824" y="406" class="signal" style="fill:#294751">Episodes</text>
+  <text x="0" y="0" transform="translate(18 360) rotate(-90)" class="signal">Predictions</text>
+
+  <text x="68" y="38" class="label">01  /  CONTROL</text>
+  <path class="wire wide" d="M569 31h42"/>
+  <text x="624" y="37" class="signal" style="fill:#294751">Commands</text>
+  <path class="wire back wide" d="M810 31h-42"/>
+  <text x="822" y="37" class="signal">Feedback</text>
+  <rect x="68" y="60" width="240" height="108" rx="8" class="node"/>
+  <rect x="378" y="60" width="240" height="108" rx="8" fill="#132f38"/>
+  <rect x="688" y="60" width="240" height="108" rx="8" class="node"/>
+  <g class="name">
+    <text x="188" y="108">Policy</text>
+    <text x="498" y="108" class="active">Servo<tspan class="wide"> · 200 Hz</tspan></text>
+    <text x="808" y="108">Robot</text>
+  </g>
+  <g class="detail">
+    <text x="188" y="140">Leader, Quest or model</text>
+    <text x="498" y="140" class="light">Joint and jaw control</text>
+    <text x="808" y="140">PiPER-X or MockArm</text>
+  </g>
+
+  <text x="68" y="249" class="label" style="fill:#087064">02  /  RECORD</text>
+  <rect x="68" y="262" width="240" height="106" rx="8" class="node"/>
+  <rect x="378" y="262" width="240" height="106" rx="8" fill="#086e62"/>
+  <rect x="688" y="262" width="240" height="106" rx="8" class="node"/>
+  <g class="name">
+    <text x="188" y="308"><tspan class="wide">Three cameras</tspan><tspan class="compact">RGB-D</tspan></text>
+    <text x="498" y="308" class="active">Recorder<tspan class="wide"> · 30 Hz</tspan></text>
+    <text x="808" y="308">Dataset</text>
+  </g>
+  <g class="detail">
+    <text x="188" y="340">RGB + aligned depth</text>
+    <text x="498" y="340" class="active">Frames and telemetry</text>
+    <text x="808" y="340">LeRobot v3 + Arrow</text>
+  </g>
+
+  <text x="68" y="450" class="label" style="fill:#80510d">03  /  LEARNING</text>
+  <rect x="68" y="462" width="240" height="106" rx="8" class="node"/>
+  <rect x="378" y="462" width="240" height="106" rx="8" fill="#805015"/>
+  <rect x="688" y="462" width="240" height="106" rx="8" class="node"/>
+  <g class="name">
+    <text x="188" y="508">Serve</text>
+    <text x="498" y="508" class="active">Fine-tune</text>
+    <text x="808" y="508">Export</text>
+  </g>
+  <g class="detail">
+    <text x="188" y="540">WebSocket · local</text>
+    <text x="498" y="540" class="active">π0.5 or LaWAM</text>
+    <text x="808" y="540">Split by episode</text>
+  </g>
+</svg>

@@ -2,40 +2,41 @@
 
 # PiperX-Infra
 
-<strong>PiPER-X control, full-rate telemetry and RGB-D recording for robot learning</strong>
+**PiPER-X control, RGB-D recording and policy deployment for robot learning**
 
-<h3>
-<a href="#quick-start">Quick start</a> ·
-<a href="docs/Hardware.md">Hardware</a> ·
-<a href="webpage/README.md">Station page</a> ·
-<a href="docs/MEASUREMENTS.md">Measurements</a>
-</h3>
+[Quick start](#quick-start) · [Pipeline](#pipeline) · [Hardware](docs/Hardware.md) · [Station](webpage/README.md) · [Measurements](docs/MEASUREMENTS.md)
+
+[![PiPER-X in MuJoCo with a tool path, wrist RGB, side depth and two feedback traces](docs/assets/arm.webp)](docs/assets/arm.mp4)
+
+*MuJoCo simulation · 200 Hz mock arm feedback · 30 fps video* &nbsp; · &nbsp; [Watch MP4 · 8 s](docs/assets/arm.mp4)
 
 </div>
 
----
-
 ## Overview
 
-**PiperX-Infra** runs one PiPER-X station. A leader arm, Quest 3 controller or learned policy
-produces timed waypoints. One servo sends the commands and publishes measured feedback.
-A recorder pairs those signals with three RGB-D views. The same interfaces support a simulated
-arm with feedback lag and MuJoCo rendering. Applications supply the task and success criteria.
+**PiperX-Infra** runs one PiPER-X station. Drive the arm with a leader, a Quest controller
+or a learned policy. Record three RGB-D views alongside measured joints and sent commands,
+then export episodes for training. The same control interface runs on a physical PiPER-X or
+a simulated arm.
 
-```mermaid
-flowchart LR
-    Human["Leader or Quest"] -->|Action| Servo["200 Hz servo"]
-    Model["Model policy"] -->|Action| Servo
-    Servo <-->|Commands and feedback| Arm["PiPER-X or MockArm"]
-    Servo -->|Every tick| Ring["Servo history"]
-    Ring --> Rec["30 Hz recorder"]
-    Ring -->|Measured state| Model
-    Cameras["3 RGB-D cameras"] -->|Shared frames| Rec
-    Cameras -->|RGB| Model
-    Rec --> Dataset["LeRobot + Arrow"]
-    Dataset -->|Export| Bench["Training and serving"]
-    Bench -->|Predictions| Model
-```
+The demo uses a scripted joint trajectory. The green trace follows the tool tip. The wrist
+image, side depth map and plots come from the same simulated motion.
+
+## Pipeline
+
+[![Control, recording and learning at one PiPER-X station](docs/assets/pipeline.svg)](docs/assets/pipeline.svg)
+
+**Control.** A [policy](src/robot/arm.py) supplies timed waypoints. The [servo](src/robot/servo.py)
+runs independently at 200 Hz and owns the arm connection. It interpolates commands and
+holds position when an action expires.
+
+**Recording.** The [recorder](data_collection/README.md#capture-and-persistence) pairs each
+set of images with arm feedback and keeps every servo tick between frames. The model
+and recorder share an [observation builder](src/camera/cameras.py).
+
+**Learning.** [Export](scripts/data_collection/export.py) splits the data by episode.
+[Fine-tune](scripts/bench/finetune.py) π0.5 or LaWAM, [serve](scripts/bench/serve.py)
+the checkpoint and [run the policy](scripts/bench/run_policy.py) through the same servo.
 
 ## Quick start
 
@@ -60,7 +61,8 @@ whether recording and inference see the same pixels and joint measurements.
 Follow the [hardware guide](docs/Hardware.md) to map cameras, check CAN and start the station.
 With a control program running, open **Live**, choose `Session01` as the dataset and enter the task.
 Record and save an episode. Wait for the episode count to increase, then open **Replay**.
-Inspect the RGB views, depth and arm pose at the same frame.
+Inspect the RGB views, depth and arm pose at the same frame. For teleoperation from a terminal,
+see the [collection command](scripts/data_collection/collect.py).
 
 For an existing recording, the following reads the first frame and counts all servo ticks in episode zero.
 
@@ -98,27 +100,16 @@ MUJOCO_GL=egl python -m scripts.bench.run_policy --arm mock --images mujoco --ta
 
 Use `--images cameras` to exercise station caches with the mock arm. Black frames only test the protocol.
 
-## Pipeline
+## Station
 
-| Stage | Input | Output | Entry |
-| --- | --- | --- | --- |
-| Control | Leader, Quest or model | Timed joint and gripper commands, servo telemetry | [src](src/README.md) |
-| Record | RGB-D, calibration, telemetry, command and task text | Append-only LeRobot v3.0 episodes | [collect](scripts/data_collection/collect.py) |
-| Export | Whole recorded episodes and action source | Training split, optional test split and manifest | [export](scripts/data_collection/export.py) |
-| Fine-tune | Training split, base weights and optional sample starts | π0.5 or LaWAM checkpoint with provenance | [finetune](scripts/bench/finetune.py) |
-| Serve | Checkpoint and its policy contract | Loopback WebSocket server | [serve](scripts/bench/serve.py) |
-| Run | Server, task text and fresh observations | Policy actions through the same control process | [run_policy](scripts/bench/run_policy.py) |
+The [station page](webpage/README.md) shows live views, diagnostics, calibration and replay.
+The browser renders measured and sent poses from MuJoCo geometry using WebGL 2.
+The page reads telemetry and sends no CAN commands.
 
-Only [src/robot](src/robot) sends commands. Policy inference can block while the servo continues
-to interpolate, enforce limits, and hold when an action expires. The recorder and model use
-[the same observation builder](src/camera/cameras.py). The bench consumes exported files
-and serves predictions without importing the collection library.
+[![Replay of a simulated episode showing the recorded arm pose, camera metadata and joint feedback](docs/assets/replay.png)](webpage/README.md#station)
 
-The [station page](webpage/README.md) monitors camera caches and a one-second servo ring in shared memory.
-It calibrates cameras, controls recording and replays saved episodes. WebGL 2 draws the measured and sent
-poses in the browser from a single download of the MuJoCo meshes and joint geometry.
-The page never writes to CAN. Live diagnostics use the current encoder mapping.
-Replay uses the calibration saved with the episode.
+*Replay, frame 74 of a simulated episode. Select a frame to compare the target, sent command
+and measured pose. Switch to RGB or depth to inspect the corresponding camera sample.*
 
 ### Data and timing
 
@@ -210,8 +201,7 @@ The linked guides cover each component and its public interfaces.
 | `datasets/`, `weights/` | Ignored links to the data drive under `~/hdd1/PiperX-Infra/` |
 | `logs/` | Ignored diagnostics, calibration sessions and runtime state |
 
-See [AGENTS.md](AGENTS.md) for repository conventions. Keep recordings, model weights,
-camera serials and logs local.
+Keep recordings, model weights, camera serials and logs local.
 
 ## Acknowledgements
 
