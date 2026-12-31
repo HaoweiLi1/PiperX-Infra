@@ -177,6 +177,8 @@ class Servo:
         if self.fault is None and state.fault is not None:
             # Hold the pose and the grip.
             self.fault = f"Arm hardware fault: {state.fault}"
+        if state.gripper_enabled is False and action is not None and action.gripper_m is not None and due is not None:
+            self.fault = self.fault or "The gripper reports itself disabled"
         # Stale joints say nothing about tracking; they hold the arm through the next clause instead.
         if self.fault is None and not stale and error > self.path_tolerance:
             self.fault = f"Tracking error {np.rad2deg(error):.1f} deg exceeds the path tolerance"
@@ -190,12 +192,25 @@ class Servo:
         if hold is None and due is None:
             hold = "no target" if action is None else "expired target"
         previous_command, previous_gripper = self.command, self.gripper_command
-        goal = None if hold is not None or due is None else due.joints_rad
-        if hold is None and due is not None and due.gripper_m is not None:
-            change = due.gripper_m - self.gripper_command
-            self.gripper_command += float(
-                np.clip(change, -self.gripper_speed * self.period_s, self.gripper_speed * self.period_s)
-            )
+        goal, opening = (due.joints_rad, due.gripper_m) if hold is None else (None, None)
+        jaw_step = self.gripper_speed * self.period_s
+        if action is not None and action.source == "policy" and not action.planned:
+            # Recompute a model interval's travel from feedback on every tick. A single untimed
+            # waypoint streams at the servo rate. The command itself still follows the normal ramp.
+            interval = action.period_s or self.period_s
+            if goal is not None:
+                if action.period_s:
+                    ramp_s = min(interval, self.max_speed / self.max_acceleration)
+                    travel = self.max_acceleration * ramp_s * (interval - ramp_s / 2)
+                else:
+                    travel = self.max_speed * self.period_s
+                goal = np.clip(goal, state.joints_rad - travel, state.joints_rad + travel)
+            if opening is not None:
+                travel = self.gripper_speed * interval
+                measured = min(state.gripper_m, self.gripper_max_m)
+                opening = np.clip(opening, measured - travel, measured + travel)
+        if opening is not None:
+            self.gripper_command += float(np.clip(opening - self.gripper_command, -jaw_step, jaw_step))
         if goal is not None and action.planned:
             velocity = (goal - self.command) / self.period_s
             step = self.max_acceleration * self.period_s

@@ -1480,6 +1480,8 @@ def test_motion_refuses_the_gripper_while_it_reports_itself_disabled():
     try:
         with pytest.raises(ValueError, match="disabled"):
             motion.request("act", action=waypoint(None, 0.03, "program", time.monotonic(), float("inf")))
+        with pytest.raises(ValueError, match="disabled"):
+            motion.request("act", action=waypoint(home + 0.05, 0.03, "policy", time.monotonic(), 0.5))
         assert motion.status()["fresh"] and motion.row["command_gripper_m"] == pytest.approx(0.05)
     finally:
         motion.close()
@@ -1598,3 +1600,45 @@ def test_recording_dispatch_only_stops_on_explicit_stop(monkeypatch):
     assert calls == ["reach"]
     assert client.post("/recording", json=dict(action="stop")).status_code == 200
     assert calls == ["reach", "stop"]
+
+
+@pytest.mark.parametrize("period_s", [0.1, 0.05])
+def test_policy_advances_from_measured_joint_and_jaw_motion(monkeypatch, tmp_path, period_s):
+    from src.robot.arm import Action
+
+    _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
+    goal = home + [0.4, 0, 0, 0, 0, 0]
+    action = Action(np.tile(goal, (4, 1)), np.full(4, 0.08), "policy", clock(), 0.5, period_s=period_s)
+    with monkeypatch.context() as blocked:
+        blocked.setattr(arm, "send", lambda *args: None)
+        for _ in range(2):
+            servo.set_action(dataclasses.replace(action, start_s=clock()))
+            servo_ticks(servo, clock, 100)
+        assert home[0] < servo.command[0] < goal[0]
+        assert 0.02 < servo.gripper_command < 0.08
+        assert servo.command[0] - home[0] == pytest.approx(servo.max_acceleration * period_s**2 / 2)
+        assert servo.gripper_command - 0.02 == pytest.approx(servo.gripper_speed * period_s)
+        np.testing.assert_array_equal(rows[99]["command_rad"], rows[-1]["command_rad"])
+        assert rows[99]["command_gripper_m"] == rows[-1]["command_gripper_m"]
+    for _ in range(4):
+        servo.set_action(dataclasses.replace(action, start_s=clock()))
+        servo_ticks(servo, clock, 100)
+    np.testing.assert_allclose(arm.read().joints_rad, goal, atol=1e-6)
+    assert arm.gripper_m == pytest.approx(0.08)
+    speed = np.diff([row["command_rad"] for row in rows], axis=0) / servo.period_s
+    assert np.abs(speed).max() <= servo.max_speed + 1e-9
+    assert np.abs(np.diff(speed, axis=0)).max() <= servo.max_acceleration * servo.period_s + 1e-9
+
+
+def test_disabled_gripper_interrupts_a_combined_action(monkeypatch, tmp_path):
+    _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
+    servo.set_action(waypoint(home + 0.1, 0.04, "policy", clock(), 0.5))
+    servo_ticks(servo, clock, 5)
+    opening = servo.gripper_command
+    read = arm.read
+    monkeypatch.setattr(arm, "read", lambda: dataclasses.replace(read(), gripper_enabled=False))
+    servo_ticks(servo, clock, 30)
+    assert "gripper" in rows[5]["hold"] and not np.any(servo.velocity)
+    assert servo.fault == rows[5]["hold"]
+    assert servo.gripper_command == opening
+    assert np.all(servo.command < home + 0.1)

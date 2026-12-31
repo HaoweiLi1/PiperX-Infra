@@ -12,8 +12,8 @@ reflects its effect. Neither publication nor shutdown needs a running reader.
   measured joints are farther than `start_tolerance_rad` from its start (`START_REFUSAL`; the program sees
   `StartDrifted` and may continue from the measured joints). Any other action replaces the current one; the servo
   moves toward it within its limits and holds once it runs out, so a program that stalls holds the arm. While a
-  planned action runs, others are refused. One that moves only the jaws is refused while the gripper reports
-  itself disabled.
+  planned action runs, others are refused. A request that commands the jaws is refused while the gripper
+  reports itself disabled. Streamed actions have no reply and use the servo tick feedback.
 - `stop`: the jaws keep their current command, and a running planned action brakes to
   rest along its own waypoints with the servo's hold deceleration, so it stops as soon as any hold does but
   stays on the checked path (dropping the trajectory left the path by 3-5 mm of TCP in simulation).
@@ -137,7 +137,7 @@ class Control:
             servo.set_action(action)
             self.index, self.stopping, self.plan, self.plan_state = 0, False, number, "running"
             return None
-        if action.joints_rad is None and servo.feedback.gripper_enabled is False:
+        if number is not None and action.gripper_m is not None and servo.feedback.gripper_enabled is False:
             return "The gripper reports itself disabled"
         servo.set_action(action)
         if action.gripper_m is not None:
