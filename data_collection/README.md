@@ -1,4 +1,4 @@
-# data_collection：录制和训练集导出
+# Recording and export
 
 ## 作用
 

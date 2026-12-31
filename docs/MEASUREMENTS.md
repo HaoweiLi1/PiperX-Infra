@@ -1,10 +1,28 @@
-# 真机和离线测量记录
+# Measurements
+
+## Model client timing · 2026-12-31
+
+Each checkpoint ran through the loopback WebSocket client with three rendered RGB views and a mock arm.
+One GPU served each model after the two-GPU short run. Times below measure the client call after rendering,
+including transport and model execution. Six requests per model are enough to exercise the interface.
+They do not establish sustained throughput, physical tracking or task performance.
+
+| Model | First call | Range of next five | Response shape | Observation age at first rejection |
+| --- | --- | --- | --- | --- |
+| π0.5 | 502 ms | 119–123 ms | 10 × 7 | 520 ms |
+| LaWAM | 745 ms | 95–102 ms | 8 × 7 | 765 ms |
+
+The configured four steps at 10 Hz cover 400 ms. Both first responses arrived after that window.
+The client skipped them and requested fresh observations. Subsequent predictions changed measured mock
+joints and rendered views. The first call excludes model loading time.
+
+## Station measurements · 2026-11-20 to 2026-12-03
 
 2026-11-20 到 12-03 在当时的工位上做的测量，按时间写下，不再更新。现在的限值和设置（`config/robot.yaml`）以它们为依据：
 改限值要有这样的跟踪证据。之后的改动（12-03 的统一限值、控制进程里的主从示教、12-08 以后的录制器）没有再上真机，
 现在还缺什么见 [src/README.md](../src/README.md#没有验证过的)。
 
-- 文中的“演示”“demo 任务”“演示页”“ROS 链路”“交接状态”“手持物体”是当时的程序和功能，代码已不在仓库里，只在 git 历史里。
+- 文中的“演示”“demo 任务”“演示页”“ROS 链路”“交接状态”“手持物体”是当时的程序和功能，这些旧程序不随当前版本分发。
 - 这些测量的每拍记录不在本机，这里只留数字。
 
 - 2026-12-03 的统一限值（170 度/秒、720 度/秒²、偏差停止 30 度、夹爪力 5 N、固件速度 100%）只在模拟机械臂上跑过；
@@ -86,8 +104,7 @@
   - 夹爪手指的实际长度没有量过。触板拟合出的 180 mm 是当时探针尖端的位置，不能拿来和模型的手指比；按 −2.0 度算，当天录制里
     模型指尖最低会到桌面以下约 14 mm，腕部画面里的指尖也比模型短，要用尺子量。
   - 固定相机看到的桌面倾斜 12.8 度，而 2026-11-16 标定当时板面只倾斜 0.8 度，所以相机很可能在那之后动过，要重新标定。
-  修正值还没有改：它同时决定 READY 和桌面坐标，要先在真机上重测。做法：用固定相机做一次手眼标定，
-  按 `joint_check` 改修正值，用同一批采样重解。之后量手指长度，容差收回 5 mm，重做腕部相机标定。
+  工位保留现有映射、READY 和桌面坐标。上述数字只作偏差记录，未据此改动零位、示教姿态或桌面碰撞容差。
   在那之前桌面保护很弱；`tests/test_infra.py` 里按 5 mm 写的检查（`collision_model_reports`）用自己的 5 mm 设置运行。
   机械臂碰自己的容差 2026-12-03 单独收回 5 mm：当天 13 段录制的 10,638 个实测姿态没有一个自碰接触；4,000 个随机姿态里
   它找出 78 个自碰，50 mm 只找出 2 个。

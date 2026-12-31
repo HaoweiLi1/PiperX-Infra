@@ -874,6 +874,86 @@ def test_server_keeps_one_episode_while_another_client_connects(monkeypatch):
     serve(policy, {"fps": 10}, 0)
 
 
+def test_policy_stops_on_fault_and_rejects_nonfinite_local_predictions():
+    from src.policy.model import PROTOCOL, ModelPolicy
+    from src.robot.arm import ActionRejected
+    from src.utils.dataset import ACTION_CONTRACT
+
+    metadata = dict(protocol=PROTOCOL, inference="chunk", fps=10, action_contract=ACTION_CONTRACT)
+    calls = []
+    model = SimpleNamespace(metadata=metadata, infer=lambda request: calls.append(request) or np.full((1, 7), np.inf))
+    policy = ModelPolicy(model, lambda row: {}, "test", np.tile([-1, 1], (6, 1)), 0.1)
+    with pytest.raises(ActionRejected, match="tracking"):
+        policy.act(dict(t_s=1, fault="tracking"), 1)
+    assert not calls
+    with pytest.raises(ValueError, match="finite"):
+        policy.act(dict(t_s=2), 2)
+
+
+def test_station_policy_checks_inputs_before_opening_arm_and_skips_ready_motion(monkeypatch):
+    import sys
+    import time
+
+    from scripts.bench import run_policy
+    from src.camera.cameras import StaleObservation
+    from src.policy.model import PROTOCOL
+    from src.utils.dataset import ACTION_CONTRACT, view_shapes
+
+    metadata = dict(protocol=PROTOCOL, inference="chunk", fps=10, action_contract=ACTION_CONTRACT,
+                    views=[f"observation.images.{key}" for key in view_shapes()], robot_type="piper_x",
+                    action_source="servo_command")
+    opened = []
+    client = SimpleNamespace(metadata=metadata, close=lambda: None)
+    monkeypatch.setattr(run_policy, "PolicyClient", lambda *args: client)
+    delay = 1.0
+
+    def reader(shape):
+        return lambda: (np.zeros((*shape, 3), np.uint8), time.monotonic() - delay)
+
+    monkeypatch.setattr(run_policy, "cache_readers", lambda: {k: reader(s) for k, (s, _) in view_shapes().items()})
+    arm = SimpleNamespace(close=lambda: None, row={"fault": "test fault"}, require_running=lambda: None)
+    monkeypatch.setattr(run_policy, "open_arm", lambda *args: opened.append(args[:2]) or arm)
+    args = ["run_policy", "--arm", "real", "--task", "test"]
+    for options in (["--images", "cameras"], ["--confirm-clear"], ["--confirm-clear", "--images", "mujoco"]):
+        monkeypatch.setattr(sys, "argv", args + options)
+        with pytest.raises(SystemExit):
+            run_policy.main()
+    monkeypatch.setattr(sys, "argv", args + ["--images", "cameras", "--confirm-clear"])
+    with pytest.raises(StaleObservation):
+        run_policy.main()
+    delay = 0.0
+    for key, value in (("robot_type", "piper_x_simulated"), ("action_source", None), ("inference", "select_action")):
+        with monkeypatch.context() as trial:
+            trial.setitem(metadata, key, value)
+            with pytest.raises(ValueError):
+                run_policy.main()
+    assert not opened
+    from src.robot.arm import ActionRejected
+
+    with pytest.raises(ActionRejected, match="test fault"):
+        run_policy.main()
+    assert opened == [("policy", "real")]
+
+    # With a healthy row, the first observation must use the measured pose. No move_joints exists on this arm.
+    arm.row = dict(fault=None, measured_rad=np.array([0, 1, -1, 0, 0, 0]), measured_gripper_m=0.03,
+                   t_s=time.monotonic(), feedback_stamp_s=time.monotonic())
+
+    def infer(observation):
+        np.testing.assert_allclose(observation["observation.state"], [0, 1, -1, 0, 0, 0, 0.03])
+        assert all(view in observation for view in metadata["views"])
+        return np.tile(observation["observation.state"], (4, 1))
+
+    def accept(action):
+        assert action.source == "policy"
+        arm.row["fault"] = "done"
+
+    client.infer = infer
+    arm.act = accept
+    with pytest.raises(ActionRejected, match="done"):
+        run_policy.main()
+    assert opened == [("policy", "real")] * 2
+
+
 def test_pi05_missing_base_does_not_return_a_random_policy(tmp_path, monkeypatch):
     """A moved or broken base must fail before a LoRA adapter can be served."""
     from lerobot.policies.pi05.modeling_pi05 import PI05Policy
@@ -881,3 +961,17 @@ def test_pi05_missing_base_does_not_return_a_random_policy(tmp_path, monkeypatch
     monkeypatch.setattr(PI05Policy, "__init__", lambda self, config: None)
     with pytest.raises(OSError, match="model.safetensors"):
         PI05Policy.from_pretrained(tmp_path, config=object())
+
+
+def test_late_prediction_cannot_start_motion_in_the_hold_interval(monkeypatch):
+    from src.policy import model
+    from src.utils.dataset import ACTION_CONTRACT
+
+    clock = iter((0.0, 0.51, 0.52, 0.64))
+    monkeypatch.setattr(model, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    metadata = dict(protocol=model.PROTOCOL, inference="chunk", action_contract=ACTION_CONTRACT,
+                    fps=10, n_action_steps=4)
+    client = SimpleNamespace(metadata=metadata, infer=lambda request: np.zeros((10, 7)))
+    policy = model.ModelPolicy(client, lambda row: {}, "test", np.tile([-1, 1], (6, 1)), 0.1)
+    assert policy.act(dict(t_s=0), 0) is None
+    assert policy.act(dict(t_s=0.52), 0.52).start_s == pytest.approx(0.62)

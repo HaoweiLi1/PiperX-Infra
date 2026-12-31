@@ -18,10 +18,9 @@ from lerobot.datasets import LeRobotDataset
 
 from src.camera.cameras import CameraViews, Reader, StaleObservation
 from src.utils.config import load
-from src.utils.dataset import features, validate_layout, view_shapes
+from src.utils.dataset import ROBOT_TYPES, features, validate_layout, view_shapes
 from src.utils.paths import ORIGINAL_DIR
 
-ROBOT_TYPES = {False: "piper_x", True: "piper_x_simulated"}  # Simulated arm -> the dataset's robot type.
 WRITER_THREADS_PER_VIEW = 4  # Image writer threads per view, as LeRobot's own recorder uses.
 
 

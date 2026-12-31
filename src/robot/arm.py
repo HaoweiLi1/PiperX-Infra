@@ -25,7 +25,7 @@ SOURCES = ("teleop", "policy", "program", "check")
 class ArmState:
     """Measured joints (rad), gripper opening (m) and the host monotonic time they were received (s).
 
-    The optional fields are what the recorder stores next to the positions when the arm reports them:
+    Optional feedback for telemetry, outside the seven-value dataset state:
     joint velocities (rad/s), joint torques (N m), gripper force (N) and whether the gripper is enabled.
     `fault` names the hardware faults the joint drivers and the gripper report, None when there are none.
     """
@@ -84,7 +84,7 @@ class Action:
     # exactly, one per tick, and Stop brakes along them. All others are smoothed by the servo.
     planned: bool = False
     freeze: bool = False  # First stop the command where it is (a released teleoperation deadman).
-    details: dict | None = None  # Flags of the policy that the recorder stores with each command.
+    details: dict | None = None  # Policy flags in servo telemetry.
 
     def at(self, now_s: float) -> Setpoint | None:
         """Return what is due now, or None once the action has run out."""

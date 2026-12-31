@@ -1,3 +1,3 @@
 # A model as a policy on the servo (src.policy.model, scripts.bench.run_policy). Read through src.utils.config.load.
 hold_after_chunk_s: 0.3  # After a chunk's last action the arm keeps that target this long, seconds, then holds.
-ready_joints_deg: [0.0, 62.512, -66.452, 83.0, 0.0, 0.0]  # Pose the arm is brought to before and after a run.
+ready_joints_deg: [0.0, 62.512, -66.452, 83.0, 0.0, 0.0]  # Initial pose of the mock policy run.

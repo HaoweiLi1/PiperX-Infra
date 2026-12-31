@@ -29,7 +29,7 @@ to check against them. Use a skill when it helps or when the user's instructions
 
 ## Structure
 
-- The [project map](README.md#结构) says what belongs where. Read it and the owning directory's README before
+- The [project map](README.md#structure) says what belongs where. Read it and the owning directory's README before
   editing a layer. New root files or top-level folders need approval.
 - `src`, `data_collection` and `bench` never import `scripts`, `tests` or `webpage`. `src` imports neither
   application library, and those two do not import each other: they meet at the dataset layout, the checkpoint
@@ -51,9 +51,9 @@ to check against them. Use a skill when it helps or when the user's instructions
 ## Extending the station
 
 - Reuse the current entry and contracts when only the model or sensor changes
-  ([where each component connects](README.md#换一个组件改哪里)). Other projects connect through the policy protocol or
+  ([where each component connects](README.md#extension-points)). Other projects connect through the policy protocol or
   LeRobot datasets; never import from another checkout.
-- The [interfaces](README.md#现状和路线) are judged on their own, not by a downstream project, a trained model or the
+- The [interfaces](README.md#validation) are judged on their own, not by a downstream project, a trained model or the
   real arm. Report mock control, rendering, data round trips, training and hardware as separate results.
 - Try a new policy on the simulated arm first: rendered observations for the closed loop, camera caches for camera
   integration, black frames only for the protocol.

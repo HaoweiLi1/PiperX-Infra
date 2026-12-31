@@ -52,10 +52,14 @@ class CameraViews:
         now = time.monotonic()
         if now - stamp_s > self.max_age_s["arm"]:
             raise StaleObservation("The arm's feedback is stale")
+        return observation(self.read_images(), joints_rad, opening_m)
+
+    def read_images(self) -> dict[str, np.ndarray]:
+        """Read fresh RGB views at recording size, including for a preflight without an open arm."""
         images = {}
         for view, read in self.readers.items():
             picture, received_s = read()
-            if now - received_s > self.max_age_s["picture"]:
+            if time.monotonic() - received_s > self.max_age_s["picture"]:
                 raise StaleObservation(f"The {view} view is stale")
             source, size = self.sizes[view]
             if picture.shape != (*source, 3) or picture.dtype != np.uint8:
@@ -63,7 +67,7 @@ class CameraViews:
             if source != size:
                 picture = cv2.resize(picture, size[::-1], interpolation=cv2.INTER_AREA)
             images[view] = np.ascontiguousarray(picture)
-        return observation(images, joints_rad, opening_m)
+        return images
 
 
 @contextmanager

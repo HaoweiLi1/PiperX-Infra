@@ -77,7 +77,7 @@ gripper:
   max_opening_m: 0.100
   jog_speed_m_s: 0.20  # Opening rate of every gripper command, metres/second.
 
-# Planned step motions (src.robot.motion: the alignment before leader following, the ready pose before a model).
+# Planned step motions (src.robot.motion: the alignment before leader following, the ready pose for mock policies).
 motion:
   # The measured joints must arrive within this after a planned motion, seconds.
   arrival_timeout_s: 2.0
@@ -96,7 +96,7 @@ tcp_offset: [0.0, 0.0, 0.1145, 0.0, 0.0, 1.5707963]
 # Encoder-to-model mapping of the joint origins: model angle = encoder angle + offset. It is used only where a
 # model is built (MuJoCo, IK, FK) and never added to a command; encoder values and firmware zeros are unchanged.
 # The offsets come from the horizontal Reset pose the operator taught on 2026-11-17 (docs/MEASUREMENTS.md). The J4
-# entry is about 10 degrees off (same document); it is corrected from a hand-eye joint check on the arm.
+# entry is about 10 degrees off (same document); zero correction is out of scope.
 pose_calibration:
   name: operator-reset-reference-20261117
   enabled: true

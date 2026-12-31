@@ -1,4 +1,4 @@
-# webpage：页面
+# Station and Quest pages
 
 | 路径 | 内容 | 端口 |
 | --- | --- | --- |
@@ -28,7 +28,7 @@
   录制也可以不经页面，直接由采集程序的任务标记开始和保存。
 - 头显页面由采集程序的 quest3 输入启动；`quest/vendor/` 是 A-Frame 和手柄模型（4 MB），头显离线时要用。
 - 机械臂停住不跟随时，头显页面显示 `ARM HOLDS` 和 servo 给的原因：浏览器里在状态卡的消息行，头显里在右手柄的提示上，
-  这时按着握键也显示。怎样恢复见[防护和限值](../README.md#防护和限值)。
+  这时按着握键也显示。怎样恢复见[防护和限值](../README.md#control-limits)。
 
 回看数据集不用页面，用 LeRobot 自带的 `lerobot-dataset-viz`（Rerun 查看器）：
 

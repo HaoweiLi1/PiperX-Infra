@@ -16,13 +16,14 @@ per request. In real time, act() predicts from the first servo row at or after t
 The control process continues to tick during inference. Times are monotonic seconds.
 """
 
+import logging
 import time
 import urllib.request
 from typing import Callable, Protocol
 
 import numpy as np
 
-from src.robot.arm import Action
+from src.robot.arm import Action, ActionRejected
 from src.utils.config import load
 from src.utils.dataset import ACTION_CONTRACT
 
@@ -39,6 +40,14 @@ class Model(Protocol):
     def infer(self, observation: dict) -> np.ndarray:
         """Return actions of shape (horizon, 7)."""
         ...
+
+
+def checked_actions(values) -> np.ndarray:
+    """Reject malformed predictions before clipping can turn infinity into a joint limit."""
+    actions = np.asarray(values, dtype=np.float64)
+    if actions.ndim != 2 or actions.shape[1] != 7 or not len(actions) or not np.isfinite(actions).all():
+        raise ValueError("The model must return a nonempty finite (horizon, 7) action array")
+    return actions
 
 
 class PolicyClient:
@@ -62,10 +71,7 @@ class PolicyClient:
         inputs = dict(observation)
         if self.random is not None:
             inputs["sampling_seed"] = int(self.random.integers(np.iinfo(np.int64).max))
-        actions = np.asarray(self.client.infer(inputs)["actions"], dtype=np.float64)
-        if actions.ndim != 2 or actions.shape[1] != 7 or not len(actions) or not np.isfinite(actions).all():
-            raise ValueError("The server must return a nonempty finite (horizon, 7) action array")
-        return actions
+        return checked_actions(self.client.infer(inputs)["actions"])
 
     def close(self):
         """Close the socket of the upstream client."""
@@ -104,13 +110,15 @@ class ModelPolicy:
         self.next_s = -np.inf
         self.raw: np.ndarray | None = None  # The model's own actions of the latest prediction, before clipping.
         self.chunks = 0
+        self.last_inference_s = 0.0
         self.inference_s = 0.0  # Time spent in predictions, for the mean the program reports.
 
     def predict(self, state: dict) -> Action:
         """Predict once from a servo row, with the first action due one period after observation."""
         started = time.monotonic()
-        self.raw = np.asarray(self.model.infer(dict(self.observe(state), task=self.task)), float)
-        self.inference_s += time.monotonic() - started
+        self.raw = checked_actions(self.model.infer(dict(self.observe(state), task=self.task)))
+        self.last_inference_s = time.monotonic() - started
+        self.inference_s += self.last_inference_s
         actions = self.raw[: self.execute_steps]
         self.chunks += 1
         return Action(np.clip(actions[:, :6], *self.joint_limits.T), np.clip(actions[:, 6], 0.0, self.gripper_max_m),
@@ -125,8 +133,15 @@ class ModelPolicy:
     def act(self, state: dict, now_s: float) -> Action | None:
         """Predict one chunk when due. Repeated or older rows cannot restart the current chunk."""
         self.require_chunk()
+        if state.get("fault"):
+            raise ActionRejected(state["fault"])
         if state["t_s"] < self.next_s:
             return None
         action = self.predict(state)
         self.next_s = state["t_s"] + len(action.joints_rad) * self.action_period_s
+        # The hold interval may keep an existing target alive, but cannot start a late prediction.
+        if now_s + self.last_inference_s >= self.next_s:
+            logging.warning("Skipped prediction after its last scheduled waypoint (%.0f ms old)",
+                            1000 * (now_s + self.last_inference_s - state["t_s"]))
+            return None
         return action

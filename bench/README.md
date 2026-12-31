@@ -1,4 +1,4 @@
-# bench：微调和策略服务
+# Fine-tuning and serving
 
 ## 作用
 
@@ -56,7 +56,7 @@
   导出之后改动那些文件查不出来。基座的摘要只覆盖 `config.json`，不覆盖权重。
 - 每个 checkpoint 里的 `policy_contract.json`：`action_contract`、`action_source`（[动作来源](../data_collection/README.md#仿真数据接入)）、`inference`（`chunk`）、`fps`、`views`、`robot_type`、
   `instruction_mode`、`neutral_instruction`、`dataset`。主训练进程在每次更新 `last` 指针前写入契约。
-  `action_source` 原样保留导出时的声明，导出和 `--dry-run` 都不能证明声明是对的；清单没有声明时为 `null`，不能据此认定动作经过限速。
+  `action_source` 原样保留导出时的声明，导出和 `--dry-run` 都不能证明声明是对的；清单或 checkpoint 缺少合法声明时拒绝使用。
   服务读它，客户端 `src/policy/model.py` 不认就拒绝连接。
 - π0.5 的 checkpoint 是 LoRA 适配器，服务时加载到它记下的基座上（运行目录的 `base/`），所以运行目录和
   `weights/pi05_base` 都要在。
@@ -65,12 +65,13 @@
 - `chunk` 推理：一次应答是一段，`chunk_size` 是它的步数，客户端执行前 `n_action_steps` 步，最后一步到点时再取观测做下一次预测。
   路点按观测时刻计时，第一步在观测之后一个动作周期（10 Hz 时 0.1 秒）到期。`servo_command` 的第 0 步是观测那一刻已经下发的
   指令，所以服务去掉它，从第 1 步开始应答：π0.5 预测 10 步、应答 9 步，LaWAM 预测 8 步、应答 7 步。这项对齐只在 `server.py`
-  做一次，客户端和别的策略服务不用再移。`policy_target`、来源为 `null` 或没有这一项的 checkpoint 从第 0 步开始应答。
+  做一次，客户端和别的策略服务不用再移。`policy_target` 从第 0 步开始应答。
 - `select_action` 推理：一次应答只有一步，取自模型自己的队列，不做上面的对齐。这时 `chunk_size` 是模型一次预测的步数，
   `n_action_steps` 是队列每次装入的步数，都不是应答的步数。客户端只能用 `predict(row)` 逐次调用，实时运行要求 `chunk`。
 - `n_action_steps` 是 checkpoint 训练时的设置，`serve --execute-steps` 可以换；小于 1 或大于 `chunk_size` 时，加载就报错。
 - 模型的动作先裁到关节限位和夹爪量程内再交给机械臂。
   `run_policy` 通过 `follow` 调用 `ModelPolicy.act`。到期后用第一条满足时间要求的反馈做预测，推理期间由独立控制进程继续执行当前动作。
+  收到回复时若本次要执行的路点已全部到期，丢弃这一段并用新观测再预测。保持时间只用于已经下发的动作。
   推理或控制出错时向调用方抛出异常，退出时报告平均推理耗时。
   一个连接是一个回合，连接时模型状态清零。同一模型一次只接一个回合，防止相对动作引用另一条连接的关节状态。传输用 OpenPI 的 WebSocket 客户端和 msgpack。
 - 训练进程遇到两种见过的偶发崩溃（CUDA illegal memory access、SIGSEGV）时，从最后保存的步数起一个新进程续跑；
@@ -89,11 +90,33 @@ python -m scripts.bench.serve weights/finetuned/pi05/<时间>/run/checkpoints/la
 MUJOCO_GL=egl python -m scripts.bench.run_policy --arm mock --images mujoco --task "指令文字"
 ```
 
-`--images` 可选 `black`（默认，协议测试）、`mujoco`（模拟臂实测位姿渲染）、`cameras`（读取工位缓存）。三者都只控制模拟臂。
+`--images` 可选 `black`（默认，协议测试）、`mujoco`（模拟臂实测位姿渲染）、`cameras`（读取工位缓存）。模拟臂可用这三种输入。
 
 显卡数是 `run.gpus`；换显卡数或每卡批量时，`global_batch` 要是两者乘积的整数倍。检查：`MUJOCO_GL=egl python -m pytest tests/test_bench.py`。
 
+## Station entry
+
+Physical execution remains unverified. The following command can enable and move the arm.
+Use only after station commissioning, with an operator, an unobstructed workspace and a hardware stop.
+Start the camera workers and a trusted local checkpoint server separately. Test with the mock arm first.
+
+```bash
+python -m scripts.bench.run_policy --arm real --images cameras --confirm-clear --task "Hold position."
+```
+
+The task text is model input, never a stop command. The client checks the three camera caches, chunk mode,
+`piper_x` robot type, view names, action source, units and rate before opening CAN. A simulated checkpoint
+is refused. After enable, the policy observes actual encoder angles in radians and jaw width in metres.
+There is no automatic move to the mock ready pose. Stale observations end the run. A latched fault ends
+the model session on the next control read. Ctrl-C exits the application.
+
 ## 已经验证的
+
+2026-12-31，两张 RTX 5090，离线合成样本。用 MuJoCo 渲染 96 帧三路 RGB，10 Hz 写入和导出，
+`action_source=policy_target`。两个模型依次运行 `--smoke --steps 4`，每个模型进行一次 64 帧的优化器更新。
+分别检查了 checkpoint 中的相对关节角、绝对夹爪和动作还原顺序，重新加载权重后通过本机 WebSocket 连接模拟臂。
+每个模型连发 6 次请求，检查输出有限、后续实测状态和三路渲染均变化。耗时见[测量记录](../docs/MEASUREMENTS.md)。
+这项测试只验证接口连通性。训练器在梯度累积期间给出学习率调度顺序警告，短跑不用于评价收敛。
 
 2026-12-12，本机：
 
@@ -116,10 +139,6 @@ MUJOCO_GL=egl python -m scripts.bench.run_policy --arm mock --images mujoco --ta
 
 ## 没有验证过的
 
-- **这个仓库里还没有跑过一次微调**：训练进程、两张 5090 上每张 8 帧的显存、π0.5 的分词器包装、LaWAM 用两路主视角的模型前向、
-  服务加载 LoRA checkpoint，都没有实际运行。先用 `--smoke` 跑一次。
-- LaWAM 以前只用一路主视角训练过；两路主视角是按它的配置接口接的，只用合成帧检查过数据加载。
-- 没有在真实录制上训练过。模型没有在真机上运行过，`run_policy` 只接受 `--arm mock`，相机缓存接口只用合成图像检查过。
-- 动作时刻的对齐没有在训练出的模型、真实的推理耗时和真机上测过。对齐后仍有滞后（上面的测量），回复越慢滞后越大。
-  `policy_target` 的到期时刻由数据的来源决定，这里不知道，现在的时序对它可能偏晚。
-- 没有评测，所以没有成功率。
+- 没有跑完整训练预算，也没有在真实录制上训练或评测任务成功率。
+- 真机入口使用替身测试了启动条件、观测和故障退出。没有接入物理设备，未测相机帧龄、实际跟踪、制动距离和端到端时延。
+- `policy_target` 的到期时刻由数据来源决定，需要由提供者确认。

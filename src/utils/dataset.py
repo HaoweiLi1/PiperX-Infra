@@ -10,6 +10,7 @@ import numpy as np
 from src.robot.arm import JOINTS
 from src.utils.config import load
 
+ROBOT_TYPES = {False: "piper_x", True: "piper_x_simulated"}  # Simulated arm -> the dataset's robot type.
 ACTION_CONTRACT = "absolute_joint_jaw_m"
 ACTION_SOURCES = ("servo_command", "policy_target")
 TRAINING_SCHEMA = "piperx-infra-training-set"
