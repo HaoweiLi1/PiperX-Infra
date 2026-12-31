@@ -16,18 +16,26 @@
             top = canvas.height / 2 - (Math.min(...ys) + height / 2) * scale;
         }
         ctx.drawImage(image, left, top, image.width * scale, image.height * scale);
-        const next = session.next_corner_id;
+        if (anchor) anchor.corner = session.next_corner_id;
+        const unit = canvas.width / (anchor ? 640 : 1024);
+        ctx.font = `600 ${18 * unit}px system-ui`;
+        ctx.lineJoin = "round";
         meta.ids?.forEach((id, i) => {
             const x = left + meta.corners[i][0] * scale, y = top + meta.corners[i][1] * scale;
-            ctx.fillStyle = id === next ? "#ffb51a" : "#10bb93";
+            const current = id === session.next_corner_id;
+            const color = current ? "#d54b00" : "#2056cb";
+            const offset = (current ? 13 : 7) * unit;
+            // Keep the actual intersection visible under the probe.
             ctx.beginPath();
-            ctx.arc(x, y, id === next ? 18 : 6, 0, 2 * Math.PI);
-            ctx.fill();
-            ctx.font = anchor ? "bold 32px monospace" : "bold 18px monospace";
-            ctx.lineWidth = 3;
-            ctx.strokeStyle = "black";
-            ctx.strokeText(id, x + 8, y - 6);
-            ctx.fillText(id, x + 8, y - 6);
+            ctx.arc(x, y, (current ? 10 : 4) * unit, 0, 2 * Math.PI);
+            ctx.lineWidth = 5 * unit;
+            ctx.strokeStyle = "white";
+            ctx.stroke();
+            ctx.strokeText(id, x + offset, y - offset);
+            ctx.lineWidth = 3 * unit;
+            ctx.strokeStyle = ctx.fillStyle = color;
+            ctx.stroke();
+            ctx.fillText(id, x + offset, y - offset);
         });
         $("calibration-frame-status").textContent = anchor ? "Reference image · keep the board fixed"
             : meta.reason || (meta.ids ? meta.ids.length + " corners detected" : "Live preview");
@@ -94,7 +102,7 @@
             : stage + (touch ? (stage === "Check" ? " · Change wrist angle" : "") + " · Touch corner " + state.next_corner_id + " and settle."
                 : " · Turn the gripper, keep the board visible and settle.");
         $("calibration-next").className = result ? (result.validation_passed ? "calibration-passed" : "calibration-failed") : "";
-        if (anchor) paint(anchor);
+        if (anchor && anchor.corner !== state.next_corner_id) paint(anchor);
     }
     method.onchange = camera.onchange = () => show(session);
 

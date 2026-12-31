@@ -103,7 +103,9 @@ Use `--images cameras` to exercise station caches with the mock arm. Black frame
 
 ## Station
 
-The [station page](webpage/README.md) provides live views, diagnostics, calibration and replay.
+[Live](webpage/README.md#live) · [Diagnostics](webpage/README.md#diagnostics) ·
+[Calibration](webpage/README.md#calibration) · [Replay](webpage/README.md#replay)
+
 In **Replay**, select a joint and drag the cursor to inspect the arm between camera frames.
 Switch between RGB, depth and the MuJoCo pose at the same tick.
 

@@ -15,7 +15,17 @@ local episodes. The station page can control recording and apply calibration. It
 | Calibration | Capture, undo, solve, apply and verify | RGB, measured encoders and calibration sessions |
 | Replay | Select dataset, episode and frame, inspect depth and pose | Episode metadata, AV1 video and Arrow |
 
-**Live.** Choose a dataset name and enter the episode task. Click **Record episode** and
+The screenshots use MuJoCo camera views, simulated feedback and a synthetic ChArUco board.
+The probe offset shown is an example. Measure the offset on your own tool before calibration.
+
+### Live
+
+![Three simultaneous camera previews with recording controls and measured joint positions](../docs/assets/live.png)
+
+Use the expand button to see one camera at full resolution. The other previews pause until
+you return to the grid. **Depth** switches only the selected view. Neither control changes the recording.
+
+Choose a dataset name and enter the episode task. Click **Record episode** and
 **Save episode**, or use Alt+R in Chrome on Linux. The recorder reports the current state,
 including starts and stops from the physical controls. The page accepts two forms of
 `POST /recording`. Unknown actions return HTTP 400 without changing the episode.
@@ -28,22 +38,35 @@ including starts and stops from the physical controls. The page accepts two form
 {"action":"stop"}
 ```
 
-**Diagnostics.** Drag or use the arrow keys to orbit. Scroll or use the zoom buttons to change
-distance. **Overlay sent pose** adds the commanded pose in orange over measured feedback.
-TCP coordinates use the base frame and millimetres. Servo frequency comes from changes in
-sequence and command time on the same stream. Missing readings appear as a dash.
-
-**Calibration.** Follow the [board and probe instructions](../docs/Hardware.md#4-calibrate-and-verify).
-Touch calibration freezes the first view and highlights each corner. Change the wrist angle
-for the check points. Hand-eye verification uses a fresh pose. **Check board position** tests
-relative board motion only. Verification leaves the applied calibration unchanged.
-
 **Recording quality.** Live shows the observed rate, largest RGB spread and depth offset,
 pending frames and process writes. Expand **Frame counters** to compare each camera's
 publication sequence with its SDK colour and depth indices.
 See [metric definitions](../data_collection/README.md#verify-a-recording).
 
-**Replay.** Select an episode, pause and step through frames. Playback uses the episode video
+### Diagnostics
+
+![Sent pose over measured joints, tool coordinates and servo telemetry](../docs/assets/diagnostics.png)
+
+Drag or use the arrow keys to orbit. Scroll or use the zoom buttons to change
+distance. **Overlay sent pose** adds the commanded pose in orange over measured feedback.
+TCP coordinates use the base frame and millimetres. Servo frequency comes from changes in
+sequence and command time on the same stream. Missing readings appear as a dash.
+
+### Calibration
+
+![Six detected corners with a ring around the next probe point](../docs/assets/calibration.png)
+
+Follow the [board and probe instructions](../docs/Hardware.md#4-calibrate-and-verify).
+For **Touch points**, the first image stays fixed. Touch the intersection inside the orange ring,
+let the arm settle and select **Record point**. Change the wrist angle for the two check points.
+Hand-eye verification uses a fresh pose. **Check board position** tests
+relative board motion only. Verification leaves the applied calibration unchanged.
+
+### Replay
+
+![Recorded joint feedback and the servo timeline](../docs/assets/replay.png)
+
+Select an episode, pause and step through frames. Playback uses the episode video
 offset and dataset rate. The browser needs AV1 decoding and requests video ranges directly.
 **Depth** reads one indexed depth map. Invalid pixels are black and distances use mm.
 Use the [depth reader](../data_collection/README.md#depth) for numerical analysis.
@@ -51,7 +74,7 @@ Use the [depth reader](../data_collection/README.md#depth) for numerical analysi
 and table meshes. Select **RGB** and **Play** to resume video playback. **Camera parameters** shows optics
 and extrinsics where available.
 
-### Servo timeline
+#### Servo timeline
 
 Expand **Servo timeline** to compare target, sent and measured positions. Select a joint
 for speed or torque, or **Jaw** for opening and force. Time runs from the first recorded

@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>PiperX-Infra · Station</title>
+    <link rel="icon" type="image/svg+xml" href="/static/arm.svg">
     <link rel="stylesheet" href="/static/station.css">
 </head>
 <body data-view="live">
@@ -18,12 +19,7 @@
 {%- endmacro %}
 <header>
     <div class="brand">
-        <svg width="32" height="32" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3"
-             stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
-            <path d="M4 35h14m-7-1L6 10l18-4 6 11"/>
-            <circle cx="6" cy="10" r="4" fill="white"/><circle cx="24" cy="6" r="4" fill="white"/>
-            <path d="M26 23l-1-4 10-4 2 4"/>
-        </svg>
+        <img src="/static/arm.svg" width="32" height="32" alt="">
         <h1>PiperX-Infra</h1><span class="context">Station</span>
     </div>
     <nav aria-label="Station views">
@@ -39,15 +35,15 @@
 <main>
     <div class="monitor">
         <section id="live-cameras" data-pane="live" aria-label="Recorded camera views">
-            <div class="heading">
-                <h2>Camera monitor</h2>
+            <div class="heading view-heading">
+                <h2>Camera views</h2>
                 <span id="feed-count" class="mono"></span>
             </div>
             <div class="camera-grid">
                 {% for view, camera in views.items() %}
                 <figure data-camera="{{ camera }}" data-name="{{ view }}">
                     <figcaption>
-                        <span class="index">0{{ loop.index }}</span> <strong>{{ view|capitalize }}</strong>
+                        <strong>{{ view|capitalize }}</strong>
                         <span role="status" class="badge">Waiting</span>
                         {% if view in depth %}
                         <button class="depth" aria-pressed="false" aria-label="Toggle {{ view }} depth">Depth</button>
@@ -76,9 +72,12 @@
             </div>
         </section>
         <section data-pane="diagnostics" hidden>
-            <div class="heading">
-                <h2>MuJoCo · measured pose</h2>
-                <div class="orbit">
+            <div class="heading view-heading">
+                <div>
+                    <h2>Measured pose</h2>
+                    <span>MuJoCo · Drag to orbit, scroll to zoom</span>
+                </div>
+                <div class="orbit" role="group" aria-label="Pose view">
                     <button id="overlay" aria-pressed="false">Overlay sent pose</button>
                     <button id="zoom-out" aria-label="Zoom out">−</button>
                     <button id="zoom-in" aria-label="Zoom in">+</button>
@@ -92,13 +91,13 @@
             </div>
             <div class="map-key mono">
                 <span id="tcp"></span>
-                <span>Drag to orbit · Scroll to zoom</span>
+                <span id="source"></span>
             </div>
-            <div class="heading"><h2>Servo feedback</h2><span id="source"></span></div>
+            <h2>Servo feedback</h2>
             {{ joint_table("readings") }}
         </section>
         <section data-pane="replay" hidden>
-            <div class="heading replay-heading">
+            <div class="heading view-heading">
                 <div>
                     <h2 id="replay-title">Episode replay</h2>
                     <span id="clip-info"></span>
@@ -143,9 +142,28 @@
             </section>
         </section>
         <section data-pane="calibration" id="calibration-view" hidden>
-            <div class="heading"><h2 id="calibration-title">Board detection</h2></div>
+            <div class="heading view-heading">
+                <div>
+                    <h2>ChArUco board</h2>
+                    <span id="calibration-title"></span>
+                </div>
+                <span id="calibration-frame-status" role="status"></span>
+            </div>
+            <p id="calibration-error" role="alert"></p>
             <canvas id="calibration-canvas" width="640" height="480" aria-label="Detected board corners"></canvas>
-            <p id="calibration-frame-status" role="status"></p>
+            <div id="calibration-controls" hidden>
+                <div class="heading">
+                    <p id="calibration-next" role="status"></p>
+                    <progress id="poses" value="0" max="1" aria-label="Recorded poses"></progress>
+                </div>
+                <div class="actions">
+                    <button id="calibration-capture" class="primary">Record pose</button>
+                    <button id="calibration-undo">Undo</button>
+                    <button id="calibration-solve">Solve</button>
+                    <button id="calibration-apply" disabled>Apply</button>
+                    <button id="calibration-end">End session</button>
+                </div>
+            </div>
         </section>
         <section id="telemetry" data-pane="live calibration">
             <div class="heading">
@@ -216,7 +234,7 @@
                 </details>
             </div>
         </section>
-        <section data-pane="live diagnostics">
+        <section data-pane="live diagnostics" id="feedback-panel">
             <div class="heading"><h2>Telemetry</h2><span id="stream" class="mono"></span></div>
             <dl id="stats">
                 {% for id, name in [("age","Feedback age"), ("rate","Servo rate"), ("tracking","Tracking error"),
@@ -228,7 +246,6 @@
         </section>
         <section data-pane="calibration" id="calibration-panel" hidden>
             <div class="heading"><h2>Calibration</h2><span id="calibration-status" class="mono"></span></div>
-            <p id="calibration-error" role="alert"></p>
             <label for="calibration-camera">Camera</label>
             <select id="calibration-camera"></select>
             <label for="method">Method</label>
@@ -239,21 +256,10 @@
                 <input id="offset" type="number" step="any" value="0">
             </div>
             <p id="calibration-guide" class="hint"></p>
-            <button id="calibration-start" disabled>Start calibration</button>
+            <button id="calibration-start" class="primary" disabled>Start calibration</button>
             <div id="verify" hidden>
                 <button id="calibration-verify">Verify applied calibration</button>
                 <p id="check" role="status"></p>
-            </div>
-            <div id="calibration-controls" hidden>
-                <progress id="poses" value="0" max="1" aria-label="Recorded poses"></progress>
-                <p id="calibration-next" role="status"></p>
-                <div class="actions">
-                    <button id="calibration-capture" class="primary">Record pose</button>
-                    <button id="calibration-undo">Undo</button>
-                    <button id="calibration-solve">Solve</button>
-                    <button id="calibration-apply" disabled>Apply</button>
-                    <button id="calibration-end">End session</button>
-                </div>
             </div>
         </section>
     </aside>
