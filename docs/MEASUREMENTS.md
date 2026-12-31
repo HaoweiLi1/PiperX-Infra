@@ -1,5 +1,94 @@
 # Measurements
 
+## Concurrent recording and inference
+
+**The recorder discarded two episodes during the 600 s test on 2026-12-31.**
+Only the final five minutes were saved. The test driver started a new dataset after each failure. The camera
+publishers, model, mock arm and Chrome kept running. The production recorder requires a new Start request.
+
+### Setup
+
+One Linux host ran three synthetic 30 Hz RGB-D publishers, a 200 Hz MockArm, the station
+recorder, Live in headless Chrome and a warmed LaWAM checkpoint on loopback. The model
+returned eight waypoints at 10 Hz and scheduled the first four. A request therefore had
+400 ms from observation to the last scheduled waypoint.
+
+| Resource | Test allocation |
+| --- | --- |
+| CPU | Core Ultra 9 285K, affinity restricted to 6 performance and 12 efficiency cores |
+| RAM | Shared 24 GiB cgroup, swap disabled |
+| GPU | One desktop RTX 5090, 44 SMs visible under CUDA MPS, 12 GiB device allocation budget |
+| Storage | Lexar NM790 NVMe SSD, ext4, temporary directory |
+
+The target was 75% of a 275HX laptop with 32 GiB RAM and an RTX 5080 Laptop GPU.
+The allocation approximates core counts and capacity. Laptop clocks, thermal limits, memory
+bandwidth, USB transfer and CAN traffic were outside the experiment.
+
+Each publisher cycled through 24 pre-rendered MuJoCo poses with RGB noise. Synthetic depth
+used a ramp, noise of 0–24 codes, a moving depth edge, invalid pixels and frame identifiers.
+The real cache, observation builder, recorder and inference client handled the frames.
+The images were independent of arm motion. This measures throughput and timing.
+
+### Recording deadlines
+
+| Attempt | Last sample (s) | Frames sampled | Result |
+| --- | ---: | ---: | --- |
+| 1 | 175.03 | 5,252 | Discarded, 44 ms late |
+| 2 | 299.04 | 3,687 | Discarded, 49 ms late |
+| 3 | 599.98 | 9,011 | Reached Stop |
+
+A frame is sampled before the recorder waits for the preceding depth write. In attempt 1,
+a 105.43 ms write overlapped the next sample. Another 70.85 ms elapsed between the end of
+that read and the next depth write. In attempt 2, the preceding write took 4.17 ms, but
+the next write began 78.92 ms after the frame read.
+In that interval the group's I/O pressure counter rose by 72 ms. At both events all three
+synthetic publishers had gaps of 80–100 ms. Diagnostic files shared the recording disk.
+These observations establish deadline misses. They do not isolate compression, filesystem
+latency or the instrumentation as the cause.
+
+### Timing over 600 seconds
+
+| Measurement (ms) | Median | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| Servo interval | 5.00 | 5.06 | 5.13 | 9.71 |
+| Recording interval within attempts | 33.33 | 33.47 | 33.60 | 37.86 |
+| Read RGB-D and assemble observation | 3.65 | 5.07 | 5.71 | 18.53 |
+| Depth transform, compression and write | 4.19 | 4.85 | 6.34 | 105.43 |
+| Observation timestamp to prediction return | 146.97 | 156.44 | 159.09 | 320.62 |
+| Preview JPEG request on loopback | 3.06 | 3.64 | 4.08 | 10.68 |
+
+An independent reader saw 119,996 consecutive ticks (199.993 Hz) without holds.
+All 1,489 predictions arrived within their scheduled window. Each camera published 18,000
+sequences. The browser received HTTP 200 for all 7,200 image requests. Request time excludes
+camera age and display latency. Of 200 browser checks, 199 saw three fully loaded images
+and one saw two. The recording counts exclude the initial availability check. The interval statistics omit gaps between attempts.
+
+The group reached its 24 GiB budget. At the end of capture, file cache accounted for
+19.0 GiB. Anonymous memory rose from 4,078 to 4,426 MiB, recorder RSS from 1,303 to
+1,399 MiB and station page RSS from 149 to 162 MiB. Servo RSS stayed at 418 MiB and device
+memory usage at 7,511 MiB. The browser process tree's summed RSS rose from 1,080 to
+2,074 MiB, including shared mappings. One run cannot establish whether growth persists
+across repeated sessions.
+
+### Saved episode
+
+The third attempt returned to idle about 61 s after Stop (one-second polling). AV1 encoding
+ran after sampling. Temporary RGB images occupied about 9.3 GiB before encoding.
+The final episode used 13.48 GiB, including 13.42 GiB of registered depth. At 47.96 MB/s,
+depth took 33.94% of the raw uint16 size for this scene.
+
+- All three AV1 streams decoded to 9,011 frames with the expected dimensions and timestamps.
+  The second fixed view repeated one source frame and skipped one. The other two sequences were
+  continuous. A sampled row can contain the same camera sequence as the preceding row.
+- All 27,033 decoded depth maps matched the source pixels exactly, including the wrist rotation.
+  State and action vectors in all 9,011 Parquet rows matched the sensor file.
+- The saved interval contained 60,071 consecutive servo ticks. Sequences, timestamps, tracking
+  error and joint 1 feedback and command matched the independent reader through Stop. The mock
+  arm supplied zero efforts. Calibration was unset and camera identities and intrinsics were synthetic.
+- Anonymous memory peaked at 5,284 MiB during finalization and returned to about 4,432 MiB.
+  No process was killed for lack of memory. No observations from the two discarded attempts
+  were included in the saved dataset.
+
 ## Streaming commands and driver faults · 2026-12-31
 
 With the same one-second J1 ramp from 0 to 0.4 rad, the 200 Hz servo sent identical commands
