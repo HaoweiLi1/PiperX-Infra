@@ -130,9 +130,9 @@ Replay uses the calibration saved with the episode.
   identity, timestamps, optics and applied extrinsics. Uncalibrated views keep null extrinsics.
 - `observation.state` holds six measured joint angles in radians and jaw opening in metres.
   `action` uses the same order and absolute units. `task` is the episode instruction.
-- The recorder samples each camera's latest frame at 30 Hz. Independent camera clocks can
-  produce repeated or skipped image sequences. The same episode keeps every 200 Hz servo tick in the sensor
-  file. Join by sequence, or use `iter_servo(root, episode)` to read the original timeline.
+- The recorder follows each 30 Hz camera [in sequence](data_collection/README.md#capture-and-persistence).
+  Preview and inference read the latest frame. The sensor file retains every 200 Hz servo tick.
+  Use `iter_servo(root, episode)` to read the original timeline.
   Export uses the source metadata and defaults to 10 Hz.
   Split by episode. The [dataset manifest](data_collection/README.md#dataset-layout) preserves the mapping.
 - A `servo_command` was already sent at the observation time. Chunk serving skips that first label.

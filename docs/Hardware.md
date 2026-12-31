@@ -42,6 +42,7 @@ The previous three-camera RGB-D station used `usbcore.usbfs_memory_mb=256` at bo
 The [vendor USB rules](../external/OrbbecSDK/99-obsensor-libusb.rules) describe device permissions.
 When a worker cannot open a camera, check permissions, its serial and any competing SDK viewer.
 Each worker owns one camera. Preview, inference and recording read its shared cache.
+After a cache format change, restart the camera workers and their readers together between sessions.
 
 ## 2. Check CAN and storage
 

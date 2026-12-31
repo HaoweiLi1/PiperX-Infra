@@ -209,12 +209,14 @@ class Recorder:
                 raise StaleObservation(f"Missing servo tick {sequence + offset}")
         return rows
 
-    def _frame(self, row: dict) -> dict:
-        """Pair the newest pictures with the command and feedback from the same servo tick."""
+    def _frame(self, row: dict, after: dict | None = None) -> dict | None:
+        """Pair one set of pictures with the command and feedback from the same servo tick."""
         command = row["command"]
         sensors = dict(sample_monotonic_s=time.monotonic(), arm=row, cameras={})
         frame = self.views(row["joint_positions_rad"], row["gripper_opening_m"], row["received_monotonic_s"],
-                           depth_views=self.depth_shapes, cameras=sensors["cameras"])
+                           depth_views=self.depth_shapes, cameras=sensors["cameras"], after=after)
+        if frame is None:
+            return None
         frame["sensors"] = sensors
         frame["action"] = np.array([*command["joint_positions_rad"], command["gripper_opening_m"]], np.float32)
         return frame
@@ -350,10 +352,13 @@ class Recorder:
 
     def _sample(self, frame: dict, stream: str, frames: SimpleQueue, writer) -> None:
         """Hand off each frame once the next servo read closes its telemetry interval."""
-        start_s = time.monotonic()
+        next_s = time.monotonic()
+        self.frames = 1
         while True:
-            self.frames += 1
-            self.stop.wait(start_s + self.frames / self.fps - time.monotonic())
+            # Follow equal-rate cameras by sequence. A free-running host timer drifts even at the same nominal rate.
+            cameras = {v: c for v, c in frame["sensors"]["cameras"].items() if c["fps"] == self.fps}
+            next_s = max((c["color_monotonic_s"] for c in cameras.values()), default=next_s) + 1 / self.fps
+            self.stop.wait(next_s - time.monotonic())
             if writer.done():
                 writer.result()
             sequence = frame["sensors"]["arm"]["sequence"]
@@ -370,8 +375,14 @@ class Recorder:
                 return
             # The next frame owns the newest tick. Repeated observations share a sequence.
             arm = rows[-1] if rows else frame["sensors"]["arm"]
+            following = self._frame(arm, cameras)
+            if following is None:
+                # Keep the interval open. The next servo read includes the ticks since the last accepted frame.
+                self.stop.wait(1 / self.station["servo_rate_hz"])
+                continue
             frames.put((frame, rows[:-1]))
-            frame = self._frame(arm)
+            frame = following
+            self.frames += 1
 
     def finish(self) -> bool:
         """Signal the recording worker to finish its last frame and save exactly once."""

@@ -99,9 +99,11 @@ Readers operate independently. The page and calibration use `read_state()`. The 
 `read_history(last)` with a stream ID and sequence. See the [saved history](../data_collection/README.md#sensor-history).
 
 Each [camera worker](camera/camera_worker.py) opens its device by serial number and owns one
-shared cache. The [capture layer](camera/camera.py) publishes a colour frame and its optional
-registered depth together. Consumers read the latest complete slot. On a stream failure the
-worker publishes an error and reopens the camera according to [camera.yaml](../config/camera.yaml).
+four-slot cache on tmpfs. Each [slot](camera/camera.py) contains capture metadata, BGR
+and optional registered depth. An open file retains the complete pair across slot reuse.
+Preview, calibration and inference open the latest slot. The recorder can request the first
+fresh successor by stream and sequence. Each worker publishes an error on stream failure
+and reopens the camera according to [camera.yaml](../config/camera.yaml).
 
 `CameraViews` converts cached BGR to RGB and resizes colour to the configured recording width.
 Depth retains its native dimensions. `rendered_views()` renders the measured mock pose from two

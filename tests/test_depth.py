@@ -55,6 +55,83 @@ def test_host_pairing_never_holds_rgb_for_a_future_depth_frame():
     assert camera._host_pair(dict(color_stamp_us=170), dict(depth_stamp_us=171))["depth_stamp_us"] == 171
 
 
+def test_cache_keeps_the_first_fresh_pair_across_wrap_and_resets_on_reopen(tmp_path):
+    """A slow reader should consume retained pairs without moving the latest snapshot seen by the policy."""
+    def publish(sequence, stream="a"):
+        meta = dict(stream_id=stream, sequence=sequence, received_monotonic_s=sequence,
+                    depth=dict(depth_monotonic_s=sequence - 0.1),
+                    depth_raw=np.full((2, 2), 100 + sequence, np.uint16))
+        publish_shared(np.full((2, 2, 3), sequence, np.uint8), meta, tmp_path)
+
+    for i in range(7):
+        publish(i)
+    previous = dict(stream_id="a", sequence=0)
+    rgb, meta = read_shared(tmp_path, after=previous)
+    assert meta["sequence"] == 3 and np.all(rgb == 3) and "depth_raw" not in meta
+    rgb, meta = read_shared(tmp_path, depth=True, after=previous, since_s=3)
+    assert meta["sequence"] == 4 and np.all(rgb == 4) and np.all(meta["depth_raw"] == 104)
+    latest, cursor = read_shared(tmp_path)
+    assert cursor["sequence"] == 6 and np.all(latest == 6)
+    assert read_shared(tmp_path, after=cursor)[0] is None
+    publish(0, stream="b")
+    assert read_shared(tmp_path, after=cursor)[1]["stream_id"] == "b"
+
+
+def test_recording_follows_each_camera_across_early_and_late_samples(tmp_path, monkeypatch):
+    """Two publications between reads, then none. Keep each RGB-D pair and every intervening tick."""
+    import av
+    from data_collection.recorder import Recorder
+    from src.utils.dataset import iter_servo
+    from tests.test_data_collection import simulated_rows
+
+    settings = load("recording")
+    cameras = load("camera")["cameras"]
+    for name, camera in cameras.items():
+        monkeypatch.setitem(camera, "cache", str(tmp_path / name))
+        monkeypatch.setitem(camera, "height", 64)
+        monkeypatch.setitem(camera, "width", 64)
+    schedule = iter([(0,), (1,), (2, 3), (), (), (4,), (5, 6), ()])
+    count = 0
+
+    def robot(last):
+        nonlocal count
+        count += 1
+        burst = next(schedule, ())
+        if count == 8:
+            done.set()
+        for index, name in enumerate(settings["images"].values()):
+            for number in (burst if index == 0 else [count - 1]):
+                now = time.monotonic()
+                meta = dict(sequence=number, stream_id=name, received_monotonic_s=now, fps=settings["fps"],
+                            calibration=dict(rgb=dict(height=64, width=64, fx=64, fy=64, cx=32, cy=32)),
+                            depth=dict(scale_mm=0.1, depth_monotonic_s=now),
+                            depth_raw=np.full((64, 64), number, np.uint16))
+                publish_shared(np.full((64, 64, 3), number * 20, np.uint8), meta, tmp_path / name)
+        return simulated_rows(last)
+
+    done = threading.Event()
+    recorder = Recorder(cache_readers(), robot, tmp_path / "data")
+    root = recorder.begin("Test camera clocks")
+    try:
+        assert done.wait(3)
+    finally:
+        recorder.close()
+    assert recorder.last_error is None
+    samples = [read_sensors(root, 0, i) for i in range(recorder.frames)]
+    for view in settings["images"]:
+        assert [s["cameras"][view]["sequence"] for s in samples] == list(range(1, len(samples) + 1))
+    assert len(samples) == 6
+    for view in settings["images"]:
+        video, = (root / "videos" / f"observation.images.{view}").rglob("*.mp4")
+        with av.open(str(video)) as container:
+            means = [f.to_ndarray(format="rgb24").mean() for f in container.decode(video=0)]
+        np.testing.assert_allclose(means, np.arange(1, 7) * 20, atol=3)
+    for i in range(len(samples)):
+        for raw, meta in read_depth(root, 0, i).values():
+            assert meta["sequence"] == i + 1 and np.all(raw == i + 1)
+    assert [row["sequence"] for row in iter_servo(root, 0)] == list(range(6))
+
+
 def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unchanged(tmp_path, monkeypatch):
     from data_collection import recorder as module
     from src.camera.camera import _CameraParam

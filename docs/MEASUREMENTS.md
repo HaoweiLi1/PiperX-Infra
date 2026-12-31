@@ -42,7 +42,7 @@ both endpoints gave 18,001 samples over 600 s.
 - Each AV1 stream decoded to 18,001 frames with matching dimensions and timestamps.
   All 54,003 depth maps matched the synthetic input pixel for pixel. Parquet state and
   action matched the sensor records. Replay and LeRobot opened the first, middle and last frames.
-- The sampler reads the latest camera slot. In the first four samples the fixed view skipped
+- This run sampled the latest camera slot. In the first four samples the fixed view skipped
   one source frame and repeated one. The wrist view skipped one. All other sequences were
   consecutive. No sampled rows were lost during persistence.
 - All 120,000 saved servo ticks matched the independent reader through Stop on sequence,
@@ -63,6 +63,36 @@ Publishers cycled through 24 MuJoCo poses with RGB noise and synthetic depth ram
 invalid pixels and frame identifiers. The poses were independent of the arm. Mock efforts
 were zero. The second run placed high-rate diagnostic logs on tmpfs and polled for completion
 every 50 ms instead of every second. Both runs wrote recordings to the same SSD.
+
+### Sequential camera reads · 2026-12-31
+
+With the same allocation and concurrent load, one recorder appended twelve six-second
+episodes to one dataset. All three 30 Hz publishers ran continuously between episodes.
+The first and last frames of each episode opened in Replay and LeRobot.
+
+| Measurement | Result |
+| --- | ---: |
+| Samples saved | 12 × 181 |
+| Repeated or missing sequences within episodes | 0 across all views |
+| RGB frames decoded / depth maps matched pixel for pixel | 6,516 / 6,516 |
+| Servo ticks matched through Stop | 14,429 |
+| Predictions within 400 ms / preview requests with HTTP 200 | 190 / 918 |
+| Sample interval, median / p99 | 33.33 / 38.92 ms |
+| Timestamp spread across views, median / max | 11.27 / 25.88 ms |
+| Stop to writer completion, median / max | 150 / 167 ms |
+
+The sampler waited for a new frame 471 times. Between samples, 2,160 writer queue checks
+and 2,148 checks of all three active encoders found no pending frames. These snapshots
+exclude work in progress. Recorder RSS rose from 1,223 to 1,902 MiB with 25 open descriptors.
+
+A separate recorder-only test wrote 40 short episodes. RSS reached 2,117 MiB at the end.
+Requesting unused pages back from the allocator released 725 MiB, leaving 1,391 MiB
+compared with 1,392 MiB after episode one. This diagnostic ran only after capture.
+Neither test establishes long-term memory use.
+
+Three synthetic clocks at 30.95, 31 and 31.05 Hz produced 137 consecutive sets in 4.4 s.
+At 31, 30 and 30.1 Hz the faster view skipped two expired frames in 133 sets. One frame
+per view per row cannot preserve unequal frame counts indefinitely.
 
 ## Streaming commands and driver faults · 2026-12-31
 

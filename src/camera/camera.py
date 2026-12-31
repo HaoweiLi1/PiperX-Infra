@@ -4,9 +4,8 @@ Calls the SDK through ctypes. Each frame keeps its host and device timestamps in
 Depth is the SDK's uint16 image with its native scale in millimetres per code.
 Shared acquisition only. src/camera/calibration.py owns calibration sessions.
 
-The frame cache in this module is the multi-reader store on tmpfs. The camera producer writes one of four slots
-and publishes a small JSON index only after the array is complete, so readers never observe a partly written
-frame. Station processes read frames only from this cache.
+Each of four tmpfs slots holds one complete RGB-D capture. The latest link serves preview and inference.
+The recorder can also read earlier slots by sequence.
 """
 
 import ctypes as ct
@@ -437,49 +436,55 @@ def lock_path(camera_id: str) -> Path:
 
 
 def publish_shared(data: np.ndarray, metadata: dict, cache_root: Path) -> None:
-    """Atomically publish one picture and its capture metadata to the shared ring."""
+    """Publish one self-contained slot. The latest link and the ring share the same bytes."""
     cache_root.mkdir(parents=True, exist_ok=True)
     slot = int(metadata["sequence"]) % SLOT_COUNT
-    frame_path = cache_root / f"rgb-{slot}.npy"
-    temporary_frame = cache_root / f".rgb-{slot}-{os.getpid()}.tmp"
+    path = cache_root / f"frame-{slot}"
+    temporary = cache_root / f".frame-{os.getpid()}"
     value = dict(metadata)
     depth = value.pop("depth_raw", None)
-    with temporary_frame.open("wb") as stream:
+    value.update(slot=slot, published_monotonic_s=time.monotonic())
+    with temporary.open("wb") as stream:
+        stream.write(json.dumps(value, separators=(",", ":")).encode() + b"\n")
         np.save(stream, np.ascontiguousarray(data), allow_pickle=False)
         if depth is not None:
             np.save(stream, np.ascontiguousarray(depth), allow_pickle=False)
-    os.replace(temporary_frame, frame_path)
-
-    value.update(shared_cache="tmpfs-four-slot", slot=slot, published_monotonic_s=time.monotonic())
-    temporary_index = cache_root / f".rgb-{os.getpid()}.json.tmp"
-    temporary_index.write_text(json.dumps(value, separators=(",", ":")))
-    os.replace(temporary_index, cache_root / "rgb.json")
+    os.replace(temporary, path)
+    os.link(path, temporary)
+    os.replace(temporary, cache_root / "latest")
 
 
-def read_shared(cache_root: Path, retries: int = 2, *, depth: bool = False):
-    """Return a coherent ``(BGR picture, metadata)`` snapshot of a camera's cache.
+def read_shared(cache_root: Path, *, depth: bool = False, after: dict | None = None, since_s: float = -math.inf):
+    """Read the latest frame, or the first retained successor since a host monotonic timestamp.
 
-    With depth=True, metadata also contains depth_raw if captured. Reading from the same open slot
-    keeps the pair together across ring wraparound. RGB-only readers never load the second array.
-    The index is checked again after loading. A producer advancing during a read causes a short retry instead
-    of returning mismatched pixels and metadata.
+    An open file keeps its metadata, BGR and optional native depth together across slot reuse.
+    An unchanged stream returns no pixels until the producer publishes again.
     """
-    index_path = cache_root / "rgb.json"
-    last_error = None
-    for _ in range(retries):
-        try:
-            first_text = index_path.read_text()
-            metadata = json.loads(first_text)
-            with (cache_root / f"rgb-{int(metadata['slot'])}.npy").open("rb") as stream:
-                data = np.load(stream, allow_pickle=False)
-                if depth and "depth" in metadata:
-                    metadata["depth_raw"] = np.load(stream, allow_pickle=False)
-            if index_path.read_text() != first_text:
-                continue
-            return data, metadata
-        except (OSError, ValueError, KeyError) as exc:
-            last_error = exc
-    raise OSError(f"no coherent shared frame: {last_error}")
+    with ExitStack() as files:
+        def open_frame(path):
+            stream = files.enter_context(path.open("rb"))
+            return stream, json.loads(stream.readline())
+
+        stream, meta = open_frame(cache_root / "latest")
+        if after is not None and after["stream_id"] == meta.get("stream_id") and meta.get("ok", True):
+            latest = meta["sequence"]
+            if latest == after["sequence"]:
+                return None, meta
+            first = max(after["sequence"] + 1, latest - SLOT_COUNT + 1)
+            for sequence in range(first, latest):
+                slot, candidate = open_frame(cache_root / f"frame-{sequence % SLOT_COUNT}")
+                if candidate["sequence"] != sequence or candidate.get("stream_id") != after["stream_id"]:
+                    continue  # The producer reused the slot after we opened latest.
+                if candidate["received_monotonic_s"] < since_s:
+                    continue
+                if depth and candidate["depth"]["depth_monotonic_s"] < since_s:
+                    continue
+                stream, meta = slot, candidate
+                break
+        data = np.load(stream, allow_pickle=False)
+        if depth and "depth" in meta:
+            meta["depth_raw"] = np.load(stream, allow_pickle=False)
+        return data, meta
 
 
 # ---- Camera worker loop ----

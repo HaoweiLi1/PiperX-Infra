@@ -3,11 +3,11 @@
 datasets:
   real: real
   simulated: simulated
-# Sample the latest camera slots at this rate (Hz). The sensor file keeps every servo tick.
+# Dataset rate (Hz). Match camera rates for sequential RGB-D capture.
 fps: 30
 # Export every third frame at the default rates. Match data.fps in bench.yaml.
 export_fps: 10
-# Maximum age at sampling (s). Camera clocks are independent, so a view may repeat.
+# Maximum age at sampling (s).
 max_age_s:
   picture: 0.1
   arm: 0.05

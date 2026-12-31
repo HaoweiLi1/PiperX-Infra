@@ -2,7 +2,7 @@
 
 [Hardware](../docs/Hardware.md) · [Station page](../webpage/README.md) · [Training](../bench/README.md)
 
-The recorder combines the latest RGB-D observations with every published servo tick.
+The recorder combines ordered RGB-D observations with every published servo tick.
 It appends one episode per Start/Save pair to a local LeRobot v3.0 dataset.
 Export selects complete episodes and preserves the declared meaning of the action.
 
@@ -41,7 +41,16 @@ Applications use [client.py](client.py). The station page exposes its own [HTTP 
 
 ### Capture and persistence
 
-The sampler reads one arm state and the newest camera slots on the 30 Hz recording clock.
+Each episode starts with the latest complete RGB-D pair from each camera. At matching
+nominal rates, the next read is scheduled one period after the latest colour timestamp
+in the previous set. Each view advances to its first fresh successor in the four-slot cache.
+If a view has yet to advance, the recorder samples again on the servo cadence and keeps
+the telemetry interval open. A different configured camera rate selects the latest frame.
+
+Each row contains one frame per view. Independent cameras can expose at different times.
+If one consistently produces more frames, some can expire or be overwritten before pairing.
+The stored stream IDs, sequences and host timestamps show these gaps.
+
 The next servo read identifies all ticks between frames. A FIFO transfers each frame and
 its intervening ticks to one writer. The writer appends telemetry and lossless depth to
 Arrow and sends RGB to a streaming AV1 encoder per view. Live recording creates no PNG sequence.
@@ -78,8 +87,7 @@ datasets/original/Session01/
 | `timestamp` | Episode frame index divided by the dataset rate, in seconds |
 
 The [recording settings](../config/recording.yaml) define view names, rates and maximum sample ages.
-Camera clocks are independent. A 30 Hz sample can reuse a camera sequence or skip one.
-Use the recorded device sequences and monotonic timestamps to measure image timing.
+Use the sensor file for acquisition times. Video timestamps follow the dataset rate.
 The [schema](../src/utils/dataset.py) also defines the model observation.
 
 ## Sensor history
