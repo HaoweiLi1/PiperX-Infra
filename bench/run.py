@@ -40,7 +40,8 @@ def local_tokenizer_base(base: Path, tokenizer: Path, output: Path) -> Path:
     AutoTokenizer.from_pretrained(tokenizer, local_files_only=True)
     wrapper = output / "base"
     wrapper.mkdir()
-    (wrapper / "model.safetensors").symlink_to((base / "model.safetensors").resolve(strict=True))
+    weights = (base / "model.safetensors").resolve(strict=True)
+    (wrapper / "model.safetensors").symlink_to(os.path.relpath(weights, wrapper.resolve()))
     config = json.loads((base / "config.json").read_text())
     config["text_tokenizer_name"] = str(tokenizer)
     (wrapper / "config.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -100,7 +101,6 @@ def finetune(name: str, dataset: Path, info: dict, base: Path, output: Path, con
 
     The caller has checked the inputs (scripts.bench.finetune); `info` is what recipe.admit_dataset returned.
     """
-    steps = recipe.SMOKE_STEPS if smoke and steps is None else steps
     trained_from = local_tokenizer_base(base, tokenizer, output) if name == "pi05" else base
     command = recipe.command(name, dataset, trained_from, output, config, steps, smoke=smoke, tokenizer=tokenizer)
     record = recipe.provenance(name, command, dataset, base, config, info, sample_indices, instruction_mode,

@@ -60,18 +60,24 @@ def download(release: dict) -> Path:
     return Path(snapshot_download(release["repository"], revision=release["revision"], cache_dir=HF_HOME / "hub"))
 
 
+def link_snapshot(source: Path, link: Path) -> None:
+    """Keep the data drive relocatable, even when weights/ itself is a symlink."""
+    target = os.path.relpath(source.resolve(strict=True), link.parent.resolve())
+    if link.is_symlink():
+        link.unlink()
+    link.symlink_to(target)
+
+
 def build_base(model: dict) -> Path:
     """Download one base model and link its files as weights/<base>, with the source beside them."""
     snapshot = download(model["release"])
     if "backbone" in model:
-        download(model["backbone"])
+        backbone = model["backbone"]
+        link_snapshot(download(backbone), WEIGHTS_DIR / backbone["directory"])
     target = WEIGHTS_DIR / model["base"]
     target.mkdir(parents=True, exist_ok=True)
     for source in sorted(snapshot.iterdir()):
-        link = target / source.name
-        if link.is_symlink():
-            link.unlink()
-        os.symlink(source.resolve(), link)
+        link_snapshot(source, target / source.name)
     (target / "source.json").write_text(json.dumps(
         {**model["release"], "weights": "linked, unchanged", "backbone": model.get("backbone")}, indent=2) + "\n")
     return target

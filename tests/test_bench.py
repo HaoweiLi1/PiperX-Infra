@@ -181,8 +181,10 @@ def test_a_served_chunk_starts_one_period_after_the_command_paired_with_the_obse
     state = np.array([0.1, 1.0, -1.0, 1.2, 0.0, 0.0, 0.05], np.float32)
     limits = np.tile([-3.0, 3.0], (6, 1)), 0.1
     same_tick = dict(action_source="servo_command")
-    for declared, first in ((same_tick, 1), (dict(action_source="policy_target"), 0), (dict(action_source=None), 0),
-                            ({}, 0)):
+    for unknown in ({}, dict(action_source=None), dict(action_source="delta")):
+        with pytest.raises(ValueError, match="action_source"):
+            serve(unknown)
+    for declared, first in ((same_tick, 1), (dict(action_source="policy_target"), 0)):
         server, metadata = serve(declared)
         model = SimpleNamespace(metadata=metadata, infer=lambda request: server.infer(request)["actions"])
         policy = ModelPolicy(model, lambda row: {"observation.state": state}, "wave", *limits)
@@ -362,6 +364,7 @@ def test_the_update_budget_becomes_micro_steps_with_aligned_warmup_and_two_saves
                  if step % plan["save_every"] == 0 or step == plan["micro_steps"]]
         assert len(saves) == run["checkpoints"]
         assert schedule(config, name, 200, smoke=True)["save_every"] == 0
+        assert schedule(config, name, smoke=True)["micro_steps"] == 200
         with pytest.raises(ValueError, match="multiple of gradient accumulation"):
             schedule(config, name, plan["accumulation"] + 1)
         with pytest.raises(ValueError, match="multiple of micro_batch"):
@@ -403,6 +406,7 @@ def test_the_lawam_command_assigns_every_view_and_uses_the_recipe(tmp_path):
     assert flags[-1 - flags[::-1].index("-m") + 1] == TRAINER and "--main_process_port=0" in flags
     assert '--policy.primary_image_features=["observation.images.fixed", "observation.images.alternate"]' in flags
     assert '--policy.wrist_image_features=["observation.images.wrist"]' in flags
+    assert "--policy.base_vlm=weights/qwen3_vl" in flags
     assert "--policy.lam_image_feature=observation.images.fixed" in flags
     assert '--policy.normalization_mapping={"VISUAL": "IDENTITY", "STATE": "QUANTILES", "ACTION": "QUANTILES"}' in flags
     assert f"--steps={plan['micro_steps']}" in flags and f"--policy.scheduler_decay_steps={plan['micro_steps']}" in flags
@@ -458,7 +462,8 @@ def test_only_a_training_set_in_the_recorded_layout_at_the_recipe_rate_is_admitt
     content = json.loads(manifest.read_text())
     del content["action_source"]
     manifest.write_text(json.dumps(content))
-    assert admit_dataset(unknown, data)["action_source"] is None
+    with pytest.raises(ValueError, match="manifest"):
+        admit_dataset(unknown, data)
     misplaced = _training_set(tmp_path / "misplaced")
     manifest = misplaced.parent / "manifest.json"
     manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), robot_type="piper_x_simulated")))
@@ -867,3 +872,12 @@ def test_server_keeps_one_episode_while_another_client_connects(monkeypatch):
 
     monkeypatch.setattr(websockets.asyncio.server, "serve", listener)
     serve(policy, {"fps": 10}, 0)
+
+
+def test_pi05_missing_base_does_not_return_a_random_policy(tmp_path, monkeypatch):
+    """A moved or broken base must fail before a LoRA adapter can be served."""
+    from lerobot.policies.pi05.modeling_pi05 import PI05Policy
+
+    monkeypatch.setattr(PI05Policy, "__init__", lambda self, config: None)
+    with pytest.raises(OSError, match="model.safetensors"):
+        PI05Policy.from_pretrained(tmp_path, config=object())

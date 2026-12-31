@@ -21,6 +21,7 @@ from typing import Protocol
 import numpy as np
 
 from src.policy.model import INFERENCE_MODES, PROTOCOL
+from src.utils.dataset import ACTION_SOURCES
 from src.utils.paths import POLICY_CONTRACT
 
 
@@ -74,6 +75,8 @@ def load_policy(source: str, device: str, execute_steps: int | None = None,
     from lerobot.processor import bind_relative_anchor
 
     contract = json.loads((Path(source) / POLICY_CONTRACT).read_text())
+    if contract.get("action_source") not in ACTION_SOURCES:
+        raise ValueError(f"Checkpoint action_source must be one of {ACTION_SOURCES}")
     config = PreTrainedConfig.from_pretrained(source)
     config.device = device
     config.pretrained_path = Path(source)
@@ -84,8 +87,8 @@ def load_policy(source: str, device: str, execute_steps: int | None = None,
     if inference not in INFERENCE_MODES:
         raise ValueError(f"Inference mode {inference} must be one of {INFERENCE_MODES}")
     # The first action of a served chunk is due one period after the observation. Label 0 of a servo command was sent
-    # at the observation itself. A policy target or an undeclared source does not say when its label was due.
-    first_label = int(inference == "chunk" and contract.get("action_source") == "servo_command")
+    # at the observation itself. A policy target can already be the next waypoint.
+    first_label = int(inference == "chunk" and contract["action_source"] == "servo_command")
     horizon = (config.action_horizon if config.type == "lawam" else config.chunk_size) - first_label
     if execute_steps is not None:
         config.n_action_steps = execute_steps

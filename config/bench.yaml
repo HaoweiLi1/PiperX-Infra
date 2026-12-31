@@ -67,10 +67,13 @@ pi05:
 
 lawam:
   # The official SFT starts from jialei02/lawam_pretrain, which has no LeRobot conversion; this is the released
-  # LeRobot LIBERO SFT policy built on that pretraining. It loads its Qwen3-VL backbone by name.
+  # LeRobot LIBERO SFT policy built on that pretraining. Its backbone link points to the pinned local snapshot.
   base: lawam_libero
   release: {repository: jialei02/lawam-libero-sft-lerobot, revision: f3d7b131bf612127a6e384ea84f563bc23564832}
-  backbone: {repository: Qwen/Qwen3-VL-2B-Instruct, revision: 89644892e4d85e24eaac8bacfd4f463576704203}
+  backbone:
+    repository: Qwen/Qwen3-VL-2B-Instruct
+    revision: 89644892e4d85e24eaac8bacfd4f463576704203
+    directory: qwen3_vl
   action_horizon: 8  # Supervised actions per sample (official 8); 0.8 s at 10 Hz, 0.4 s at the official 20 Hz.
   executed_actions: 4  # Actions run before the next query.
   micro_batch: 8  # Frames per GPU per step.

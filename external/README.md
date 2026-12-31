@@ -13,4 +13,6 @@ are in `weights/`.
 | `pyAgxArm/` | Arm SDK on CAN (tracked); installed by `install/setup.sh` | None |
 | `OrbbecSDK/` | Camera SDK library and USB rule of `src.camera` (tracked) | None |
 | `openpi/` | Only its client package: the WebSocket transport between a policy server and its client | None |
-| `lerobot/` | Dataset format of the recorder and the export; the pi0.5 and LaWAM policies, their trainer and processors (`bench/`) | `lerobot-lawam-stop-on-oom.patch`, `lerobot-pi05-initial-dtype.patch` |
+| `lerobot/` | Dataset format of the recorder and the export; the pi0.5 and LaWAM policies, their trainer and processors (`bench/`) | `lerobot-lawam-stop-on-oom.patch`, `lerobot-pi05-initial-dtype.patch`, `lerobot-pi05-load-errors.patch` |
+
+The π0.5 loader propagates missing or incompatible base weights. A failed load must stop training or serving before any predictions are used.

@@ -12,7 +12,6 @@ environment for this repository and install no unrelated packages.
 bash install/setup.sh --create-env           # create piperx-infra, install its packages and the sources
 conda activate piperx-infra
 python -m install.check_environment          # URDF, camera SDK, Python, pip pins, Torch/OpenCV, CUDA
-python -m install.weights                    # base weights of the bench into weights/ (about 26 GB)
 ```
 
 `environment-piperx-infra.yaml` lists direct dependencies only. `setup.sh` creates the Conda section with its own
@@ -29,11 +28,31 @@ checkouts: it stops when one is at another revision than `sources.json` records,
 The linter `ruff`, which the checks before a commit use, is not in `environment-piperx-infra.yaml`; a new
 environment does not have it until it is installed separately.
 
-`install.weights` needs the data drive: `weights` is a link to `~/hdd1/PiperX-Infra/weights`. It downloads the
+## Data and weights
+
+For a fresh checkout, verify the data drive mount first. The two links are local and ignored by Git.
+Use these commands once, with the drive mounted and the repository root as the working directory.
+
+```bash
+findmnt -T ~/hdd1
+mkdir -p ~/hdd1/PiperX-Infra/{datasets/{original,refined},weights}
+ln -sT ~/hdd1/PiperX-Infra/datasets datasets
+ln -sT ~/hdd1/PiperX-Infra/weights weights
+python -m install.weights                    # about 26 GB
+```
+
+Set the three `device_serial` fields of `config/camera.yaml` to the cameras on your station before capture.
+The two Gemini cameras share a product ID and are distinguished by serial.
+
+`install.weights` needs the data drive. It downloads the
 pinned releases of `config/bench.yaml` into `weights/huggingface`, links them as `weights/pi05_base` and
 `weights/lawam_libero` with a `source.json`, and builds `weights/paligemma_tokenizer` from the public
 SentencePiece model (the Hugging Face repository of that tokenizer is gated), checking its token ids against
-SentencePiece.
+SentencePiece. The relative link `weights/qwen3_vl` exposes the pinned Qwen snapshot to LaWAM for
+training and serving. Keep the checkpoint, its run directory and the base it references together.
+Run `python -m install.sources` after updating the checkout to apply the recorded LeRobot patches.
+
+## Runtime notes
 
 `pip check` reports intentional gaps: the OpenPI client's NumPy < 2 pin, and LeRobot's `cmake`, `filelock < 4`
 and `packaging < 26`.

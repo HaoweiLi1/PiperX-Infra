@@ -41,7 +41,7 @@ def main() -> None:
     base = (args.base or WEIGHTS_DIR / config[args.model]["base"]).resolve()
     tokenizer = (WEIGHTS_DIR / config["tokenizer"]["directory"]).resolve() if args.model == "pi05" else None
     indices = args.sample_indices.resolve() if args.sample_indices else None
-    steps = recipe.SMOKE_STEPS if args.smoke and args.steps is None else args.steps
+    steps = args.steps
     info = recipe.admit_dataset(dataset, config["data"], config[args.model]["action_horizon"])
     if json.loads((base / "config.json").read_text())["type"] != args.model:
         raise ValueError(f"{base} is not a {args.model} checkpoint")

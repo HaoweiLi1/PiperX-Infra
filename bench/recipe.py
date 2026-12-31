@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 from src.utils.dataset import ACTION_CONTRACT, ACTION_SOURCES, TRAINING_SCHEMA, validate_layout
+from src.utils.paths import REPO_ROOT, WEIGHTS_DIR
 
 MODELS = ("pi05", "lawam")
 TRAINER = "bench.trainer"  # The module every training process runs.
@@ -39,9 +40,9 @@ def admit_dataset(root: Path, data: dict, horizon: int = 1) -> dict:
     validate_layout(info, primary + wrist, fps=data["fps"])
     manifest = json.loads((root.parent / "manifest.json").read_text())
     episodes = manifest["splits"]["train"]
-    action_source = manifest.get("action_source")  # Missing provenance stays unknown through serving.
+    action_source = manifest.get("action_source")
     if (manifest["schema"] != TRAINING_SCHEMA or manifest["fps"] != info["fps"]
-            or (action_source is not None and action_source not in ACTION_SOURCES)
+            or action_source not in ACTION_SOURCES
             or manifest["robot_type"] != info["robot_type"] or len(episodes) != info["total_episodes"]
             or sum(row["frames"] for row in episodes) != info["total_frames"]):
         raise ValueError("Training manifest does not match the train split")
@@ -69,7 +70,8 @@ def schedule(config: dict, name: str, steps: int | None = None, *, smoke: bool =
     if budget["global_batch"] % frames_per_step:
         raise ValueError("global_batch must be a multiple of micro_batch x gpus")
     accumulation = budget["global_batch"] // frames_per_step
-    micro_steps = budget["updates"] * accumulation if steps is None else steps
+    default_steps = SMOKE_STEPS if smoke else budget["updates"] * accumulation
+    micro_steps = default_steps if steps is None else steps
     if micro_steps < accumulation or micro_steps % accumulation:
         raise ValueError("steps must be a positive multiple of gradient accumulation")
     updates = micro_steps // accumulation
@@ -122,7 +124,9 @@ def command(name: str, dataset: Path, base: Path, output: Path, config: dict, st
                 f"--peft.lora_alpha={model['lora_alpha']}", f"--peft.target_modules={model['lora_targets']}",
                 f"--peft.full_training_modules={json.dumps(model['full_training_modules'])}"]
     mapping = json.dumps({"VISUAL": "IDENTITY", "STATE": data["normalization"], "ACTION": data["normalization"]})
-    return [*shared, f"--policy.action_horizon={model['action_horizon']}",
+    # A root-relative path also satisfies LaWAM's two-component model identifier format.
+    backbone = WEIGHTS_DIR.relative_to(REPO_ROOT) / model["backbone"]["directory"]
+    return [*shared, f"--policy.base_vlm={backbone}", f"--policy.action_horizon={model['action_horizon']}",
             f"--policy.n_action_steps={model['executed_actions']}",
             f"--policy.primary_image_features={json.dumps(primary)}",
             f"--policy.wrist_image_features={json.dumps(wrist)}", f"--policy.lam_image_feature={primary[0]}",
