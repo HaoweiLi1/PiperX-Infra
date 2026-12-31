@@ -35,3 +35,8 @@ MUJOCO_LOG.TXT
 !/external/agx_arm_urdf/
 !/external/pyAgxArm/
 !/external/OrbbecSDK/
+
+# Local camera identities, diagnostic logs and Git bundles.
+/config/camera_serials.yaml
+*.log
+*.bundle

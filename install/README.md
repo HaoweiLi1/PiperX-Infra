@@ -41,8 +41,14 @@ ln -sT ~/hdd1/PiperX-Infra/weights weights
 python -m install.weights                    # about 26 GB
 ```
 
-Set the three `device_serial` fields of `config/camera.yaml` to the cameras on your station before capture.
-The two Gemini cameras share a product ID and are distinguished by serial.
+Before capture, create the ignored file `config/camera_serials.yaml` with the three device serials.
+The two Gemini cameras share a product ID. Only camera workers need this file.
+
+```yaml
+fixed_gemini335l: "FIXED_SERIAL"
+alternate_gemini335l: "ALTERNATE_SERIAL"
+dabai: "WRIST_SERIAL"
+```
 
 `install.weights` needs the data drive. It downloads the
 pinned releases of `config/bench.yaml` into `weights/huggingface`, links them as `weights/pi05_base` and

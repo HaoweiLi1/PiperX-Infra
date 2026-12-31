@@ -123,7 +123,7 @@ READY 和实时指令都用它。
 **相机。**
 
 - 三台相机（两台 Gemini 335L 和腕部 DaBai，都是 Orbbec）接在同一台电脑上：`camera.yaml` `cameras` 里一项，对应一个采集进程（`camera_worker.py`）。
-  它只打开 `device_serial` 指的设备的彩色流（不采深度），持有独占锁 `logs/runtime/camera_<id>.lock`，把画面写进共享内存缓存
+  它只打开本机 `config/camera_serials.yaml` 中对应序列号的设备的彩色流（不采深度），持有独占锁 `logs/runtime/camera_<id>.lock`，把画面写进共享内存缓存
   （`cameras.<id>.cache`）。录制、页面等任意多个进程同时读缓存，从不打开设备。
 - 设备断开或不出帧时，缓存里写明原因，进程重新打开设备；连续 `capture.max_failed_opens` 次打开都没有一帧就退出，
   由 systemd 再启动。各相机互不影响。

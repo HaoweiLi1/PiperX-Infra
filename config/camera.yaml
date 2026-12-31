@@ -1,6 +1,6 @@
 # The station's three cameras, all Orbbec on one computer: one entry per camera under `cameras`, whose key is the
 # camera's name everywhere. Each has one capture process (src.camera.camera_worker, unit piperx-infra-camera-<name>),
-# which opens the colour stream of the device with `device_serial` through Orbbec SDK v1.10.37 and writes `cache`;
+# which opens the colour stream of the device by serial (config/camera_serials.yaml) through Orbbec SDK v1.10.37;
 # every other program reads the caches. Depth is not captured. Intrinsics come from the devices' factory colour
 # parameters.
 # Edit the stream settings by hand. `calibration` is the only program-written setting: the station page writes it
@@ -11,8 +11,6 @@ cameras:
     # Shared-memory frame cache written by this camera's worker and read by every consumer.
     cache: /dev/shm/piperx_infra_camera_fixed_gemini335l
     device_pid: 2052
-    # The serial tells this camera from the other Gemini, which has the same USB PID.
-    device_serial: REPLACE_CAMERA_1
     mount: fixed
     width: 1280
     height: 800
@@ -29,7 +27,6 @@ cameras:
     # Shared-memory frame cache written by this camera's worker and read by every consumer.
     cache: /dev/shm/piperx_infra_camera_dabai
     device_pid: 1623
-    device_serial: REPLACE_CAMERA_2
     mount: wrist
     width: 640
     height: 480
@@ -46,7 +43,6 @@ cameras:
     # Shared-memory frame cache written by this camera's worker and read by every consumer.
     cache: /dev/shm/piperx_infra_camera_alternate_gemini335l
     device_pid: 2052
-    device_serial: REPLACE_CAMERA_3
     mount: fixed
     width: 1280
     height: 800

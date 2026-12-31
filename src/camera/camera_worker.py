@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The one capture process of one configured camera; no models, calibration solver or robot.
 
-Input: --camera, a key of config/camera.yaml cameras. Output: the camera's RGB pictures (src.camera.camera) in
+Input: --camera, a key of config/camera.yaml and config/camera_serials.yaml. Output: RGB pictures in
 its shared cache (its ``cache``), under the camera's exclusive lock. Run as a station unit (scripts/station.sh
 start cameras); any number of processes read the cache.
 """
@@ -61,6 +61,7 @@ def main():
     parser.add_argument("--camera", required=True, help="key of the camera in config/camera.yaml")
     args = parser.parse_args()
     settings = dict(load("camera")["cameras"][args.camera])
+    settings["device_serial"] = load("camera_serials")[args.camera]
     check_settings(settings)
     lock_file = lock_path(args.camera)
     lock_file.parent.mkdir(parents=True, exist_ok=True)
