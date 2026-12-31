@@ -46,12 +46,6 @@ function setConnection(on) {
 }
 
 // ----------------------------------------------------------------------------- status
-function formatTime(seconds) {
-  if (seconds === undefined || seconds === null) return '';
-  const s = Math.max(0, Math.floor(seconds));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-}
-
 function warnings() {
   const out = [];
   if (status.hold) out.push(`ARM HOLDS: ${status.hold}`);

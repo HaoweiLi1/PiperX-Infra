@@ -91,7 +91,8 @@ def create_app():
     def state():
         """Return robot feedback and the arm connection status."""
         feedback = read_state()
-        link = arm_connection(can_link.state(), "real", feedback["fresh"])
+        backend = "sim" if feedback.get("simulation") else "real"
+        link = arm_connection(can_link.state(), backend, feedback["fresh"])
         return jsonify(ok=True, robot=feedback, robot_link=link)
 
     @app.route("/calibration", methods=["GET", "POST"])

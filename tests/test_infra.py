@@ -1571,3 +1571,15 @@ def test_servo_brakes_a_moving_target_at_the_urdf_boundary(monkeypatch, tmp_path
     velocity = np.diff(np.r_[start[0], sent]) / servo.period_s
     assert np.max(abs(velocity)) <= servo.max_speed + 1e-9
     assert np.max(abs(np.diff(velocity))) <= servo.max_acceleration * servo.period_s + 1e-9
+
+
+def test_station_distinguishes_mock_feedback_from_live_can(monkeypatch):
+    from webpage.station import app
+
+    monkeypatch.setattr(app.CanLink, "state", lambda self: dict(
+        interface="can0", present=True, up=True, rx_fps=2300))
+    monkeypatch.setattr(app, "read_state", lambda: dict(fresh=True, simulation=True))
+    page = app.create_app().test_client()
+    assert page.get("/state").json["robot_link"]["status"] == "on_bus"
+    monkeypatch.setattr(app, "read_state", lambda: dict(fresh=True, simulation=False))
+    assert page.get("/state").json["robot_link"]["status"] == "connected"
