@@ -64,7 +64,9 @@ The page never writes to CAN. Its simulation view uses the current encoder mappi
   identity, timestamps, optics and applied extrinsics. Uncalibrated views keep null extrinsics.
 - `observation.state` holds six measured joint angles in radians and jaw opening in metres.
   `action` uses the same order and absolute units. `task` is the episode instruction.
-- Station recording runs at a configured 30 Hz. Export uses the source metadata and defaults to 10 Hz.
+- Images and LeRobot rows run at 30 Hz. The same episode keeps every 200 Hz servo tick in the sensor
+  file. Join by sequence, or use `iter_servo(root, episode)` to read the original timeline.
+  Export uses the source metadata and defaults to 10 Hz.
   Split by episode. The [dataset manifest](data_collection/README.md#录制格式) preserves the mapping.
 - A `servo_command` was already sent at the observation time. Chunk serving skips that first label.
   A `policy_target` is a request and keeps label zero. Both models learn relative joint offsets and

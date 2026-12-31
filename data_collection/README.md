@@ -6,8 +6,8 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| `recorder.py` | 录制器：每帧取三路最新画面和一条 servo 记录，写进 LeRobot 数据集 |
-| `src/robot/telemetry.py` | 从 `piperx-infra-servo` 取最新的一对反馈和指令 |
+| `recorder.py` | 录制器：每帧取三路最新画面和同拍指令与反馈，保留帧间每拍遥测 |
+| `src/robot/telemetry.py` | 从 `piperx-infra-servo` 逐批取回反馈和指令 |
 | `client.py` | 录制服务的客户端：采集程序和站点页用它开始、保存、查状态 |
 | `export.py` | 把录制导出成训练集：降到训练帧率，按回合分 train 和 test |
 | `scripts/data_collection/collect.py` | 采集程序：主臂或 quest3 控制机械臂（真机或模拟臂），任务标记开始和保存一个回合。加一种输入：写一个 `Policy` 和一个会话类 |
@@ -62,8 +62,16 @@ datasets/original/real/
 旧回合和 `write_simulation` 离线生成的回合可以没有此文件。
 
 - `arm` 保留该次采样读到的整条 servo 遥测，包括关节角（rad）、速度（rad/s）、力矩（N·m）、夹爪开度（m）、
-  力（N）、使能、跟踪误差和故障。`arm.command` 区分同拍下发的关节和夹爪指令与策略目标，保留来源、保持原因和控制器标志。
-  采样率由录制设置决定，不保存每个 200 Hz 控制周期。反馈接收、指令和采样的主机单调时间单位均为秒。
+  力（N）、使能、跟踪误差和故障。`arm.command.joint_velocities_rad_s` 保留下发侧的关节速度（rad/s）。
+  `arm.command` 区分同拍下发的关节和夹爪指令与策略目标，保留来源、保持原因和控制器标志。
+  反馈接收、指令和采样的主机单调时间单位均为秒。
+- `iter_servo(root, episode)` 按 `sequence` 依次读取整段遥测，包括两帧间的所有控制周期。起点是首帧对应的控制周期，
+  停止录制时保持控制进程运行。录制器读到首条晚于停止请求的指令，以免漏掉正在发布的最后一拍。只保存指令时间不晚于停止请求的记录。
+  实际时刻见 `command.monotonic_s`，
+  `servo_rate_hz` 是设置频率（默认 200 Hz）。不要按 200/30 推算对应关系，用每帧的 `arm.sequence` 关联。
+  同一拍若对应多帧，迭代时只出现一次。录制器按序号读取最近一秒的窗口，缺拍按采集失败处理，不插值。
+  Arrow 的 `sample` 列保存画面对应的状态，`intervening` 列保存该帧之后至下一帧之前或停止时的其余遥测。
+  只有含这两列的录制支持完整逐拍读取。
 - `cameras[view]` 记录实际设备信息（含本地序列号）、配置的设备和视角映射、流 ID、序号、帧时刻、色彩设置及光学参数。
   `native_intrinsics` 和 `native_distortion` 对应物理相机，`intrinsics` 和 `distortion` 对应转正后原分辨率图像。
   `recorded_intrinsics` 按像素中心缩放到录制视频尺寸，畸变系数沿用转正后的值。
@@ -82,6 +90,8 @@ datasets/original/real/
 只为选中的相机开启深度。Gemini 使用 SDK 的设备时钟同步，DaBai 在彩色帧到达时取最新可用深度帧，不等下一帧。两者的主机时间戳分别保留，运动时要考虑帧间时差。相机之间没有硬件同步。
 每台相机将配对的 RGB 和深度放在同一个缓存槽里。录制时二者共用 `max_age_s.picture`，缺深度或超时的回合沿用原有失效规则。
 只看 RGB 的读者（包括模型）跳过深度数组。
+录制器用一个独立线程按顺序压缩和写入深度。采完下一帧才等待上一帧写完，结束时等最后一次写完再保存回合。
+持续写入慢于采集时仍会拖慢录制。
 
 - 从 SDK 取对齐到彩色像素的 uint16 深度原码，和 RGB 一起转正。固定视角保留 1280×800，腕部保留 640×480。
   固定视角的深度对应缩放前的彩色图。原码 0 表示无效，每帧的 `scale_mm` 为每个码值对应的毫米数。
@@ -92,13 +102,16 @@ datasets/original/real/
 - 深度只随原始回合保存。策略观测和导出数据沿用 RGB 字段。可按导出清单的源回合号和降采样步长定位原图。
 
 ```python
-from src.utils.dataset import depth_views, read_depth, read_sensors, sensor_path
+from src.utils.dataset import depth_views, iter_servo, read_depth, read_sensors, sensor_path
 from src.utils.paths import ORIGINAL_DIR
 
 root = ORIGINAL_DIR / "real"
 if sensor_path(root, 0).is_file():
     sample = read_sensors(root, episode=0, frame=0)
     print(sample["arm"]["joint_efforts_nm"], sample["cameras"]["fixed"]["recorded_intrinsics"])
+    if "servo_rate_hz" in sample:
+        for tick in iter_servo(root, episode=0):
+            print(tick["sequence"], tick["command"]["monotonic_s"], tick["joint_velocities_rad_s"])
 if "fixed" in depth_views(root, episode=0):
     raw, meta = read_depth(root, episode=0, frame=0, view="fixed")["fixed"]
     depth_m = raw.astype("float32") * (meta["scale_mm"] / 1000)

@@ -77,7 +77,8 @@ CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这
   报告和每拍记录写到 `logs/arm_check/<MMDD_HHMM>/`。真机要加 `--confirm-clear`。
 - `robot/ik.py`：标定后的 TCP 模型（URDF 加 `pose_calibration` 的关节原点修正和 `tcp_offset`）的正解、
   6×6 雅可比和带限位的逆解；`Chain.station()` 复用 MuJoCo 的 TCP 位姿和雅可比计算。各线程独立保存关节状态。相机标定始终使用工位配置中的编码器映射。
-- `robot/telemetry.py`：原子更新最近一秒的记录。录制、页面和标定用 `read_state()` 取最新反馈与同拍指令。
+- `robot/telemetry.py`：原子更新最近一秒的记录。页面和标定用 `read_state()` 取最新反馈与同拍指令。
+  录制器用 `read_history(last)` 从首帧开始依序读取，停止时读到第一条晚于停止请求的指令，保留此前的每一拍。
   要逐拍分析时用 `read_servo_rows(path, max_age_s, last)`，用上一条的 `(stream_id, sequence)` 读取窗口中的后续记录。
 - `robot/model.py`：在标定后的 MuJoCo 机械臂和夹爪模型上检查一个位姿是否撞到测绘的桌面或机械臂自身。
   servo 只走不会让最深接触变得更深的步，所以可以往外退，但不保证从每个位姿都能退出来；
@@ -129,7 +130,7 @@ CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这
 编码器读数加修正，只用在模型里（MuJoCo、IK、FK），从不加到下发的目标上；厂商 URDF 不改。
 现在用的是 2026-11-17 操作员示教水平 Reset 得到的映射（[测量记录](../docs/MEASUREMENTS.md)），
 READY 和实时指令都用它。
-录制的数据集存编码器读数，不存标定：换标定不改已录的数据。
+录制保留原始编码器读数和当次使用的标定快照。换标定不改变已录的数据。
 关节顺序取自 `src.robot.arm.JOINTS`，关节限位取自 `src.robot.model.joint_position_limits()`。
 
 **相机。**

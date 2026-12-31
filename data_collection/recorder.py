@@ -1,7 +1,7 @@
 """Append station episodes to a LeRobot dataset, one frame per recording tick.
 
 Inputs are RGB or RGB-D readers with monotonic timestamps and fresh servo telemetry. Each output row pairs measured
-radians and jaw metres with the command sent on that tick. Save and close each episode before the next one.
+radians and jaw metres with the command sent on that tick. Retain every intervening servo tick alongside it.
 """
 
 import gc
@@ -10,8 +10,10 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import cv2  # noqa: F401  Load the Conda JPEG library before LeRobot imports Pillow.
@@ -37,7 +39,8 @@ def station_profile(images: dict, shapes: dict) -> dict:
         views[view] = dict(configured_camera_id=camera, mount=settings["mount"], recorded_shape=shapes[view],
                            calibration=settings["calibration"])
     return dict(recorded_at=datetime.now(timezone.utc).isoformat(), cameras=views,
-                pose_calibration=load_calibration(), tcp_offset=load("robot")["tcp_offset"])
+                servo_rate_hz=load("robot")["servo"]["rate_hz"], pose_calibration=load_calibration(),
+                tcp_offset=load("robot")["tcp_offset"])
 
 
 @contextmanager
@@ -46,11 +49,12 @@ def sensor_writer(path: Path, station: dict):
     import pyarrow as pa
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    schema = pa.schema({"sample": pa.string()}, metadata={"station": json.dumps(station)})
+    schema = pa.schema({"sample": pa.string(), "intervening": pa.string()}, metadata={"station": json.dumps(station)})
     with pa.ipc.new_file(str(path), schema, options=pa.ipc.IpcWriteOptions(compression="zstd")) as writer:
-        def write(sample):
-            value = json.dumps(sample, separators=(",", ":"), allow_nan=False)
-            writer.write_batch(pa.record_batch([[value]], schema=schema))
+        encode = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
+
+        def write(sample, intervening):
+            writer.write_batch(pa.record_batch([[encode(sample)], [encode(intervening)]], schema=schema))
 
         yield write
 
@@ -141,8 +145,8 @@ def check_recording(path: Path, info: dict) -> set[Path]:
 class Recorder:
     """Append one episode at a time to the selected recording."""
 
-    def __init__(self, readers: dict[str, Reader], read_robot: Callable[[], dict], root: Path,
-                 settings: dict | None = None):
+    def __init__(self, readers: dict[str, Reader], read_robot: Callable[[tuple[str, int] | None], list[dict]],
+                 root: Path, settings: dict | None = None):
         """Bind the view readers and the arm reader to the recording and camera settings."""
         self.settings = dict(settings or load("recording"))
         self.views = CameraViews(readers, self.settings)
@@ -172,21 +176,21 @@ class Recorder:
                     episodes=self.episodes, fps=self.fps,
                     views=dict(self.settings["images"]), depth_views=list(self.depth_shapes))
 
-    def _row(self) -> dict:
-        """Read the latest sample. An unavailable source cannot contribute a frame."""
-        row = self.read_robot()
-        if not row["fresh"]:
-            raise StaleObservation(row["error"])
-        return row
+    def _rows(self, stream=None, sequence=None) -> list[dict]:
+        """Start at the latest tick, then drain the same stream in sequence between camera samples."""
+        rows = self.read_robot(None if sequence is None else (stream, sequence))
+        if rows and not rows[0]["fresh"]:
+            raise StaleObservation(rows[0]["error"])
+        for offset, row in enumerate(rows, 1):
+            if stream is not None and row["command"]["stream_id"] != stream:
+                raise StaleObservation("Another control process took over the arm's rows")
+            if sequence is not None and row["sequence"] != sequence + offset:
+                raise StaleObservation(f"Missing servo tick {sequence + offset}")
+        return rows
 
-    def _frame(self, row: dict, stream: str) -> dict:
-        """Return one dataset frame from the newest pictures and one servo row of the control process `stream`.
-
-        Stale data, or a row of another control process, raises ValueError.
-        """
+    def _frame(self, row: dict) -> dict:
+        """Pair the newest pictures with the command and feedback from the same servo tick."""
         command = row["command"]
-        if command["stream_id"] != stream:
-            raise StaleObservation("Another control process took over the arm's rows")
         sensors = dict(sample_monotonic_s=time.monotonic(), arm=row, cameras={})
         frame = self.views(row["joint_positions_rad"], row["gripper_opening_m"], row["received_monotonic_s"],
                            depth_views=self.depth_shapes, cameras=sensors["cameras"])
@@ -244,13 +248,13 @@ class Recorder:
             collecting = gc.isenabled()
             gc.disable()
             try:
-                row = self._row()
+                row = self._rows()[0]
                 stream = row["command"]["stream_id"]
-                self._frame(row, stream)  # Refuse before a dataset is opened.
+                self._frame(row)  # Refuse before a dataset is opened.
                 dataset = self._open(row["simulation"], dataset_name)
                 self.station = station_profile(self.settings["images"], self.shapes)
                 # Opening the dataset takes time. Start the frame clock with a fresh sample.
-                first = self._frame(self._row(), stream)
+                first = self._frame(self._rows(stream)[0])
                 self.task, self.frames, self.last_error = task, 0, None
                 self.last_path = str(dataset.root)
                 self.stop.clear()
@@ -276,10 +280,13 @@ class Recorder:
         try:
             with ExitStack() as writers:
                 write_sensors = writers.enter_context(sensor_writer(sensors.with_suffix(".tmp"), self.station))
-                write_depth = None
+                submit_depth = None
                 if self.depth_shapes:
                     write_depth = writers.enter_context(depth_writer(depth.with_suffix(".tmp"), self.depth_shapes))
-                self._sample(dataset, frame, stream, write_sensors, write_depth)
+                    worker = writers.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="depth"))
+                    submit_depth = partial(worker.submit, write_depth)
+
+                self._sample(dataset, frame, stream, write_sensors, submit_depth)
         except Exception as error:
             # A failed camera read once left a prefix that finish() then saved as a complete episode.
             self.last_error = f"Episode discarded: {error}"
@@ -310,28 +317,48 @@ class Recorder:
             dataset.clear_episode_buffer()
             raise
 
-    def _sample(self, dataset, frame: dict, stream: str, write_sensors, write_depth) -> None:
+    def _sample(self, dataset, frame: dict, stream: str, write_sensors, submit_depth) -> None:
         """Use one tick and one cache read for the RGB, optional depth and arm data."""
         start_s = time.monotonic()
+        pending = None
         while True:
-            write_sensors(frame.pop("sensors"))
-            if write_depth:
-                write_depth(frame.pop("depth"))
+            sample = frame.pop("sensors")
+            if submit_depth:
+                # Capture the next frame before joining the previous write. Propagate errors before saving.
+                if pending is not None:
+                    pending.result()
+                pending = submit_depth(frame.pop("depth"))
             dataset.add_frame(dict(frame, task=self.task))
             self.frames += 1
             wait_s = start_s + self.frames / self.fps - time.monotonic()
             if wait_s < -1 / self.fps:
                 raise StaleObservation(f"Frame {self.frames} started {-1000 * wait_s:.0f} ms late; "
                                        f"this computer does not keep {self.fps} frames per second")
-            if self.stop.wait(max(0.0, wait_s)):
+            self.stop.wait(max(0.0, wait_s))
+            arm = sample["arm"]
+            with self.lock:
+                stopped = self.stop.is_set()
+                rows = self._rows(stream, arm["sequence"])
+            if stopped:
+                # A tick is timestamped before the send and published afterwards. The next tick
+                # proves that the last command due at Stop is already in the snapshot.
+                while not rows or rows[-1]["command"]["monotonic_s"] <= self.stopped_s:
+                    time.sleep(1 / self.station["servo_rate_hz"])
+                    rows = self._rows(stream, arm["sequence"])
+                write_sensors(sample, [row for row in rows if row["command"]["monotonic_s"] <= self.stopped_s])
                 break
-            frame = self._frame(self._row(), stream)
+            # The next frame owns the newest tick. Repeated observations share a sequence.
+            frame = self._frame(rows[-1] if rows else arm)
+            write_sensors(sample, rows[:-1])
+        if pending is not None:
+            pending.result()
 
     def finish(self) -> bool:
         """Signal the recording worker to finish its last frame and save exactly once."""
         with self.lock:
             if self.thread is None or self.stop.is_set():
                 return False
+            self.stopped_s = time.monotonic()
             self.stop.set()
             return True
 

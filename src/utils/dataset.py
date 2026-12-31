@@ -119,6 +119,23 @@ def sensor_path(root: Path, episode: int) -> Path:
     return root / "sensors" / f"episode-{episode:06d}.arrow"
 
 
+def iter_servo(root: Path, episode: int):
+    """Yield every recorded servo tick once, from the first sampled state through the stop request."""
+    import pyarrow as pa
+
+    with pa.memory_map(str(sensor_path(root, episode)), "r") as source:
+        reader = pa.ipc.open_file(source)
+        last = None
+        for index in range(reader.num_record_batches):
+            batch = reader.get_batch(index)
+            arm = json.loads(batch.column("sample")[0].as_py())["arm"]
+            between = json.loads(batch.column("intervening")[0].as_py())
+            if arm["sequence"] != last:
+                yield arm
+            yield from between
+            last = arm["sequence"]
+
+
 def read_sensors(root: Path, episode: int, frame: int) -> dict:
     """Read one recording tick and its original calibration without loading RGB or depth pixels."""
     import pyarrow as pa

@@ -42,6 +42,34 @@ reached 58.89 mm. Position alone cannot identify a grasp.
 Across 6,000 ticks each at 20, 52 and 100 ms first-order lag, alternating random absolute targets
 every 50 ticks gave peak commanded speed 170°/s, acceleration 720°/s² and jaw speed 0.2 m/s.
 
+## RGB-D and servo history · 2026-12-31
+
+A stop request can land between timestamping a command and publishing it. A read as soon as
+Stop arrived missed sequence 1007 in a five-second run. Draining through the first post-stop
+timestamp and excluding it preserved the entire interval. With a 200 Hz MockArm, 30 Hz recording
+and three camera caches, the following independent checks compared sequences and command times
+from just after recording began through Stop. The episode also includes the first sampled ticks
+before the independent monitor started. All camera samples matched their recorded arm sequence.
+
+| Input | Frames | Servo ticks saved | Matched monitor ticks | Tick p95 (ms) | Depth write p50 / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RGB-D | 150 | 1003 | 1001/1001 | 5.027 | 2.50 / 4.62 |
+| RGB-D with preview | 151 | 1005 | 1003/1003 | 5.037 | 2.53 / 4.06 |
+| RGB with preview | 151 | 1003 | 1001/1001 | 5.026 | — |
+
+All 903 depth maps matched bit for bit. In a separate pair of runs an injected 45 ms delay
+during depth write 55 changed consecutive sampling intervals to 54.38 and 12.25 ms when
+writing inline. With the depth worker the intervals were 33.28 and 33.46 ms. This covers a
+single stall. Sustained throughput below the image rate still delays collection.
+
+An isolated comparison kept the Arrow layout, byte separation and 151 writes per case fixed.
+For sloped depth with noise, disabling compression used 141.3 MB/s and took 4.81 ms median,
+versus 72.8 MB/s and 6.50 ms with Zstandard level 1. Uniform random depth took 141.3 MB/s
+either way. Host scheduling, CPU clocks and disk cache affect the timings. These short
+temporary-file tests exclude camera transfer and sustained storage load.
+
+## Station preview · 2026-12-31
+
 A synthetic 30 Hz test used three native-size camera caches, high-entropy RGB, and sloped depth with noise.
 Two five-second runs, without and with preview, each saved 151 samples including the initial frame.
 All 453 depth maps per run matched bit for bit. Compressed depth took 51.5% of raw bytes on this input.

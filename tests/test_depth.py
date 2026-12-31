@@ -60,7 +60,7 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
     from src.camera.camera import _CameraParam
     from data_collection.recorder import Recorder
     from src.robot.model import load_calibration
-    from src.robot.telemetry import ServoTelemetry, read_state
+    from src.robot.telemetry import ServoTelemetry, read_history
 
     settings = dict(load("recording"), fps=10, depth_views=["fixed", "wrist"])
     cameras = load("camera")["cameras"]
@@ -78,7 +78,7 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
     tick, stale = 0, False
     recorded = threading.Event()
 
-    def row():
+    def row(last):
         nonlocal tick
         tick += 1
         if tick == 5:
@@ -109,8 +109,9 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
                        measured_velocity_rad_s=[0.05] * 6, measured_effort_nm=[tick / 10] * 6,
                        measured_gripper_force_n=0.4, gripper_enabled=True, feedback_stamp_s=now - 0.002,
                        tracking_error_rad=0.1))
-        recorded_rows.append(read_state())
-        return recorded_rows[-1]
+        rows = read_history(last)
+        recorded_rows.extend(rows)
+        return rows
 
     recorder = Recorder(cache_readers(), row, tmp_path / "data", settings)
     assert recorder.status()["depth_views"] == ["fixed", "wrist"]

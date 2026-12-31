@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from data_collection.recorder import Recorder
 from src.camera.cameras import cache_readers
-from src.robot.telemetry import read_state
+from src.robot.telemetry import read_history
 from src.utils.config import load
 from src.utils.paths import ORIGINAL_DIR
 
@@ -39,7 +39,7 @@ def main():
 
     After a failed save the process exits with status 1 and the reason on stderr.
     """
-    recorder = Recorder(cache_readers(), read_state, ORIGINAL_DIR)
+    recorder = Recorder(cache_readers(), read_history, ORIGINAL_DIR)
 
     class Handler(BaseHTTPRequestHandler):
         """HTTP handler passing each request to handle() and replying with its JSON."""

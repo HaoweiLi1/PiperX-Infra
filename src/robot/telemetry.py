@@ -99,11 +99,16 @@ def read_servo_rows(path: Path, max_age_s: float, last: tuple[str, int] | None,
         return [dict(available=False, fresh=False, error=str(exc), source="servo")]
 
 
-def read_state() -> dict:
-    """Return the latest measured state and its command for recording, display and calibration."""
+def read_history(last: tuple[str, int] | None = None) -> list[dict]:
+    """Start at the latest tick or read every tick after the supplied (stream ID, sequence)."""
     robot = load("robot")
-    states = read_servo_rows(Path(robot["servo"]["telemetry_path"]), robot["protection"]["feedback_max_age_s"],
-                             None, latest=True)
-    if not states:
-        return dict(available=False, fresh=False, error="No servo row published", source="servo")
-    return states[0]
+    rows = read_servo_rows(Path(robot["servo"]["telemetry_path"]), robot["protection"]["feedback_max_age_s"],
+                           last, latest=last is None)
+    if last is None and not rows:
+        return [dict(available=False, fresh=False, error="No servo row published", source="servo")]
+    return rows
+
+
+def read_state() -> dict:
+    """Return the latest measured state and its command for display and calibration."""
+    return read_history()[0]

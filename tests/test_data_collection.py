@@ -518,7 +518,7 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
     No automatic collection may run while samples are taken: one stopped the process for about 90 ms, which
     refused a start or discarded the episode. It is back as it was before the save."""
     from data_collection.recorder import Recorder
-    from src.robot.telemetry import read_state
+    from src.robot.telemetry import read_history
     from src.robot.telemetry import ServoTelemetry
     from lerobot.datasets import LeRobotDataset
 
@@ -530,7 +530,7 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
     monkeypatch.setattr(LeRobotDataset, "save_episode",
                         lambda dataset: saving.append(gc.isenabled()) or save_episode(dataset))
 
-    def read_robot():
+    def read_robot(last):
         """Publish a new servo row, whose command grows with every tick, and read it back."""
         nonlocal rows
         sampling.append(gc.isenabled())
@@ -538,7 +538,7 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
         row["command_rad"] = [0.2 + 0.001 * rows] * 6
         rows += 1
         telemetry(row)
-        return read_state()
+        return read_history(last)
 
     settings = dict(load("recording"), depth_views=[], fps=10)
     recorder = Recorder(recorded_views(), read_robot, tmp_path / "data", settings)
@@ -579,6 +579,79 @@ def test_recorder_writes_a_lerobot_dataset_of_three_views_state_and_command(tmp_
         assert picture.shape[0] == 3 and abs(float(picture.mean()) * 255 - (50 * index + 50)) < 4
 
 
+def test_servo_history_deduplicates_repeated_samples(tmp_path):
+    from data_collection.recorder import sensor_writer
+    from src.utils.dataset import iter_servo, sensor_path
+
+    def row(n):
+        return {"sequence": n}
+
+    with sensor_writer(sensor_path(tmp_path, 0), {}) as write:
+        write({"arm": row(1)}, [])
+        write({"arm": row(1)}, [row(2), row(3)])
+        write({"arm": row(4)}, [row(5)])
+    assert list(iter_servo(tmp_path, 0)) == [row(n) for n in range(1, 6)]
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_named_recording_preserves_each_servo_tick_through_stop(tmp_path, monkeypatch, overflow):
+    """A 30 Hz recording drains 200 Hz telemetry, including final ticks after the last image."""
+    from data_collection.recorder import Recorder
+    from src.robot.telemetry import ServoTelemetry, read_history
+    from src.utils.dataset import iter_servo, read_sensors, sensor_path
+
+    telemetry = ServoTelemetry(tmp_path / "servo.json", 200, simulation=True)
+    monkeypatch.setitem(load("robot")["servo"], "telemetry_path", str(telemetry.path))
+    views = recorded_views()
+    read_wrist = views["wrist"]
+
+    def publish(count, lag_s=0.0):
+        now = time.monotonic() - lag_s
+        for i in range(count):
+            tick = servo_row(now - (count - i - 1) / 200)
+            tick["measured_effort_nm"][0] = telemetry.sequence / 100
+            telemetry(tick)
+
+    def read(last):
+        if last is None:
+            publish(1)  # Preflight, then the first recorded image.
+        elif recorder.stop.is_set():
+            # Sequence 23 was issued before Stop but had not been published on the first final read.
+            if telemetry.sequence == 23:
+                snapshot = read_history(last)
+                publish(1, lag_s=time.monotonic() - recorder.stopped_s + 0.0001)
+                return snapshot
+            publish(1)
+        elif overflow:
+            publish(201)  # Overwrite the first unsaved tick of the one-second window.
+        else:
+            publish(6 if last[1] == 1 else 7, lag_s=0.01)
+        return read_history(last)
+
+    def wrist():
+        if telemetry.sequence == 22:
+            publish(1)
+            recorder.finish()  # Between the last servo read and the last image.
+        return read_wrist()
+
+    recorder = Recorder(dict(views, wrist=wrist), read, tmp_path, dict(load("recording"), depth_views=[]))
+    path = recorder.begin("Reach", "Sensor trial")
+    recorder.thread.join(5)
+    recorder.close()
+    if overflow:
+        assert "Missing servo tick 2" in recorder.status()["error"]
+        assert not sensor_path(path, 0).exists()
+        return
+    assert recorder.status()["error"] is None
+    ticks = list(iter_servo(path, 0))
+    assert [row["sequence"] for row in ticks] == list(range(1, 24))
+    assert [row["joint_efforts_nm"][0] for row in ticks] == [i / 100 for i in range(1, 24)]
+    assert recorder.frames == 4
+    for index, sequence in enumerate([1, 7, 14, 21]):
+        sample = read_sensors(path, 0, index)
+        assert sample["servo_rate_hz"] == 200 and sample["arm"] == ticks[sequence - 1]
+
+
 def test_recorder_discards_an_episode_when_a_view_goes_stale_and_keeps_arm_kinds_apart(tmp_path):
     """A stale view ends the episode without saving it; a real-arm start opens the other dataset."""
     from scripts.data_collection import recorder as service
@@ -588,11 +661,9 @@ def test_recorder_discards_an_episode_when_a_view_goes_stale_and_keeps_arm_kinds
     views = recorded_views(lambda: time.monotonic() - clock["lag_s"])
     kind = dict(simulation=True)
 
-    def read_robot():
+    def read_robot(last):
         """Return one fresh servo row of the selected arm kind."""
-        return dict(fresh=True, simulation=kind["simulation"], received_monotonic_s=time.monotonic(),
-                    joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
-                    command=dict(stream_id="a", joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))
+        return [dict(simulated_rows(last)[0], simulation=kind["simulation"])]
 
     settings = dict(load("recording"), depth_views=[], fps=20)
     recorder = Recorder(views, read_robot, tmp_path / "data", settings)
@@ -624,11 +695,13 @@ def test_recorder_discards_an_episode_when_a_view_goes_stale_and_keeps_arm_kinds
     assert simulated.meta.total_episodes == 0  # The discarded episode left nothing behind.
 
 
-def simulated_row(stream="a"):
-    """Return one fresh servo row of the simulated arm from the control process `stream`."""
-    return dict(fresh=True, simulation=True, received_monotonic_s=time.monotonic(),
-                joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
-                command=dict(stream_id=stream, joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))
+def simulated_rows(last, stream="a"):
+    """Return one fresh servo tick of the simulated arm from the control process `stream`."""
+    now = time.monotonic()
+    return [dict(fresh=True, simulation=True, received_monotonic_s=now, sequence=0 if last is None else last[1] + 1,
+                 joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
+                 command=dict(stream_id=stream, monotonic_s=now, joint_positions_rad=[0.2] * 6,
+                              gripper_opening_m=0.01))]
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
@@ -646,7 +719,7 @@ def test_recorder_ends_after_a_failed_save_and_a_restart_appends_without_repeati
         return path
 
     settings = dict(load("recording"), depth_views=[], fps=10)
-    recorder = Recorder(recorded_views(), simulated_row, tmp_path / "data", settings)
+    recorder = Recorder(recorded_views(), simulated_rows, tmp_path / "data", settings)
     path = episode(recorder)
     assert recorder.status()["episodes"] == 1
     assert LeRobotDataset("simulated", root=path).num_episodes == 1  # Readable while the recorder still runs.
@@ -665,7 +738,7 @@ def test_recorder_ends_after_a_failed_save_and_a_restart_appends_without_repeati
         recorder.begin("wave")
     monkeypatch.undo()
     recorder.close()
-    restarted = Recorder(recorded_views(), simulated_row, tmp_path / "data", settings)
+    restarted = Recorder(recorded_views(), simulated_rows, tmp_path / "data", settings)
     episode(restarted)
     restarted.close()
     assert restarted.status()["error"] is None
@@ -691,8 +764,8 @@ def test_recorder_discards_an_episode_of_two_control_processes_or_of_a_failed_th
             raise OSError("no coherent shared frame")
         return wrist()
 
-    recorder = Recorder(dict(views, wrist=read_wrist), lambda: simulated_row(state["stream"]), tmp_path / "data",
-                        dict(load("recording"), depth_views=[], fps=20))
+    recorder = Recorder(dict(views, wrist=read_wrist), lambda last: simulated_rows(last, state["stream"]),
+                        tmp_path / "data", dict(load("recording"), depth_views=[], fps=20))
     path = recorder.begin("wave")
     time.sleep(0.2)
     assert recorder.status()["frames"] > 0 and not gc.isenabled()
@@ -712,8 +785,8 @@ def test_recorder_never_reuses_the_previous_feedback_after_a_read_failure(tmp_pa
     from data_collection.recorder import Recorder
     from src.camera.cameras import StaleObservation
 
-    rows = iter([simulated_row(), dict(fresh=False, error="broken telemetry")])
-    recorder = Recorder(recorded_views(), lambda: next(rows), tmp_path, dict(load("recording"), depth_views=[]))
+    rows = iter([simulated_rows(None), [dict(fresh=False, error="broken telemetry")]])
+    recorder = Recorder(recorded_views(), lambda last: next(rows), tmp_path, dict(load("recording"), depth_views=[]))
     with pytest.raises(StaleObservation, match="broken telemetry"):
         recorder.begin("wave")
     assert gc.isenabled() == automatic_gc
@@ -862,7 +935,7 @@ def test_restart_refuses_an_episode_interrupted_before_finalize(tmp_path, monkey
     from data_collection.recorder import Recorder
 
     settings = dict(load("recording"), depth_views=[], fps=10)
-    recorder = Recorder(recorded_views(), simulated_row, tmp_path / "work", settings)
+    recorder = Recorder(recorded_views(), simulated_rows, tmp_path / "work", settings)
     path = recorder.begin("wave")
     time.sleep(0.21)
     recorder.finish()
@@ -881,7 +954,7 @@ def test_restart_refuses_an_episode_interrupted_before_finalize(tmp_path, monkey
     recorder.finish()
     recorder.close()
     assert recorder.status()["episodes"] == 2
-    restarted = Recorder(recorded_views(), simulated_row, snapshot, settings)
+    restarted = Recorder(recorded_views(), simulated_rows, snapshot, settings)
     with pytest.raises(ValueError, match="Incomplete recording"):
         restarted.begin("wave")
     assert restarted.dataset is None
@@ -894,7 +967,7 @@ def test_restart_refuses_pictures_of_a_killed_recording_and_leaves_them(tmp_path
     from data_collection.recorder import Recorder
 
     settings = dict(load("recording"), depth_views=[], fps=10)
-    recorder = Recorder(recorded_views(), simulated_row, tmp_path / "work", settings)
+    recorder = Recorder(recorded_views(), simulated_rows, tmp_path / "work", settings)
     path = recorder.begin("wave")
     time.sleep(0.35)
     killed = tmp_path / "killed"
@@ -903,7 +976,7 @@ def test_restart_refuses_pictures_of_a_killed_recording_and_leaves_them(tmp_path
     recorder.close()
     before = {file: file.read_bytes() for file in killed.rglob("*") if file.is_file()}
     assert any(file.suffix == ".png" for file in before)
-    restarted = Recorder(recorded_views(), simulated_row, killed, settings)
+    restarted = Recorder(recorded_views(), simulated_rows, killed, settings)
     try:
         with pytest.raises(ValueError, match="interrupted episode"):
             restarted.begin("wave")
@@ -939,7 +1012,7 @@ def test_recorder_service_stop_saves_beside_an_idle_client_and_fails_with_the_sa
 
     def make_recorder(*args):
         settings = dict(load("recording"), depth_views=[], fps=10)
-        recorders.append(Recorder(recorded_views(), simulated_row, tmp_path, settings))
+        recorders.append(Recorder(recorded_views(), simulated_rows, tmp_path, settings))
         return recorders[0]
 
     def run():
@@ -1067,11 +1140,11 @@ def test_camera_cache_feeds_identical_rgb_and_measurements_to_recorder_and_polic
         monkeypatch.setitem(camera, "cache", str(tmp_path / name))
         data = np.full((camera["height"], camera["width"], 3), [15, 90, 200], np.uint8)
         publish_shared(data, dict(sequence=1, received_monotonic_s=time.monotonic()), tmp_path / name)
-    recorder = Recorder(cache_readers(), simulated_row, tmp_path, dict(load("recording"), depth_views=[]))
+    recorder = Recorder(cache_readers(), simulated_rows, tmp_path, dict(load("recording"), depth_views=[]))
     row = servo_row(time.monotonic())
     with observations("cameras") as observe:
         observed = observe(row)
-    recorded = recorder._frame(simulated_row(), "a")
+    recorded = recorder._frame(simulated_rows(None)[0])
     assert recorded.keys() == observed.keys() | {"action", "sensors"}
     for key, value in observed.items():
         np.testing.assert_array_equal(value, recorded[key])
@@ -1119,7 +1192,7 @@ def test_named_recordings_append_independently_and_replay_by_name(tmp_path, monk
     monkeypatch.setattr(replay, "ORIGINAL_DIR", tmp_path)
     page = app.create_app().test_client()
     settings = dict(load("recording"), depth_views=[], fps=10)
-    recorder = Recorder(recorded_views(), simulated_row, tmp_path, settings)
+    recorder = Recorder(recorded_views(), simulated_rows, tmp_path, settings)
     for invalid in ("..", "/tmp/trial", "parent/trial", "real"):
         with pytest.raises(ValueError):
             recorder.begin("Reach", invalid)
