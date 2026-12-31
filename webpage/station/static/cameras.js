@@ -1,26 +1,55 @@
-/* Live pictures of the recorded views; a camera is named by its config/camera.yaml key. */
-(()=>{
-'use strict';
-const FRAME_INTERVAL_MS=250;
-// The previous picture stays this long without a fresh one, which bridges slow replies on a remote link.
-const CAMERA_LOST_MS=3000;
-for(const figure of document.querySelectorAll('#live-cameras figure')){
- const camera=figure.dataset.camera, picture=figure.querySelector('img'), status=figure.querySelector('[role=status]');
- let shownAt=null;
- const poll=async()=>{
-  try{
-   const response=await fetch(`/camera/${camera}/frame`,{cache:'no-store'});
-   const packet=await response.json();if(!response.ok||!packet.ok)throw Error(packet.error);
-   const image=new Image();image.src=packet.image;await image.decode();
-   picture.src=image.src;picture.hidden=false;
-   status.textContent=`Live · ${packet.width} × ${packet.height}`;
-   shownAt=performance.now();
-  }catch(error){
-   if(shownAt===null||performance.now()-shownAt>=CAMERA_LOST_MS){
-    shownAt=null;picture.removeAttribute('src');picture.hidden=true;status.textContent=`Unavailable · ${error.message}`;
-   }
-  }finally{setTimeout(poll,FRAME_INTERVAL_MS);}
- };
- poll();
-}
+/* Each camera polls independently. Focus changes only the layout, never the captured stream. */
+(() => {
+    const figures = [...document.querySelectorAll("#live-cameras figure")];
+    const updateCount = () => {
+        const live = figures.filter(figure => figure.querySelector(".badge").dataset.level === "ok").length;
+        $("feed-count").textContent = live + " / " + figures.length + " live";
+    };
+
+    for (const figure of figures) {
+        const camera = figure.dataset.camera;
+        const picture = figure.querySelector("img");
+        const status = figure.querySelector("[role=status]");
+        const resolution = figure.querySelector(".resolution");
+        const expand = figure.querySelector(".expand");
+        expand.onclick = () => {
+            const focus = !figure.classList.contains("focused");
+            for (const item of figures) {
+                const selected = focus && item === figure;
+                item.classList.toggle("focused", selected);
+                item.querySelector("button").setAttribute("aria-pressed", selected);
+            }
+        };
+
+        let shownAt = null;
+        async function poll() {
+            try {
+                const packet = await stationRequest("/camera/" + camera + "/frame");
+                const image = new Image();
+                image.src = packet.image;
+                await image.decode();
+                picture.src = image.src;
+                picture.hidden = false;
+                status.textContent = "Live";
+                status.dataset.level = "ok";
+                status.title = "";
+                resolution.textContent = packet.width + " × " + packet.height;
+                shownAt = performance.now();
+            } catch (error) {
+                status.title = error.message;
+                status.textContent = "Unavailable";
+                status.dataset.level = "";
+                // Keep the last picture briefly across slow replies, without labelling it live.
+                if (shownAt === null || performance.now() - shownAt >= 3000) {
+                    picture.removeAttribute("src");
+                    picture.hidden = true;
+                    resolution.textContent = "—";
+                    figure.querySelector(".waiting span").textContent = "No signal";
+                }
+            }
+            updateCount();
+            setTimeout(poll, 250);
+        }
+        poll();
+    }
 })();

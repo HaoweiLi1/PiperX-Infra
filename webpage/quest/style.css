@@ -1,6 +1,6 @@
 :root {
-  --bg: #0d1117;
-  --card: #161b22;
+  --bg: #101318;
+  --card: #191e25;
   --border: #30363d;
   --text: #e6edf3;
   --muted: #8b98a5;
@@ -56,7 +56,7 @@ h2 { font-size: 17px; margin: 0 0 10px; }
 
 .enter-xr {
   display: block; width: 100%; padding: 18px; margin-bottom: 6px;
-  font-size: 20px; font-weight: 700; color: #fff; background: #1f6feb;
+  font-size: 20px; font-weight: 700; color: #241409; background: #ff9861;
   border: 0; border-radius: 12px; cursor: pointer;
 }
 .enter-xr:disabled { background: #30363d; color: var(--muted); cursor: default; }
@@ -72,7 +72,40 @@ kbd { background: #21262d; border: 1px solid var(--border); border-radius: 4px; 
 /* The A-Frame canvas is only used inside the headset session. */
 a-scene { position: fixed; width: 1px; height: 1px; left: 0; top: 0; opacity: 0; pointer-events: none; }
 
-#algorithmSelect, #applyAlgorithm { font: inherit; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: #21262d; margin: 4px 8px 4px 0; }
-#applyAlgorithm { background: #1f6feb; cursor: pointer; }
-#applyAlgorithm:disabled { opacity: .45; cursor: default; }
 #robotMode { font-weight: bold; }
+.card p { margin: 6px 0; }
+.card p:empty { display: none; }
+.phase, .flag, .pill, .enter-xr { transition: background-color .18s, color .18s; }
+.timer:not(:empty)::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  background: #ff796b;
+  border-radius: 50%;
+  margin-right: 8px;
+  animation: recording 1.6s ease-in-out infinite;
+}
+@keyframes recording { 50% { box-shadow: 0 0 0 5px #ff796b30; } }
+@media (min-width: 960px) {
+  .page {
+    max-width: 1140px;
+    display: grid;
+    grid-template-columns: 1.1fr 1fr;
+    gap: 16px 22px;
+    align-items: start;
+  }
+  header { grid-column: 1 / -1; }
+  .page > :is(.card, header, .enter-xr, .note) { margin: 0; }
+  .page > :not(header) { grid-column: 1; }
+  .page > .controls-card { grid-area: 2 / 2 / span 5; }
+}
+@media (max-width: 540px) {
+  header { flex-wrap: wrap; }
+  .controls tr { display: grid; padding: 8px 0; }
+  table.controls th, table.controls td { padding: 2px 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .timer::before { animation: none !important; }
+  .phase, .flag, .pill, .enter-xr { transition: none; }
+}

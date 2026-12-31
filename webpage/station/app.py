@@ -17,6 +17,7 @@ from data_collection import client as recording_client
 from src.camera.calibration import CalibrationSession, RobotReader
 from src.camera.camera import MAX_FRAME_AGE_S, cache_dir, read_shared
 from src.robot.can_link import CanLink, arm_connection
+from src.robot.model import joint_position_limits
 from src.robot.telemetry import read_state
 from src.utils.config import load
 from src.utils.paths import REPO_ROOT
@@ -85,7 +86,7 @@ def create_app():
     @app.get("/")
     def page():
         """Serve the station page."""
-        return render_template("station.html", views=load("recording")["images"])
+        return render_template("station.html", views=load("recording")["images"], limits=joint_position_limits())
 
     @app.get("/state")
     def state():

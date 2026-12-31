@@ -14,12 +14,14 @@
 
 | 页面上的一块 | 脚本 | 后端路由 | 数据从哪来 |
 | --- | --- | --- | --- |
-| 顶栏：机械臂连接、夹爪开度、关节角 | `station.js` | `GET /state` | servo 发布的记录、CAN 接口状态 |
+| 顶栏和关节面板：连接、夹爪开度、关节角 | `station.js` | `GET /state` | servo 发布的记录、CAN 接口状态 |
 | 录制的三路画面（`config/recording.yaml` 的 `images`） | `cameras.js` | `GET /camera/<相机>/frame` | 相机进程的共享缓存，只取彩色 |
 | 手眼标定：选相机、记姿态、解、应用 | `calibration.js` | `GET/POST /calibration`、`GET /calibration/frame` | `src.camera.calibration` 的会话 |
 | 回合录制：填指令、开始、保存 | `recording.js` | `GET/POST /recording` | 转给录制服务（5007） |
 
-- 关节角旁显示这条反馈来自真机（Real）还是模拟臂（Simulated）。
+- 点画面右上角展开单路，再点一次回到三路总览。只切换布局，三路采集和录制继续进行。
+- 关节面板标明反馈来自真机（Real）还是模拟臂（Simulated）。位置条按 URDF 的关节范围显示实测角度。
+- 录制区显示任务、帧数和保存状态。手眼标定区显示已记录的姿态数和当前标定板画面。
 - 站点页由 `scripts/station.sh start page` 启动（`python -m webpage.station.app`），不依赖任何应用；相机、录制服务没起时
   对应的那一块显示原因，其余照常。
 - 页面没有自己的配置文件：端口在 `config/ports.yaml`，显示哪几路画面取 `config/recording.yaml` 的 `images`。画面每 0.25 秒要
@@ -45,6 +47,7 @@ lerobot-dataset-viz --repo-id real --root datasets/original/real --episode-index
 - 头显页面真机时监听 `config/teleop.yaml` 的 `headset.host`（热点地址），模拟臂时只监听本机。真机时能连上这个地址的
   任何设备都能发手柄数据，也就能控制机械臂，所以热点只给头显用。
 
-## 没有验证过的
+## 浏览器检查
 
-这一版的标定和录制面板没有在真机工位上跑过；页面本身用 Flask 的测试客户端渲染过，三路画面的路由有检查。头显页面的 `ARM HOLDS` 提示没有在头显或浏览器里看过。
+在 Chrome 中用 MuJoCo 渲染的三路画面和模拟服务响应检查了单路切换、断流显示、录制与保存、标定姿态计数。
+站点页检查了 320 到 1390 像素的视口。Quest 页面以模拟 WebSocket 消息检查了 `ARM HOLDS` 和原因显示。
