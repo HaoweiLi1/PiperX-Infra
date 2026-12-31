@@ -88,6 +88,7 @@ class CameraViews:
                 optics = meta.get("calibration", {})
                 info = dict(
                     camera_id=meta.get("camera_id"), stream_id=meta.get("stream_id"), sequence=meta.get("sequence"),
+                    color_frame_index=meta.get("color_frame_index"),
                     color_stamp_us=meta.get("sdk_timestamp_us"), color_device_stamp_us=meta.get("device_timestamp_us"),
                     color_monotonic_s=received_s, rotation_deg=meta.get("rotation_deg"),
                     intrinsics=optics.get("rgb"), distortion=optics.get("rgb_distortion"),

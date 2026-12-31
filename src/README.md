@@ -102,7 +102,9 @@ Each [camera worker](camera/camera_worker.py) opens its device by serial number 
 four-slot cache on tmpfs. Each [slot](camera/camera.py) contains capture metadata, BGR
 and optional registered depth. An open file retains the complete pair across slot reuse.
 Preview, calibration and inference open the latest slot. The recorder can request the first
-fresh successor by stream and sequence. Each worker publishes an error on stream failure
+fresh successor by stream and publication sequence.
+The [SDK indices](../data_collection/README.md#capture-and-persistence)
+identify the source RGB and depth frames independently. Each worker publishes an error on stream failure
 and reopens the camera according to [camera.yaml](../config/camera.yaml).
 
 `CameraViews` converts cached BGR to RGB and resizes colour to the configured recording width.

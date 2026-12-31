@@ -134,6 +134,7 @@ _SIGNATURES = {
     "ob_pipeline_get_camera_param": (_CameraParam, [P]),
     "ob_pipeline_wait_for_frameset": (P, [P, U]),
     "ob_frameset_color_frame": (P, [P]),
+    "ob_frame_index": (U64, [P]),
     "ob_frame_system_time_stamp_us": (U64, [P]),
     "ob_frame_time_stamp_us": (U64, [P]),
     "ob_frame_data": (P, [P]),
@@ -350,6 +351,7 @@ class ColorCamera:
             with self._handle("frame", self._call("ob_frameset_color_frame", frameset)) as frame:
                 if frame:
                     color = dict(rgb=self._pixels(frame, ct.c_uint8, (*self.shape, 3)),
+                                 color_frame_index=self._call("ob_frame_index", frame),
                                  color_stamp_us=self._call("ob_frame_system_time_stamp_us", frame),
                                  color_device_stamp_us=self._call("ob_frame_time_stamp_us", frame))
             if not self.depth_pairing:
@@ -358,6 +360,7 @@ class ColorCamera:
                 if frame:
                     depth = dict(depth_raw=self._pixels(frame, ct.c_uint16, self.shape),
                                  scale_mm=self._call("ob_depth_frame_get_value_scale", frame),
+                                 depth_frame_index=self._call("ob_frame_index", frame),
                                  depth_stamp_us=self._call("ob_frame_system_time_stamp_us", frame),
                                  depth_device_stamp_us=self._call("ob_frame_time_stamp_us", frame))
             if self.depth_pairing == "host":
@@ -403,6 +406,7 @@ def frame_payload(frame, camera, settings, clock_offset, stream_id) -> tuple[np.
         color_controls=camera.color_controls,
         transport=f"Orbbec SDK {getattr(camera, 'sdk_version', 'unknown')} ctypes",
         fps=settings["fps"],
+        color_frame_index=frame.get("color_frame_index"),
         sdk_timestamp_us=frame["color_stamp_us"],
         device_timestamp_us=frame.get("color_device_stamp_us"),
         received_monotonic_s=frame["color_stamp_us"] / 1e6 + clock_offset,
@@ -416,6 +420,7 @@ def frame_payload(frame, camera, settings, clock_offset, stream_id) -> tuple[np.
         meta["depth_raw"] = raw[::-1, ::-1] if settings["rotation_deg"] == 180 else raw
         meta["depth"] = dict(
             scale_mm=frame["scale_mm"], pairing=camera.depth_pairing,
+            depth_frame_index=frame.get("depth_frame_index"),
             depth_stamp_us=frame["depth_stamp_us"], depth_device_stamp_us=frame["depth_device_stamp_us"],
             depth_monotonic_s=frame["depth_stamp_us"] / 1e6 + clock_offset,
         )

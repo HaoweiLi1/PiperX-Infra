@@ -4,7 +4,7 @@ import json
 
 from flask import abort, jsonify, make_response, send_file, url_for
 
-from src.utils.dataset import depth_views, read_depth, read_sensors, sensor_path
+from src.utils.dataset import depth_views, read_depth, read_sensors, sensor_intervals, sensor_path, servo_origin
 from src.utils.paths import ORIGINAL_DIR, recording_path
 
 
@@ -58,13 +58,31 @@ def install_replay_routes(app, depth_preview):
             url = url_for("video", name=name, view=view, chunk=chunk, file=file)
             videos[view] = dict(url=url, start_s=row[base + "from_timestamp"])
         depth = depth_views(root, index)
+        sensors = sensor_path(root, index).is_file()
         return jsonify(ok=True, fps=info["fps"], frames=row["length"], task=row["tasks"][0],
-                       videos=videos, depth_views=depth, sensors=sensor_path(root, index).is_file(),
+                       videos=videos, depth_views=depth, sensors=sensors,
+                       origin_s=servo_origin(root, index) if sensors else None,
                        robot_type=info.get("robot_type"))
 
     @app.get("/episodes/<name>/<int:index>/sensors/<int:frame>")
     def sensors(name, index, frame):
         return jsonify(ok=True, sample=read_sensors(dataset(name), index, frame))
+
+    @app.get("/episodes/<name>/<int:index>/timeline/<int:start>/<int:stop>")
+    def timeline(name, index, start, stop):
+        """Group ticks by their owning image. Omit camera and calibration data already served by /sensors."""
+        def reading(row):
+            command = row["command"]
+            return dict(sequence=row["sequence"], joint_positions_rad=row["joint_positions_rad"],
+                        joint_velocities_rad_s=row["joint_velocities_rad_s"], joint_efforts_nm=row["joint_efforts_nm"],
+                        gripper_opening_m=row["gripper_opening_m"], gripper_force_n=row["gripper_force_n"],
+                        command={k: command[k] for k in ("monotonic_s", "joint_positions_rad",
+                                                         "target_joint_positions_rad", "gripper_opening_m",
+                                                         "target_gripper_opening_m")})
+
+        groups = [[reading(sample["arm"]), *map(reading, between)]
+                  for sample, between in sensor_intervals(dataset(name), index, start, stop)]
+        return jsonify(ok=True, groups=groups)
 
     @app.get("/videos/<name>/<view>/<int:chunk>/<int:file>")
     def video(name, view, chunk, file):

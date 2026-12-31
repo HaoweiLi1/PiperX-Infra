@@ -94,6 +94,34 @@ Three synthetic clocks at 30.95, 31 and 31.05 Hz produced 137 consecutive sets i
 At 31, 30 and 30.1 Hz the faster view skipped two expired frames in 133 sets. One frame
 per view per row cannot preserve unequal frame counts indefinitely.
 
+### Recording quality and readback · 2026-12-31
+
+The same twelve-episode test used independent synthetic offsets for RGB and depth indices.
+All 2,172 rows and 14,428 servo ticks matched the independent trace. All 6,516 RGB frames
+decoded, and all 6,516 depth maps matched the input pixel for pixel. Live and offline
+reports agreed on frame rates, offsets and all nine counters. No skips, repeats or resets
+were observed. Queue samples found no waiting frames. The three cameras ran with different
+phases from the previous test.
+
+| Measurement | Previous run | With quality reporting |
+| --- | ---: | ---: |
+| Servo interval p99 | 5.16 ms | 5.14 ms |
+| Sample interval p99 | 38.92 ms | 35.19 ms |
+| Depth write p99 | 6.15 ms | 5.72 ms |
+| Prediction latency p99 | 159.63 ms | 159.84 ms |
+| JPEG request p95 | 3.69 ms | 4.56 ms |
+| Stop to writer completion, median | 150 ms | 151 ms |
+
+All 190 predictions arrived within 400 ms. All 918 previews returned HTTP 200.
+The longest sample interval was 46.62 ms. No camera publication was lost across that
+interval. The largest timestamp spread between cameras was 28.17 ms.
+Recorder RSS rose from 1,222 to 2,024 MiB. The cgroup peaked at 8.24 GiB.
+
+In a separate recorder-only comparison, the test harness requested allocator releases
+between short episodes. At episodes 20, 40, 60 and 80 the recorder retained 1,405,
+1,422, 1,452 and 1,438 MiB RSS. The previous build retained 1,382, 1,394, 1,410 and
+1,493 MiB. Both held 21 file descriptors. These runs cannot rule out slower growth.
+
 ## Streaming commands and driver faults · 2026-12-31
 
 With the same one-second J1 ramp from 0 to 0.4 rad, the 200 Hz servo sent identical commands

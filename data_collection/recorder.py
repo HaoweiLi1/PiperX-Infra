@@ -22,6 +22,7 @@ import numpy as np
 import yaml
 from lerobot.datasets import LeRobotDataset
 
+from data_collection.quality import CaptureQuality
 from src.camera.cameras import CameraViews, Reader, StaleObservation
 from src.robot.model import load_calibration
 from src.utils.config import load
@@ -163,6 +164,12 @@ def check_recording(path: Path, info: dict) -> set[Path]:
 # Live recording
 # ============================================================================
 
+def write_counter() -> tuple[float, int]:
+    """Linux storage accounting includes buffered writes and all encoder threads."""
+    values = dict(line.split() for line in Path("/proc/self/io").read_text().splitlines())
+    return time.monotonic(), int(values["write_bytes:"])
+
+
 class Recorder:
     """Append one episode at a time to the selected recording."""
 
@@ -185,6 +192,7 @@ class Recorder:
         self.thread: threading.Thread | None = None  # Records the open episode.
         self.task: str | None = None
         self.frames = 0
+        self.quality = None
         self.last_path: str | None = None
         self.last_error: str | None = None
 
@@ -193,8 +201,15 @@ class Recorder:
         state = "idle"
         if self.thread and self.thread.is_alive():
             state = "finalizing" if self.stop.is_set() else "recording"
-        return dict(state=state, path=self.last_path, error=self.last_error, task=self.task, frames=self.frames,
-                    episodes=self.episodes, fps=self.fps,
+        quality = self.quality
+        if quality:
+            start, initial = self.write_start
+            now, written = self.write_end or write_counter()
+            # One image is still collecting servo ticks until the next image or Stop.
+            pending = self.frames - quality["frames"] - (state == "recording")
+            quality = dict(quality, pending=max(0, pending), write_mb_s=(written - initial) / (now - start) / 1e6)
+        return dict(quality=quality, state=state, path=self.last_path, error=self.last_error, task=self.task,
+                    frames=self.frames, episodes=self.episodes, fps=self.fps,
                     views=dict(self.settings["images"]), depth_views=list(self.depth_shapes))
 
     def _rows(self, stream=None, sequence=None) -> list[dict]:
@@ -280,6 +295,8 @@ class Recorder:
                 dataset = self._open(row["simulation"], dataset_name)
                 self.station = station_profile(self.settings["images"], self.shapes)
                 # Opening the dataset takes time. Start the frame clock with a fresh sample.
+                self.quality = self.write_end = None
+                self.write_start = write_counter()
                 first = self._frame(self._rows(stream)[0])
                 self.task, self.frames, self.last_error = task, 0, None
                 self.last_path = str(dataset.root)
@@ -312,6 +329,7 @@ class Recorder:
             # A failed camera read once left a prefix that finish() then saved as a complete episode.
             self.last_error = f"Episode discarded: {error}"
             self.frames = 0
+            self.quality = None
             for output in outputs:
                 output.with_suffix(".tmp").unlink(missing_ok=True)
             dataset.clear_episode_buffer()
@@ -327,11 +345,13 @@ class Recorder:
             dataset.finalize()
             for output in outputs:
                 output.with_suffix(".tmp").replace(output)
+            self.write_end = write_counter()
             self.episodes = dataset.num_episodes
             self.dataset = None
         except (Exception, KeyboardInterrupt) as error:  # An encoder that got SIGINT raises the latter, without text.
             # LeRobot writes an episode's rows before its videos and its metadata. Observed: after a failure in
             # between, the next episode of the same writer repeated the frame indices.
+            self.quality = None
             self.last_error = f"Episode not saved: {str(error) or type(error).__name__}"
             self.failed = (f"A save into {dataset.root} failed ({traceback.format_exception_only(error)[-1].strip()}); "
                            "restart the recorder before recording again")
@@ -344,11 +364,15 @@ class Recorder:
             write_sensors = files.enter_context(sensor_writer(sensors.with_suffix(".tmp"), self.station))
             if depth is not None:
                 write_depth = files.enter_context(depth_writer(depth.with_suffix(".tmp"), self.depth_shapes))
+            quality = CaptureQuality()
             for frame, intervening in iter(frames.get, None):
-                write_sensors(frame.pop("sensors"), intervening)
+                sample = frame.pop("sensors")
+                write_sensors(sample, intervening)
                 if depth is not None:
                     write_depth(frame.pop("depth"))
                 dataset.add_frame(dict(frame, task=self.task))
+                quality.add(sample)
+                self.quality = quality.summary()
 
     def _sample(self, frame: dict, stream: str, frames: SimpleQueue, writer) -> None:
         """Hand off each frame once the next servo read closes its telemetry interval."""

@@ -17,6 +17,24 @@
         $("recording-state").textContent = saving ? "Saving" : recording ? "Recording" : "Idle";
         $("frames").textContent = state.frames.toLocaleString("en-US");
         $("recording-config").textContent = state.fps + " Hz · " + Object.keys(state.views).length + " views";
+        const q = state.quality;
+        $("quality").hidden = !q;
+        if (q) {
+            $("capture-rate").textContent = number(q.fps, 1, " Hz");
+            $("rgb-spread").textContent = number(q.peak_spread_ms, 1, " ms");
+            $("depth-offset").textContent = Object.entries(q.peak_depth_ms)
+                .map(([view, ms]) => view + " " + ms.toFixed(2) + " ms").join("\n") || "—";
+            $("backlog").textContent = q.pending + " frames";
+            $("write-rate").textContent = number(q.write_mb_s, 1, " MB/s");
+            const table = $("stream-counts");
+            table.replaceChildren();
+            for (const [stream, counts] of Object.entries(q.streams)) {
+                const row = table.insertRow();
+                for (const value of [stream, counts.skipped, counts.repeated, counts.resets, counts.missing]) {
+                    row.insertCell().textContent = value;
+                }
+            }
+        }
         dataset.disabled = label.disabled = saving || recording;
         if (state.depth_views) $("channels").textContent = state.depth_views.length
             ? "RGB + depth · " + state.depth_views.join(", ") : "RGB";

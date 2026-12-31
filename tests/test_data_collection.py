@@ -689,6 +689,20 @@ def test_writer_failure_ends_capture_and_reports_the_original_error(tmp_path, mo
         recorder.close()
 
 
+def test_verify_checks_the_command_even_between_images():
+    from data_collection.verify import check_tick
+
+    first = teleop_snapshot()
+    sent = dict(first["command"], sequence=1, monotonic_s=first["command"]["monotonic_s"] + 0.005)
+    tick = dict(first, sequence=1, command=sent, joint_velocities_rad_s=None, joint_efforts_nm=None)
+    check_tick(tick, first, "frame 0")
+    for change in (dict(sequence=0), dict(gripper_opening_m=float("nan"))):
+        with pytest.raises(ValueError, match="frame 0"):
+            check_tick(dict(tick, command=dict(sent, **change)), first, "frame 0")
+    with pytest.raises(ValueError, match="discontinuous"):
+        check_tick(dict(tick, sequence=3, command=dict(sent, sequence=3)), first, "frame 0")
+
+
 def test_servo_history_deduplicates_repeated_samples(tmp_path):
     from data_collection.recorder import sensor_writer
     from src.utils.dataset import iter_servo, sensor_path
@@ -709,6 +723,7 @@ def test_named_recording_preserves_each_servo_tick_through_stop(tmp_path, monkey
     from data_collection.recorder import Recorder
     from src.robot.telemetry import ServoTelemetry, read_history
     from src.utils.dataset import iter_servo, read_sensors, sensor_path
+    from webpage.station import app, replay
 
     telemetry = ServoTelemetry(tmp_path / "servo.ring", 200, simulation=True)
     monkeypatch.setitem(load("robot")["servo"], "telemetry_path", str(telemetry.path))
@@ -760,6 +775,15 @@ def test_named_recording_preserves_each_servo_tick_through_stop(tmp_path, monkey
     for index, sequence in enumerate([1, 7, 14, 21]):
         sample = read_sensors(path, 0, index)
         assert sample["servo_rate_hz"] == 200 and sample["arm"] == ticks[sequence - 1]
+
+    monkeypatch.setattr(replay, "ORIGINAL_DIR", tmp_path)
+    page = app.create_app().test_client()
+    url = "/episodes/Sensor%20trial/0"
+    assert page.get(url).json["origin_s"] == ticks[0]["command"]["monotonic_s"]
+    groups = page.get(url + "/timeline/1/4").json["groups"]
+    assert [len(group) for group in groups] == [7, 7, 3]
+    assert [r["sequence"] for group in groups for r in group] == list(range(7, 24))
+    assert groups[-1][-1]["joint_efforts_nm"][0] == 0.23
 
 
 def test_recorder_discards_an_episode_when_a_view_goes_stale_and_keeps_arm_kinds_apart(tmp_path):

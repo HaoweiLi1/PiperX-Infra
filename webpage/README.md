@@ -38,12 +38,33 @@ Touch calibration freezes the first view and highlights each corner. Change the 
 for the check points. Hand-eye verification uses a fresh pose. **Check board position** tests
 relative board motion only. Verification leaves the applied calibration unchanged.
 
+**Recording quality.** Live shows the observed rate, largest RGB spread and depth offset,
+pending frames and process writes. Expand **Frame counters** to compare each camera's
+publication sequence with its SDK colour and depth indices.
+See [metric definitions](../data_collection/README.md#verify-a-recording).
+
 **Replay.** Select an episode, pause and step through frames. Playback uses the episode video
 offset and dataset rate. The browser needs AV1 decoding and requests video ranges directly.
 **Inspect depth** reads one indexed depth map. Invalid pixels are black and distances use mm.
 Use the [depth reader](../data_collection/README.md#depth) for numerical analysis.
 **Inspect in MuJoCo** uses recorded joints, jaw opening and calibration with the current robot
 and table meshes. **Camera parameters** shows optics and extrinsics where available.
+
+### Servo timeline
+
+Expand **Servo timeline** to compare target, sent and measured positions. Select a joint
+for speed or torque, or **Jaw** for opening and force. Time runs from the first recorded
+command. The light vertical lines mark image anchors on the servo clock.
+
+Click the trace or use the lower slider's arrow keys to inspect a tick. Each image owns
+its sampled tick and the following ticks up to the next image. The final image includes
+the remaining ticks through Stop. A tick updates the joint table and MuJoCo pose while
+the camera keeps the owning image. Switching views preserves the tick.
+
+The browser requests one second of image indices at a time from
+`GET /episodes/Session01/0/timeline/0/30` for a 30 Hz recording. The last index is exclusive.
+The server reads only those sensor batches. With the panel closed, playback makes no
+timeline requests. Older episodes without intervening ticks retain frame inspection.
 
 ## Rendering and traffic
 

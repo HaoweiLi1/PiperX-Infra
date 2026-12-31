@@ -280,3 +280,15 @@ kbd { font: inherit; color: var(--ink); background: var(--paper); padding: 2px 4
 #recorded-camera summary { cursor: pointer; }
 #recorded-optics { font: 12px/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (min-width: 921px) { .screen { height: min(40vw, 48dvh); } }
+
+#quality, #timeline { margin-top: 16px; border-top: 1px solid var(--rule); padding-top: 12px; }
+#quality summary, #timeline summary { cursor: pointer; font-weight: 600; }
+#quality summary { margin-top: 12px; font-size: 13px; }
+#depth-offset { white-space: pre-line; }
+#quality table { font: 11px/1.5 var(--mono); }
+#quality td, #quality th { font: inherit; padding: 5px 1px; }
+.trace-controls, #legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 10px 0; }
+.trace-controls select { width: auto; height: 32px; }
+#tick-time { margin-left: auto; }
+#trace { cursor: crosshair; height: 128px; background: white; }
+#tick { padding: 0; height: 18px; accent-color: var(--ink); }

@@ -96,6 +96,11 @@ def depth_views(root: Path, episode: int) -> list[str]:
 
 def read_depth(root: Path, episode: int, frame: int, *, view: str | None = None) -> dict[str, tuple[np.ndarray, dict]]:
     """Read one episode-local frame by index. Each view holds uint16 codes and metadata including scale_mm."""
+    return next(depth_frames(root, episode, start=frame, view=view))
+
+
+def depth_frames(root: Path, episode: int, *, start=0, view=None):
+    """Decode native depth in frame order without reopening the file between frames."""
     import pyarrow as pa
 
     with pa.memory_map(str(depth_path(root, episode)), "r") as source:
@@ -103,20 +108,21 @@ def read_depth(root: Path, episode: int, frame: int, *, view: str | None = None)
         if view is not None:
             fields = [0, reader.schema.names.index(view)]
             reader = pa.ipc.open_file(source, options=pa.ipc.IpcReadOptions(included_fields=fields))
-        batch = reader.get_batch(frame)
-        metadata = json.loads(batch.column("metadata")[0].as_py())
-        samples = {}
-        for view in batch.schema.names[1:]:
-            info = metadata[view]
-            intrinsic = info["intrinsics"]
-            planes = np.frombuffer(batch.column(view)[0].as_buffer(), dtype=np.uint8)
-            shape = intrinsic["height"], intrinsic["width"]
-            raw = planes.reshape(2, -1).T.copy().view("<u2").reshape(shape)
-            if reader.schema.metadata[b"layout"] == DEPTH_LAYOUT.encode():
-                raw -= 128
-                np.cumsum(raw, axis=1, dtype=np.uint16, out=raw)
-            samples[view] = raw, info
-        return samples
+        for index in range(start, reader.num_record_batches):
+            batch = reader.get_batch(index)
+            metadata = json.loads(batch.column("metadata")[0].as_py())
+            samples = {}
+            for view in batch.schema.names[1:]:
+                info = metadata[view]
+                intrinsic = info["intrinsics"]
+                planes = np.frombuffer(batch.column(view)[0].as_buffer(), dtype=np.uint8)
+                shape = intrinsic["height"], intrinsic["width"]
+                raw = planes.reshape(2, -1).T.copy().view("<u2").reshape(shape)
+                if reader.schema.metadata[b"layout"] == DEPTH_LAYOUT.encode():
+                    raw -= 128
+                    np.cumsum(raw, axis=1, dtype=np.uint16, out=raw)
+                samples[view] = raw, info
+            yield samples
 
 
 def sensor_path(root: Path, episode: int) -> Path:
@@ -124,21 +130,38 @@ def sensor_path(root: Path, episode: int) -> Path:
     return root / "sensors" / f"episode-{episode:06d}.arrow"
 
 
-def iter_servo(root: Path, episode: int):
-    """Yield every recorded servo tick once, from the first sampled state through the stop request."""
+def servo_origin(root: Path, episode: int) -> float | None:
+    """Monotonic time of the first command, absent on older recordings with only image-rate feedback."""
     import pyarrow as pa
 
     with pa.memory_map(str(sensor_path(root, episode)), "r") as source:
         reader = pa.ipc.open_file(source)
-        last = None
-        for index in range(reader.num_record_batches):
+        if "intervening" in reader.schema.names:
+            return json.loads(reader.get_batch(0).column("sample")[0].as_py())["arm"]["command"]["monotonic_s"]
+
+
+def sensor_intervals(root: Path, episode: int, start=0, stop=None):
+    """Read [start, stop) by image index. Each image owns its anchor and the ticks before the next anchor."""
+    import pyarrow as pa
+
+    with pa.memory_map(str(sensor_path(root, episode)), "r") as source:
+        reader = pa.ipc.open_file(source)
+        if "intervening" not in reader.schema.names:
+            raise ValueError(f"episode {episode}: no intervening servo ticks in sensor schema")
+        for index in range(start, reader.num_record_batches if stop is None else stop):
             batch = reader.get_batch(index)
-            arm = json.loads(batch.column("sample")[0].as_py())["arm"]
-            between = json.loads(batch.column("intervening")[0].as_py())
-            if arm["sequence"] != last:
-                yield arm
-            yield from between
-            last = arm["sequence"]
+            yield json.loads(batch.column("sample")[0].as_py()), json.loads(batch.column("intervening")[0].as_py())
+
+
+def iter_servo(root: Path, episode: int):
+    """Yield every recorded servo tick once, from the first sampled state through the stop request."""
+    last = None
+    for sample, between in sensor_intervals(root, episode):
+        arm = sample["arm"]
+        if arm["sequence"] != last:
+            yield arm
+        yield from between
+        last = arm["sequence"]
 
 
 def read_sensors(root: Path, episode: int, frame: int) -> dict:

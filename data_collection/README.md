@@ -35,7 +35,7 @@ Applications use [client.py](client.py). The station page exposes its own [HTTP 
 
 | Request | Body | Result |
 | --- | --- | --- |
-| `GET /status` | — | Current state, frame count, episode count, dataset path and error |
+| `GET /status` | — | State, frame and episode counts, path, error and capture quality |
 | `POST /start` | `{"label":"Reach","dataset":"Session01"}` | Open an episode with fresh images and feedback |
 | `POST /stop` | `{}` | Request the end of capture and enter `finalizing` |
 
@@ -49,7 +49,9 @@ the telemetry interval open. A different configured camera rate selects the late
 
 Each row contains one frame per view. Independent cameras can expose at different times.
 If one consistently produces more frames, some can expire or be overwritten before pairing.
-The stored stream IDs, sequences and host timestamps show these gaps.
+Within each camera stream, `sequence` counts publications to the shared cache.
+`color_frame_index` and `depth_frame_index` come from the two SDK frames. Reusing the latest
+depth for a new colour frame retains the original depth index. Older files may lack SDK indices.
 
 The next servo read identifies all ticks between frames. A FIFO transfers each frame and
 its intervening ticks to one writer. The writer appends telemetry and lossless depth to
@@ -65,6 +67,39 @@ writer error invalidates the current episode. A failed final save ends the recor
 See `journalctl --user -u piperx-infra-recorder`. An interrupted save may leave uncommitted
 files. Opening a dataset checks the episode counts and detects leftover staged PNGs.
 Export also checks for uncommitted Parquet files. Neither path repairs recordings automatically.
+
+## Verify a recording
+
+Run the [read-only checker](verify.py) on a closed station dataset, including a recording
+made with the mock arm. Offline simulations without sensor history use a different set of files.
+
+```bash
+python -m scripts.data_collection.verify datasets/original/Session01
+```
+
+The check reads the stored layout and timestamps, decodes every video and depth map, and
+matches each Parquet state and action to its servo tick. It checks episode spans, task labels,
+sensor and depth alignment, tick continuity and leftover files. A mismatch stops the check
+with a nonzero exit status. Decoding can take significant CPU and disk bandwidth. The recorder
+never runs this check during capture or save.
+
+The JSON report includes tick counts and `unavailable` counts for velocity, torque and
+grip force. A missing reading stays null. The recorder also exposes the following
+metrics in its `quality` response.
+
+| Field | Meaning |
+| --- | --- |
+| `fps` | Intervals divided by elapsed sample time, in Hz |
+| `peak_spread_ms` | Largest span between the earliest and latest RGB timestamps in one row |
+| `peak_depth_ms` | Peak offset per view, using device time for device pairing and host time for host pairing |
+| `streams` | Skipped, repeated and missing indices, plus resets by view and source |
+| `pending` | Live frames awaiting writer completion, excluding the open servo interval and encoder queues |
+| `write_mb_s` | Average Linux process write accounting since Start, in MB/s, including buffered writes |
+
+Read skips and repeats as observations. A gap can arise before publication or when the
+recorder selects a later frame. A repeated depth index can be normal with host pairing.
+These counts do not abort a recording. Decodability and internal consistency cannot prove
+pixel identity without a reference image.
 
 ## Dataset layout
 

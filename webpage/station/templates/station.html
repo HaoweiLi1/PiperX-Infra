@@ -108,6 +108,22 @@
                 <button id="next" disabled aria-label="Next frame">›</button>
                 <span id="time" class="mono"></span>
             </div>
+            <details id="timeline" hidden>
+                <summary>Servo timeline</summary>
+                <div class="trace-controls">
+                    <select id="axis" aria-label="Joint">
+                        {% for i in range(6) %}<option value="{{ i }}">J{{ i+1 }}</option>{% endfor %}
+                        <option value="6">Jaw</option>
+                    </select>
+                    <select id="signal" aria-label="Signal">
+                        <option>Position</option><option>Velocity</option><option>Torque</option>
+                    </select>
+                    <output id="tick-time" class="mono"></output>
+                </div>
+                <div id="legend" class="mono"></div>
+                <canvas id="trace" aria-label="Recorded servo signals over time"></canvas>
+                <input type="range" id="tick" min="0" aria-label="Servo tick" step="1">
+            </details>
             <section id="recorded-arm" hidden>
                 <div class="heading"><h2>Recorded feedback</h2><span id="saved-jaw" class="mono"></span></div>
                 {{ joint_table("saved-joints") }}
@@ -146,7 +162,8 @@
                 <h3 id="camera-id"></h3>
                 <dl>
                     <dt>Serial</dt><dd id="camera-serial"></dd>
-                    <dt>RGB frame</dt><dd id="frame-seq"></dd>
+                    <dt>Publication</dt><dd id="frame-seq"></dd>
+                    <dt>SDK RGB / depth</dt><dd id="sdk-indices"></dd>
                     <dt>Depth − RGB</dt><dd id="frame-skew"></dd>
                     <dt>Extrinsics</dt><dd id="extrinsic-frame"></dd>
                 </dl>
@@ -171,6 +188,22 @@
             <button id="recording-toggle" class="primary" aria-keyshortcuts="Alt+R" disabled>Record episode</button>
             <div class="hint keys">Web <kbd>Alt + R</kbd> · Leader <kbd>Enter</kbd> · Quest <kbd>Left grip</kbd></div>
             <p id="recording-status" class="hint" role="status"></p>
+            <div id="quality" hidden>
+                <dl>
+                    <dt>Capture rate</dt><dd id="capture-rate"></dd>
+                    <dt>Peak RGB spread</dt><dd id="rgb-spread"></dd>
+                    <dt>Peak depth offsets</dt><dd id="depth-offset"></dd>
+                    <dt>Writer backlog</dt><dd id="backlog"></dd>
+                    <dt>Process writes</dt><dd id="write-rate"></dd>
+                </dl>
+                <details>
+                    <summary>Frame counters</summary>
+                    <table>
+                        <thead><tr><th>Stream</th><th>Skip</th><th>Repeat</th><th>Reset</th><th>No ID</th></tr></thead>
+                        <tbody id="stream-counts"></tbody>
+                    </table>
+                </details>
+            </div>
         </section>
         <section data-pane="live diagnostics">
             <div class="heading"><h2>Telemetry</h2><span id="stream" class="mono"></span></div>

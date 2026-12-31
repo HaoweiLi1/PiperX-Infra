@@ -29,12 +29,14 @@ def test_sdk_preserves_depth_codes_and_scale_and_releases_both_frames():
             return pixels[args[0]].nbytes
         if name == "ob_delete_frame":
             return released.append(args[0])
-        return {"ob_pipeline_wait_for_frameset": 2, "ob_frameset_color_frame": 3, "ob_frameset_depth_frame": 4,
+        return {"ob_frame_index": 700 + args[0], "ob_pipeline_wait_for_frameset": 2,
+                "ob_frameset_color_frame": 3, "ob_frameset_depth_frame": 4,
                 "ob_depth_frame_get_value_scale": 0.1, "ob_frame_time_stamp_us": args[0] * 100,
                 "ob_frame_system_time_stamp_us": 1000 + args[0]}[name]
 
     camera._call = call
     sample = camera.read()
+    assert (sample["color_frame_index"], sample["depth_frame_index"]) == (703, 704)
     assert sorted(released) == [2, 3, 4]
     assert sample["scale_mm"] == 0.1 and (sample["color_stamp_us"], sample["depth_stamp_us"]) == (1003, 1004)
     assert (sample["color_device_stamp_us"], sample["depth_device_stamp_us"]) == (300, 400)
@@ -133,7 +135,10 @@ def test_recording_follows_each_camera_across_early_and_late_samples(tmp_path, m
 
 
 def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unchanged(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+
     from data_collection import recorder as module
+    from data_collection.verify import verify
     from src.camera.camera import _CameraParam
     from data_collection.recorder import Recorder
     from src.robot.model import load_calibration
@@ -170,6 +175,7 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
                                      color_controls=None, depth_pairing=cfg["depth_pairing"])
             stamp = round(time.monotonic() * 1e6)
             frame = dict(rgb=np.full((h, w, 3), tick, np.uint8), frame_index=tick,
+                         color_frame_index=100 + tick, depth_frame_index=200 + tick,
                          color_stamp_us=stamp, color_device_stamp_us=tick * 100)
             if view in settings["depth_views"]:
                 raw = np.full((h, w), 1000 + tick, np.uint16)
@@ -239,6 +245,8 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
             assert raw.dtype == np.uint16 and meta["scale_mm"] == 0.1 and meta["sequence"] == index + 2
             assert meta["color_stamp_us"] - meta["depth_stamp_us"] == 200
             assert meta["color_device_stamp_us"] - meta["depth_device_stamp_us"] == 5
+            assert meta["color_frame_index"] == sensors["cameras"][view]["color_frame_index"] == 102 + index
+            assert meta["depth_frame_index"] == sensors["cameras"][view]["depth_frame_index"] == 202 + index
             assert meta["depth_stamp_us"] == sensors["cameras"][view]["depth_stamp_us"]
             assert meta["pairing"] == ("host" if view == "wrist" else "device")
 
@@ -261,6 +269,52 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
     assert latest["arm"]["command"]["target_gripper_opening_m"] == 0.03
     assert latest["cameras"]["wrist"]["calibration"] is None and "depth_stamp_us" not in latest["cameras"]["wrist"]
     assert read_sensors(root, 0, 0)["cameras"]["wrist"]["calibration"] is not None
+
+    first, second = verify(root)
+    assert first["frames"] == first["ticks"] == recorder.frames
+    assert first["peak_depth_ms"] == pytest.approx(dict(fixed=0.005, wrist=0.2), abs=1e-6)
+    assert all(sum(counts.values()) == 0 for counts in first["streams"].values())
+    assert first["streams"] == recorder.status()["quality"]["streams"]
+    assert not second["peak_depth_ms"] and "wrist/depth" not in second["streams"]
+    assert rgb_only.status()["quality"]["pending"] == 0
+
+    for path in (sensor_path(root, 0), depth_path(root, 0), next((root / "videos").rglob("*.mp4"))):
+        hidden = path.rename(tmp_path / "hidden")
+        with pytest.raises(FileNotFoundError):
+            verify(root)
+        hidden.rename(path)
+
+    parquet = sorted((root / "data").rglob("*.parquet"))[0]
+    table = pq.read_table(parquet)
+    rows = table.to_pylist()
+    rows[1]["action"][0] += 0.01
+    pq.write_table(table.from_pylist(rows, schema=table.schema), parquet)
+    with pytest.raises(ValueError, match="episode 0, frame 1: action"):
+        verify(root)
+    pq.write_table(table, parquet)
+    extra = root / "depth/episode-000002.tmp"
+    extra.touch()
+    with pytest.raises(ValueError, match="Unreferenced"):
+        verify(root)
+
+
+def test_source_indices_distinguish_camera_and_publication_gaps_and_host_depth_reuse():
+    from data_collection.quality import CaptureQuality
+
+    quality = CaptureQuality()
+    for i, (stream, sequence, color, depth) in enumerate([("a", 0, 11, 3), ("a", 1, 13, 3), ("b", 0, 50, 51)]):
+        view = dict(stream_id=stream, sequence=sequence, color_frame_index=color, depth_frame_index=depth,
+                    color_monotonic_s=i, depth_monotonic_s=i - 0.01)
+        quality.add(dict(sample_monotonic_s=i, cameras=dict(wrist=view, fixed=dict(color_monotonic_s=i + 0.03))))
+    result = quality.summary()
+    assert result["fps"] == 1 and result["peak_spread_ms"] == pytest.approx(30)
+    assert result["streams"] == {
+        "fixed/worker": dict(skipped=0, repeated=0, resets=0, missing=3),
+        "fixed/rgb": dict(skipped=0, repeated=0, resets=0, missing=3),
+        "wrist/worker": dict(skipped=0, repeated=0, resets=1, missing=0),
+        "wrist/rgb": dict(skipped=1, repeated=0, resets=1, missing=0),
+        "wrist/depth": dict(skipped=0, repeated=1, resets=1, missing=0),
+    }
 
 
 def test_depth_predictor_preserves_every_code_and_reads_existing_planes(tmp_path):

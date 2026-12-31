@@ -61,8 +61,15 @@ whether recording and inference see the same pixels and joint measurements.
 Follow the [hardware guide](docs/Hardware.md) to map cameras, check CAN and start the station.
 With a control program running, open **Live**, choose `Session01` as the dataset and enter the task.
 Record and save an episode. Wait for the episode count to increase, then open **Replay**.
-Inspect the RGB views, depth and arm pose at the same frame. For teleoperation from a terminal,
-see the [collection command](scripts/data_collection/collect.py).
+Open **Servo timeline** to follow a joint between images. Select a tick to inspect its pose
+alongside the recorded RGB and depth.
+For terminal operation, see the [collection command](scripts/data_collection/collect.py).
+
+After the last save, [verify the recording](data_collection/README.md#verify-a-recording) before export.
+
+```bash
+python -m scripts.data_collection.verify datasets/original/Session01
+```
 
 For an existing recording, the following reads the first frame and counts all servo ticks in episode zero.
 
@@ -108,8 +115,8 @@ The page reads telemetry and sends no CAN commands.
 
 [![Replay of a simulated episode showing the recorded arm pose, camera metadata and joint feedback](docs/assets/replay.png)](webpage/README.md#station)
 
-*Replay, frame 74 of a simulated episode. Select a frame to compare the target, sent command
-and measured pose. Switch to RGB or depth to inspect the corresponding camera sample.*
+*Simulated recording. The vertical cursor marks one servo tick. The traces compare the policy
+target, sent command and measured joint angle. The sidebar identifies the paired camera frames.*
 
 ### Data and timing
 
