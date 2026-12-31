@@ -10,7 +10,7 @@
         const saving = state.state === "finalizing";
         $("recording-panel").dataset.state = state.state;
         $("recording-state").textContent = saving ? "Saving" : recording ? "Recording" : "Idle";
-        $("frames").textContent = state.frames + " frames";
+        $("frames").textContent = state.frames.toLocaleString("en-US");
         $("recording-config").textContent = state.fps + " Hz · " + Object.keys(state.views).length + " views";
         button.disabled = saving;
         button.textContent = saving ? "Saving…" : recording ? "Save episode" : "Record episode";

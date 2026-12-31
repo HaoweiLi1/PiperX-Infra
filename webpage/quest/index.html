@@ -13,10 +13,10 @@
   <body>
     <main class="page">
       <header>
-        <div>
-          <h1>PiperX-Infra · Quest</h1>
-          <p class="subtitle">Teleoperation and recording</p>
-        </div>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M0 21 8 3h5L5 21zm8 0 8-18h5l-8 18zm8 0 4-9h4l-4 9z"/>
+        </svg>
+        <h1>PiperX-Infra</h1><span class="context">Quest</span>
         <span id="connection" class="pill pill-off">Connecting…</span>
       </header>
 
@@ -53,9 +53,8 @@
 
       <section class="card">
         <h2>Recording</h2>
-        <p>The left grip marks a task boundary: the first press starts a task (and the recorder, when it is idle),
-          the second press ends it. The station page (port 5001 on the robot PC) starts and stops recordings and
-          lists the recorded cameras.</p>
+        <p>Press the left grip to start a task and again to end it. The recorder starts with the first task.
+          Open Station on port 5001 to monitor cameras and save the episode.</p>
       </section>
 
       <section class="card controls-card">

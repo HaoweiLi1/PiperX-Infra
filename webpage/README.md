@@ -20,8 +20,10 @@
 | 回合录制：填指令、开始、保存 | `recording.js` | `GET/POST /recording` | 转给录制服务（5007） |
 
 - 点画面右上角展开单路，再点一次回到三路总览。只切换布局，三路采集和录制继续进行。
-- 关节面板标明反馈来自真机（Real）还是模拟臂（Simulated）。位置条按 URDF 的关节范围显示实测角度。
-- 录制区显示任务、帧数和保存状态。手眼标定区显示已记录的姿态数和当前标定板画面。
+- 顶栏标明反馈来自真机（Real）还是模拟臂（Simulated）。关节刻度按 URDF 的关节范围显示实测角度。
+- 侧栏显示录制任务、帧数和保存状态。开始手眼标定后，主画面切换为标定板预览，侧栏显示已记录的姿态数。
+- `GET /recording` 读取状态。`POST /recording` 只接受 `{"action":"start","label":"Reach"}` 和
+  `{"action":"stop"}` 两种操作。缺少动作或动作名拼错时返回 400，当前回合不变。
 - 站点页由 `scripts/station.sh start page` 启动（`python -m webpage.station.app`），不依赖任何应用；相机、录制服务没起时
   对应的那一块显示原因，其余照常。
 - 页面没有自己的配置文件：端口在 `config/ports.yaml`，显示哪几路画面取 `config/recording.yaml` 的 `images`。画面每 0.25 秒要

@@ -12,13 +12,12 @@
         const status = figure.querySelector("[role=status]");
         const resolution = figure.querySelector(".resolution");
         const expand = figure.querySelector(".expand");
+        const title = expand.getAttribute("aria-label");
         expand.onclick = () => {
             const focus = !figure.classList.contains("focused");
-            for (const item of figures) {
-                const selected = focus && item === figure;
-                item.classList.toggle("focused", selected);
-                item.querySelector("button").setAttribute("aria-pressed", selected);
-            }
+            figure.classList.toggle("focused", focus);
+            expand.setAttribute("aria-pressed", focus);
+            expand.setAttribute("aria-label", focus ? "Show all cameras" : title);
         };
 
         let shownAt = null;

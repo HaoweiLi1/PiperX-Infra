@@ -70,8 +70,8 @@
             ? state.fixed
                 ? "The board is fastened to the gripper."
                 : "The board lies on the table and stays there."
-            : "Print config/calibration/charuco_board_A4.pdf. For a fixed camera, attach the board to the gripper. " +
-              "For the wrist camera, lay it on the table.";
+            : "Use charuco_board_A4.pdf. Attach it to the gripper for a fixed camera " +
+              "or lay it on the table for the wrist camera.";
         $("calibration-controls").hidden = !state.active;
         const count = (state.samples || []).length,
             total = state.active ? state.required.training + state.required.holdout : 0;

@@ -9,57 +9,63 @@
 <body>
 <header>
     <div class="brand">
-        <svg width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.4"
-             stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
-            <path d="M4 31h17m-14 0 2-6h7l2 6M10 20 6 11l5-4 6 11m-6-11 11-3 3 6-10 4M25 8l4 6"/>
-            <path d="m25 22-1-5 6-3 4 4M27 20l2 4 4-2"/>
-            <circle cx="13" cy="21" r="4"/><circle cx="9" cy="9" r="3"/>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M0 21 8 3h5L5 21zm8 0 8-18h5l-8 18zm8 0 4-9h4l-4 9z"/>
         </svg>
-        <h1>PiperX-Infra</h1><span class="divider"></span><span>Station</span>
+        <h1>PiperX-Infra</h1><span class="context">Station</span>
     </div>
     <div class="summary">
         <span id="arm-link" class="badge" role="status">Checking arm</span>
-        <span id="gripper-opening">Gripper —</span>
+        <span id="feedback">Waiting</span>
     </div>
 </header>
 <main>
-    <section id="live-cameras" aria-label="Recorded camera views">
-        <div class="heading">
-            <h2>Camera feeds</h2>
-            <span id="feed-count" class="mono"></span>
-        </div>
-        <div class="camera-grid">
-            {% for view, camera in views.items() %}
-            <figure data-camera="{{ camera }}">
-                <figcaption>
-                    <span class="index">0{{ loop.index }}</span><strong>{{ view|capitalize }}</strong>
-                    <span role="status" class="badge">Waiting</span>
-                    <button class="expand" aria-label="Focus {{ view }} camera" aria-pressed="false">
-                        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor"
-                             stroke-width="1.6" aria-hidden="true">
-                            <path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/>
-                        </svg>
-                    </button>
-                </figcaption>
-                <div class="picture">
-                    <div class="waiting">
-                        <svg width="34" height="34" viewBox="0 0 32 32" fill="none" stroke="currentColor"
-                             stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
-                            <rect x="3" y="9" width="18" height="14" rx="3"/>
-                            <path d="m21 14 8-4v12l-8-4zM6 5l20 22"/>
-                        </svg>
-                        <span>Waiting for frame</span>
+    <div class="monitor">
+        <section id="live-cameras" aria-label="Recorded camera views">
+            <div class="heading">
+                <h2>Camera views</h2>
+                <span id="feed-count" class="mono"></span>
+            </div>
+            <div class="camera-grid">
+                {% for view, camera in views.items() %}
+                <figure data-camera="{{ camera }}">
+                    <figcaption>
+                        <span class="index">0{{ loop.index }}</span> <strong>{{ view|capitalize }}</strong>
+                        <span role="status" class="badge">Waiting</span>
+                        <button class="expand" aria-label="Focus {{ view }} camera" aria-pressed="false">
+                            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+                                 stroke-width="1.6" aria-hidden="true">
+                                <path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/>
+                            </svg>
+                        </button>
+                    </figcaption>
+                    <div class="picture">
+                        <div class="waiting">
+                            <svg width="34" height="34" viewBox="0 0 32 32" fill="none" stroke="currentColor"
+                                 stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                                <rect x="3" y="9" width="18" height="14" rx="3"/>
+                                <path d="m21 14 8-4v12l-8-4zM6 5l20 22"/>
+                            </svg>
+                            <span>Waiting for frame</span>
+                        </div>
+                        <img alt="{{ view }} camera" hidden>
                     </div>
-                    <img alt="{{ view }} camera" hidden>
-                </div>
-                <div class="foot mono"><span>{{ camera }}</span><span class="resolution">—</span></div>
-            </figure>
-            {% endfor %}
-        </div>
-    </section>
-    <div class="console">
+                    <div class="foot mono"><span>{{ camera }}</span><span class="resolution">—</span></div>
+                </figure>
+                {% endfor %}
+            </div>
+        </section>
+        <section id="calibration-view" hidden>
+            <div class="heading"><h2 id="calibration-title">Board detection</h2></div>
+            <canvas id="calibration-canvas" width="640" height="480" aria-label="Detected board corners"></canvas>
+            <p id="calibration-frame-status" role="status"></p>
+        </section>
         <section id="telemetry">
-            <div class="heading"><h2>Joint positions</h2><span id="feedback" class="badge">Waiting</span></div>
+            <div class="heading">
+                <h2>Joint positions</h2>
+                <span id="arm-status" role="status"></span>
+                <span id="gripper-opening">Gripper —</span>
+            </div>
             <div id="joints">
                 {% for low, high in limits %}
                 <div class="joint" data-low="{{ low }}" data-high="{{ high }}">
@@ -67,11 +73,15 @@
                 </div>
                 {% endfor %}
             </div>
-            <div id="arm-status" class="hint" role="status"></div>
         </section>
+    </div>
+    <aside>
         <section id="recording-panel">
             <div class="heading"><h2>Recording</h2><span id="recording-state" class="badge">Checking</span></div>
-            <div class="metrics mono"><strong id="frames">—</strong><span id="recording-config"></span></div>
+            <div class="metrics mono">
+                <span><strong id="frames">—</strong> frames</span>
+                <span id="recording-config"></span>
+            </div>
             <label for="recording-label">Episode task</label>
             <input id="recording-label" type="text" maxlength="80" placeholder="Describe the task" autocomplete="off">
             <button id="recording-toggle" class="primary">Record episode</button>
@@ -96,12 +106,7 @@
                 </div>
             </div>
         </section>
-        <section id="calibration-view" hidden>
-            <div class="heading"><h2 id="calibration-title">Board detection</h2></div>
-            <canvas id="calibration-canvas" width="640" height="480" aria-label="Detected board corners"></canvas>
-            <p id="calibration-frame-status" role="status"></p>
-        </section>
-    </div>
+    </aside>
 </main>
 <script src="/static/station.js"></script>
 <script src="/static/calibration.js"></script>
