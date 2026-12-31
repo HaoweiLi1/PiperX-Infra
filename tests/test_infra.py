@@ -56,13 +56,13 @@ def _calibration_camera() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return matrix, np.array([0.02, -0.03, 0.0005, -0.0003, 0.0]), place
 
 
-def _calibration_samples(solver, camera, board, correction_rad) -> list[dict]:
+def _calibration_samples(solver, camera, board, correction_rad, count=16) -> list[dict]:
     """Return samples of poses in which the whole board faces the camera, with 0.2 pixel noise."""
     rng = np.random.default_rng(4)
     samples = []
-    while len(samples) < 16:
+    while len(samples) < count:
         joints = rng.uniform(solver.chain.lower, solver.chain.upper)
-        seen = np.linalg.inv(camera) @ solver.arm(joints, correction_rad) @ board
+        seen = np.linalg.inv(camera) @ solver.arm(joints + correction_rad) @ board
         points = solver.board.points @ seen[:3, :3].T + seen[:3, 3]
         middle = points.mean(0)
         if not 0.3 < middle[2] < 0.55 or seen[:3, 2] @ middle / np.linalg.norm(middle) < 0.75:
@@ -76,7 +76,7 @@ def _calibration_samples(solver, camera, board, correction_rad) -> list[dict]:
     return samples
 
 
-def test_hand_eye_finds_the_camera_and_names_a_wrong_joint_origin(tmp_path):
+def test_hand_eye_finds_the_camera_and_exposes_wrong_kinematics_on_holdout():
     from src.camera.board import Board
     from src.camera.calibration import HandEye
 
@@ -88,14 +88,13 @@ def test_hand_eye_finds_the_camera_and_names_a_wrong_joint_origin(tmp_path):
     result = solver.solve(_calibration_samples(solver, camera, board, np.zeros(6)))
     assert result["validation_passed"] and result["parent_frame"] == "base_link"
     assert np.linalg.norm(np.subtract(result["T_reference_camera"], camera)[:3, 3]) < 0.004
-    assert np.abs(result["joint_check"]["correction_deg"]).max() < 0.5
-    # With J4 10 degrees off no place of the camera explains the checking poses, and the check says which joint it is.
+    assert "joint_check" not in result
+    # With J4 10 degrees off no place of the camera explains the checking poses.
     wrong = np.array([0, 0, 0, np.deg2rad(10), 0, 0])
     samples = _calibration_samples(solver, camera, board, wrong)
     result = solver.solve(samples)
-    check = result["joint_check"]
     assert not result["validation_passed"] and result["heldout_max_error_m"] > 0.01
-    assert check["correction_deg"][3] == pytest.approx(10, abs=0.5) and check["heldout_max_error_m"] < 0.004
+    assert "joint_check" not in result
     # The same recorded samples pass once the joint origin is corrected.
     solver.chain.offsets_rad = solver.chain.offsets_rad + wrong
     assert solver.solve(samples)["validation_passed"]
@@ -160,7 +159,7 @@ def test_calibration_session_records_poses_and_writes_the_camera(tmp_path, monke
     board = np.eye(4)
     board[:3, :3] = Rotation.from_euler("x", -90, degrees=True).as_matrix()
     board[:3, 3] = [-0.04, 0.05, 0.10]
-    poses = iter(_calibration_samples(session.solver, camera, board, np.zeros(6)))
+    poses = iter(_calibration_samples(session.solver, camera, board, np.zeros(6), count=17))
 
     def settled(*_):
         """Return the next simulated picture as the capture would."""
@@ -182,13 +181,104 @@ def test_calibration_session_records_poses_and_writes_the_camera(tmp_path, monke
     load.cache_clear()
     saved = yaml.safe_load((tmp_path / "config/camera.yaml").read_text())["cameras"]["alternate_gemini335l"]
     assert saved["calibration"]["extrinsics"]["method"] == "hand-eye"
+    assert "device_info" not in saved["calibration"]
+    assert recorded.profile["device_info"]["serial_number"] == "s"
     place = np.array(saved["calibration"]["extrinsics"]["T_reference_camera"])
     assert np.linalg.norm(place[:3, 3] - camera[:3, 3]) < 0.004
     assert session.state()["applied"] and not session.state()["active"]
+    session.command(dict(action="verify", camera="alternate_gemini335l"))
+    assert session.state()["verification"]["point_max_m"] < 0.004
+    assert len(session.samples) == 16
     row = dict(fresh=True, simulation=False, joint_positions_rad=[0.0] * 6, received_monotonic_s=1.0)
     assert calibration.RobotReader(lambda: row).read()["joints"] == [0.0] * 6
     with pytest.raises(ValueError, match="simulated arm"):
         calibration.RobotReader(lambda: dict(row, simulation=True)).read()
+
+
+def test_touch_calibration_keeps_probe_checks_and_new_images_out_of_fit(tmp_path, monkeypatch):
+    import shutil
+
+    from src.camera import calibration
+    from src.camera.board import Board
+    from src.robot.ik import Chain
+    from src.utils.paths import REPO_ROOT
+
+    (tmp_path / "config").mkdir()
+    config = tmp_path / "config/camera.yaml"
+    shutil.copy(REPO_ROOT / "config/camera.yaml", config)
+    now = ServoClock()
+    monkeypatch.setattr(calibration, "time", S(monotonic=now, time=now, sleep=now.sleep))
+    k, distortion, _ = _calibration_camera()
+    board = Board(load("camera")["board"])
+    seen = calibration.homogeneous(Rotation.from_euler("xy", [18, -28], degrees=True).as_matrix(), [-0.04, -0.03, 0.4])
+    xyz = board.points @ seen[:3, :3].T + seen[:3, 3]
+    pixels = cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), k, distortion)[0].reshape(-1, 2)
+    observation = dict(corners=pixels, ids=np.arange(len(pixels)), reason=None)
+    monkeypatch.setattr(calibration, "observe_board", lambda *_: observation)
+
+    def camera(name):
+        def read():
+            return np.zeros((8, 8, 3), np.uint8), dict(
+                camera_id=name, sequence=int(now() * 30), sdk_timestamp_us=now() * 1e6, received_monotonic_s=now(),
+                calibration=dict(rgb=dict(fx=610, fy=610, cx=640, cy=400), rgb_distortion=distortion.tolist()),
+            )
+        return read
+
+    chain = Chain.station()
+    seed = np.deg2rad(load("policy")["ready_joints_deg"])
+    tcp = chain.fk(seed)
+    origin = tcp[:3, 3] + tcp[:3, 2] * 0.045 - board.points.mean(0)
+    base_camera = calibration.homogeneous(np.eye(3), origin) @ np.linalg.inv(seen)
+    reader = S(read=lambda: dict(joints=joints, stamp=now(), gripper_opening_m=0.01))
+    session = calibration.CalibrationSession(camera, tmp_path, reader)
+    args = dict(action="start", camera="fixed_gemini335l", method="touch-board", tip_offset_mm=45)
+    with pytest.raises(ValueError, match="fixed camera"):
+        session.command(dict(args, camera="dabai"))
+    session.command(args)
+    assert session.preview()[1] is observation
+    for corner in [0, 2, 5, 3, 1, 4]:
+        assert session.state()["next_corner_id"] == corner
+        target = tcp.copy()
+        target[:3, 3] += board.points[corner] - board.points.mean(0)
+        if corner in (1, 4):
+            turn = Rotation.from_euler("x", 15 if corner == 1 else -15, degrees=True)
+            target[:3, :3] = tcp[:3, :3] @ turn.as_matrix()
+            target[:3, 3] += (tcp[:3, 2] - target[:3, 2]) * 0.045
+        joints = chain.solve(target, seed, rotation_weight=0.1, max_evaluations=100).x
+        session.command(dict(action="capture"))
+    session.command(dict(action="solve"))
+    np.testing.assert_allclose(session.result["T_reference_camera"], base_camera, atol=5e-5)
+    assert session.result["heldout_max_error_m"] < 1e-5
+    assert session.result["pose_margin_px"] > 0
+    wrong = session.solver.solve_touch(session.samples, dict(session.touch, tip_offset_mm=15))
+    assert wrong["heldout_max_error_m"] > 0.005 and not wrong["validation_passed"]
+    assert wrong["repeat_error_m"] < 1e-5
+    recorded = calibration.CalibrationSession.recorded(session.output)
+    recorded.solve()
+    np.testing.assert_allclose(recorded.result["T_reference_camera"], base_camera, atol=5e-5)
+    session.command(dict(action="undo"))
+    assert session.state()["next_corner_id"] == 4 and session.result is None
+    joints = seed  # The last check point is now 11 mm off. It must have no influence on the fitted camera.
+    session.command(dict(action="capture"))
+    session.command(dict(action="solve"))
+    assert session.result["heldout_max_error_m"] == pytest.approx(0.011, abs=1e-5)
+    assert not session.result["validation_passed"]
+    np.testing.assert_allclose(session.result["T_reference_camera"], base_camera, atol=5e-5)
+    session.command(dict(action="apply"))
+    saved = config.read_bytes()
+    verify = dict(action="verify", camera=args["camera"])
+    session.command(verify)
+    assert session.state()["verification"]["validation_passed"]
+    observation = dict(observation, corners=pixels + [30, 0])
+    session.command(verify)
+    assert not session.state()["verification"]["validation_passed"]
+    assert config.read_bytes() == saved
+    # Another process can update the applied camera block while the page stays open.
+    assert session.state()["calibration_methods"] == {args["camera"]: "touch-board"}
+    shutil.copy(REPO_ROOT / "config/camera.yaml", config)
+    assert session.state()["calibration_methods"] == {}
+    with pytest.raises(ValueError, match="Apply a calibration"):
+        session.command(verify)
 
 
 def test_can_link_reports_a_missing_a_down_and_an_up_interface(tmp_path):

@@ -10,7 +10,7 @@
 | `robot/` | 机械臂：`arm.py` 接口约定（`Policy`、`Action`、`Arm`）和模拟机械臂；`motion.py` 打开机械臂（`open_arm`）并执行规划好的运动；`planner.py` 规划步骤运动；`control.py` 控制进程和让 policy 控制机械臂的 `follow`；`servo.py` 限速、保持和记录；`model.py` 由官方 URDF 生成 MuJoCo 模型，提供碰撞检查和渲染所用的工位几何；`ik.py` 正逆解；`agx_arm.py` 经 SDK 接 CAN；`telemetry.py` 给录制的每拍记录；`dual_feedback.py` 被动读两条臂的反馈；`can_link.py` CAN 接口状态和独占；`arm_check.py` 上真机用的测量 |
 | `teleop/` | 主臂和 quest3，各是一个 `Policy`：`leader.py` 主臂跟随（对齐补偿、平滑、限位处停）；`quest.py`、`mapping.py`、`grasp_assist.py` 是 quest3 的 D-R2 控制器，`vr_server.py` 头显页面服务 |
 | `policy/` | 模型接到机械臂的那一层：`model.py` 的 `PolicyClient` 连接策略服务，`ModelPolicy` 把服务的应答变成 `Action`，并定义服务协议 `piperx-infra-policy` |
-| `camera/` | `camera_worker.py` 每台相机的唯一采集进程；`camera.py` 彩色画面采集（`ColorCamera`）和共享帧缓存；`cameras.py` 从相机缓存或 MuJoCo 生成多视角观测；`calibration.py` 手眼标定，`board.py` 标定板的识别和打印 |
+| `camera/` | `camera_worker.py` 每台相机的唯一采集进程；`camera.py` 彩色和可选深度采集（`ColorCamera`）和共享帧缓存；`cameras.py` 从相机缓存或 MuJoCo 生成多视角观测；`calibration.py` 手眼和触点标定，`board.py` 标定板的识别和打印 |
 | `utils/` | `config.py` 读配置；`paths.py` 管理路径、输出命名和 JSON 原子写入；`dataset.py` 数据集和策略观测共用的视角和字段 |
 
 站点页在 `webpage/station/`（[说明](../webpage/README.md)）。
@@ -72,7 +72,7 @@ CAN 接收列表（`/proc/net/can/rcvlist_*`），只要有别的程序挂在这
   的表现；`step` 让一个关节慢速走出去再回来，报告滞后（指令对齐实测的最佳时移）、最大跟踪偏差和停稳时间。
   报告和每拍记录写到 `logs/arm_check/<MMDD_HHMM>/`。真机要加 `--confirm-clear`。
 - `robot/ik.py`：标定后的 TCP 模型（URDF 加 `pose_calibration` 的关节原点修正和 `tcp_offset`）的正解、
-  6×6 雅可比和带限位的逆解；`Chain.station()` 复用 MuJoCo 的 TCP 位姿和雅可比计算。各线程独立保存关节状态，标定拟合时在输入角上应用零位修正。
+  6×6 雅可比和带限位的逆解；`Chain.station()` 复用 MuJoCo 的 TCP 位姿和雅可比计算。各线程独立保存关节状态。相机标定始终使用工位配置中的编码器映射。
 - `robot/telemetry.py`：原子更新最近一秒的记录。录制、页面和标定用 `read_state()` 取最新反馈与同拍指令。
   要逐拍分析时用 `read_servo_rows(path, max_age_s, last)`，用上一条的 `(stream_id, sequence)` 读取窗口中的后续记录。
 - `robot/model.py`：在标定后的 MuJoCo 机械臂和夹爪模型上检查一个位姿是否撞到测绘的桌面或机械臂自身。
@@ -131,7 +131,8 @@ READY 和实时指令都用它。
 **相机。**
 
 - 三台相机（两台 Gemini 335L 和腕部 DaBai，都是 Orbbec）接在同一台电脑上：`camera.yaml` `cameras` 里一项，对应一个采集进程（`camera_worker.py`）。
-  它只打开本机 `config/camera_serials.yaml` 中对应序列号的设备的彩色流（不采深度），持有独占锁 `logs/runtime/camera_<id>.lock`，把画面写进共享内存缓存
+  它按本机 `config/camera_serials.yaml` 的序列号打开设备，默认采集彩色流。选用[深度](../data_collection/README.md#可选深度)时，
+  对应相机同时采集已对齐的 uint16 深度。每个进程持有独占锁 `logs/runtime/camera_<id>.lock`，把画面写进共享内存缓存
   （`cameras.<id>.cache`）。录制、页面等任意多个进程同时读缓存，从不打开设备。
 - 设备断开或不出帧时，缓存里写明原因，进程重新打开设备；连续 `capture.max_failed_opens` 次打开都没有一帧就退出，
   由 systemd 再启动。各相机互不影响。
@@ -143,17 +144,22 @@ READY 和实时指令都用它。
   每帧带主机时间戳和设备时间戳，内参是设备出厂的彩色内参。
 - 页面画面：`webpage.station.app.install_camera_routes` 提供 `GET /camera/<camera>/frame`，相机名就是 `camera.yaml` 里的键，
   返回 JPEG 和帧龄秒数。
-- 标定只有一种：手眼标定（`calibration.py`），三台相机都用它，在站点页操作，程序不动机械臂。
-  - 标定板是一张小 ChArUco 板（`camera.yaml` `board`，4×3 格，88×66 mm）。打印 `config/calibration/charuco_board_A4.pdf`，
-    按 100% 比例，量一下页上的 100 mm 线，剪下来贴在硬板上。改了 `board` 后用 `python -m src.camera.board` 重新生成。
-  - 固定相机：板牢固地装在夹爪上，不能滑动，离相机 0.3 到 0.55 m。腕部相机：板平放在桌上不动。
-  - 人把机械臂拖到不同姿态，每个姿态松手后记录一次：前 12 个用来解，后 4 个只用来检验。每次记录是一张静止画面和同一时刻的
-    编码器角。检验姿态上板角点的最大误差不超过 5 mm 算通过，由操作员决定是否应用；应用只改 `config/camera.yaml` 里该相机的
-    `calibration` 块，各程序启动时读取它。
-  - `joint_check` 只作诊断。J1 和相机朝向、J6 和标定板朝向的误差无法分离。发现关节零位不一致时不要应用相机结果。
-    工位保留当前编码器到模型的映射，不再进行零位修正，也不改示教姿态。
+- 站点页的手眼和触点标定共用 `calibration.py` 和一张 ChArUco 板。页面只读取图像和关节反馈，操作者手动定位机械臂。
+  - 按 100% 比例打印 `config/calibration/charuco_board_A4.pdf`，量准 100 mm 线，沿边剪下，贴在硬板上。板面为 4×3 格，
+    88×66 mm。改动 `camera.yaml` 的 `board` 后用 `python -m src.camera.board` 重新生成。
+  - 手眼标定支持三台相机。固定相机看夹爪上牢固安装的板，距离为 0.3 到 0.55 m。腕部相机看桌上固定的板。
+    手动转动夹爪，至少绕两个轴，在 16 个不同姿态下分别静止后拍照。前 12 个姿态拟合相机和板的位置，后 4 个只检验。
+  - 触点标定支持两台固定相机。把板固定在桌上，先让六个内角点全部可见。填探针尖相对配置 TCP 沿 link6 +Z 的实测偏移量，
+    单位 mm，尖端正好在 TCP 时填 0。开始后画面定格，按提示依次用探针轻触 0、2、5、3、1、4 号角点，每次停稳后采样。
+    前四个点配准板和基座。后两个点换腕部角度检验探针位置；全程同一角度会让探针长度误差表现为整块板的平移，无法被发现。
+    保持探针和夹爪的相对位置不变。移开探针后再求解。平面位姿两个候选的重投影误差差值越接近零，越难从图像分辨朝向。
+    程序用开始时的图像确定相机位姿，用结束时的图像检查板和相机是否相对移动。
+  - 最大检查误差与现有 5 mm 参考值一起显示。是否应用由操作者决定。应用只改 `config/camera.yaml` 中该相机的
+    `calibration`，不写设备序列号。保留工位原有编码器映射，标定不估计关节零位，也不改示教位姿。
+  - 应用后可选择 Verify applied calibration 或 Check board position，用新图像检查已存参数，不重新拟合或写文件。手眼标定用新姿态，板的安装保持不变。
+    触点标定时板须留在桌上原位。图像误差是角点重投影偏差按焦距和板深度换算的横向距离，无法单独证明绝对三维精度。
   - 变换记作 `T_parent_child`（子坐标到父坐标），单位米，固定相机的父坐标系是 `base_link`，腕部相机是 `link6`。
-    会话目录在 `logs/calibration/<相机>/<会话>/`，应用的标定参数保存在 `config/camera.yaml`。
+    用 `python -m src.camera.calibration logs/calibration/<相机>/<会话>` 重新求解已记录的会话，加 `--apply` 写入参数。
 - 三台同时采彩色加深度时至少需要 128 MB 的 USBFS 缓冲；只采彩色需要多少没有测过。工位电脑在开机参数里设 `usbcore.usbfs_memory_mb=256`（本机是默认的 16 MB，没有接相机）。
 
 

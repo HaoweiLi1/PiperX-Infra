@@ -4,7 +4,7 @@
 # every other program reads the caches. Optional RGB-D pairs use device timestamps on Gemini cameras and host
 # timestamps on DaBai. Intrinsics come from the devices' factory colour parameters.
 # Edit the stream settings by hand. `calibration` is the only program-written setting: the station page writes it
-# when the operator applies a hand-eye calibration; null means not calibrated.
+# when the operator applies a hand-eye or touch calibration; null means not calibrated.
 cameras:
   fixed_gemini335l:
     camera_id: fixed_gemini335l
@@ -65,11 +65,15 @@ capture:
   max_failed_opens: 3
   # Pause before a worker reopens its camera. Seconds.
   reopen_delay_s: 1.0
-# Hand-eye calibration sessions of the station page (src/camera/calibration.py).
+# Camera calibration sessions of the station page (src/camera/calibration.py).
 calibration_session:
   # Arm poses used for the fit, and poses recorded after them that only check it.
   training_poses: 12
   holdout_poses: 4
+  # Inner corner IDs on the printed ChArUco board, in touch order. The four outermost points fit its
+  # pose in the base frame. The two remaining ones independently test the fitted transform.
+  touch_fit: [0, 2, 5, 3]
+  touch_holdout: [1, 4]
   # Smallest second singular value of the fitted poses' rotation vectors, radians: the arm must turn about at least two
   # axes.
   min_rotation_rad: 0.5

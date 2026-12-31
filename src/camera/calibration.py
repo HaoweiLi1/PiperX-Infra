@@ -1,12 +1,9 @@
-"""Hand-eye calibration of the station's cameras with one small ChArUco board (src.camera.board).
+"""Hand-eye and fixed-camera touch calibration with one ChArUco board (src.camera.board).
 
-A fixed camera watches the board fastened to the gripper; the wrist camera watches the board lying on the table. The
-operator brings the arm to varied poses by hand; each sample is one settled picture with the encoder joints of its
-moment. `solve` finds where the camera is (on `base_link`, or on `link6` for the wrist camera) and where the board is
-from all corner pixels together, then measures the error on poses that were not fitted. The same samples also tell
-whether the joint origins of config/robot.yaml `pose_calibration` are right: `joint_check` is their correction for J2 to
-J5 that would fit best. It is only reported: the joints are corrected first, then `python -m src.camera.calibration
-SESSION --apply` solves the recorded samples again.
+Hand-eye fits the camera and board poses to paired corner pixels and raw encoder joints. Touch calibration
+surveys a stationary board with the measured probe tip. Both reserve independent checks and allow the operator
+to verify the applied transforms with a fresh image. Re-solve recorded samples with
+`python -m src.camera.calibration SESSION`.
 
 Transforms use T_parent_child (child coordinates -> parent), metres, physical unrotated color optical axes. Nothing here
 commands the robot.
@@ -19,19 +16,15 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
-from functools import lru_cache
 from pathlib import Path
 from typing import Callable, cast
 
 import cv2
 import numpy as np
 import yaml
-from scipy.optimize import least_squares
-from scipy.spatial.transform import Rotation
 
 from src.camera.board import Board, observe_board
 from src.camera.camera import rotate_180
-from src.robot.ik import Chain
 from src.utils.config import load
 from src.utils.paths import LOGS_DIR, REPO_ROOT, atomic_write_json, record_path
 
@@ -45,15 +38,7 @@ FIXED_CAMERA_ID = "fixed_gemini335l"
 MAX_IMAGE_AGE_S = 0.25
 MAX_IMAGE_FEEDBACK_SKEW_S = 0.10
 MAX_CORNER_MOTION_PX = 3.0
-# Joints whose origins the samples can check. An error of J1 looks like a turned camera, one of J6 like a turned board.
-CHECKED_JOINTS = (1, 2, 3, 4)
-# Largest joint correction the check looks for.
-MAX_CORRECTION_RAD = np.deg2rad(20)
-# J4 corrections from which the fits start. With an origin 10 degrees off (found 2026-12-03) a fit from zero can end in a
-# mirrored solution, so the later groups are tried when no solution of the earlier ones explains the pictures.
-WRIST_STARTS_DEG = ((0, -10, 10), (-15, -5, 5, 15))
-# A solution with a larger corner error than this, RMS pixels, is a wrong one; real joint errors stay below it.
-MAX_WRONG_RMS_PX = 5.0
+TOUCH_IDS = SESSION["touch_fit"] + SESSION["touch_holdout"]
 
 
 def homogeneous(rotation, translation) -> np.ndarray:
@@ -74,12 +59,12 @@ class CalibrationDumper(yaml.SafeDumper):
 
 def _matrix(vector) -> np.ndarray:
     """Return the rigid transform of a rotation vector and a translation."""
-    return homogeneous(Rotation.from_rotvec(vector[:3]).as_matrix(), vector[3:6])
+    return homogeneous(cv2.Rodrigues(vector[:3])[0], vector[3:6])
 
 
 def _vector(transform) -> np.ndarray:
     """Return the rotation vector and the translation of a rigid transform."""
-    return np.r_[Rotation.from_matrix(transform[:3, :3]).as_rotvec(), transform[:3, 3]]
+    return np.r_[cv2.Rodrigues(transform[:3, :3])[0].ravel(), transform[:3, 3]]
 
 
 def _rotation(matrix) -> np.ndarray:
@@ -93,13 +78,23 @@ class HandEye:
 
     def __init__(self, fixed: bool, k, distortion, board: Board):
         """`fixed`: the camera stands still and the board moves with link6; otherwise the other way round."""
-        self.fixed, self.k, self.distortion, self.board = fixed, np.asarray(k, float), np.asarray(distortion, float), board
+        from src.robot.ik import Chain
+
+        self.fixed, self.board = fixed, board
+        self.k, self.distortion = np.asarray(k, float), np.asarray(distortion, float)
         self.chain = Chain.station()
         self.link6_tcp_inverse = np.linalg.inv(self.chain.tool)
 
-    def arm(self, joints_rad, correction_rad) -> np.ndarray:
+    @classmethod
+    def from_profile(cls, profile):
+        """Build the camera model in the sensor's unrotated optical frame."""
+        intr = profile["intrinsics"]
+        k = [[intr["fx"], 0.0, intr["cx"]], [0.0, intr["fy"], intr["cy"]], [0.0, 0.0, 1.0]]
+        return cls(profile["mount"] == "fixed", k, profile["distortion"], Board(profile["board"]))
+
+    def arm(self, joints_rad) -> np.ndarray:
         """Return the arm's transform between the camera's parent and the board's parent at encoder joints."""
-        base_link6 = self.chain.fk(np.asarray(joints_rad, float) + correction_rad) @ self.link6_tcp_inverse
+        base_link6 = self.chain.fk(np.asarray(joints_rad, float)) @ self.link6_tcp_inverse
         return base_link6 if self.fixed else np.linalg.inv(base_link6)
 
     def observations(self, samples):
@@ -113,16 +108,13 @@ class HandEye:
         pixels = cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), self.k, self.distortion)[0]
         return pixels.reshape(-1, 2) - corners, xyz[:, 2]
 
-    def board_poses(self, samples):
-        """Planar pose candidates depend only on image observations, across all joint corrections."""
-        seen = []
-        for sample in samples:
-            _, rotations, translations, _ = cv2.solvePnPGeneric(
-                self.board.points[sample["ids"]], np.asarray(sample["corners"], float), self.k, self.distortion,
-                flags=cv2.SOLVEPNP_IPPE)
-            seen.append([homogeneous(cv2.Rodrigues(rotation)[0], translation.ravel())
-                         for rotation, translation in zip(rotations, translations)])
-        return seen
+    def board_poses(self, sample):
+        """Return both planar pose candidates and their reprojection errors in pixels."""
+        _, rotations, translations, errors = cv2.solvePnPGeneric(
+            self.board.points[sample["ids"]], np.asarray(sample["corners"], float), self.k, self.distortion,
+            flags=cv2.SOLVEPNP_IPPE)
+        poses = [homogeneous(cv2.Rodrigues(r)[0], t.ravel()) for r, t in zip(rotations, translations)]
+        return poses, errors.ravel()
 
     @staticmethod
     def start(arm_poses, seen):
@@ -150,107 +142,92 @@ class HandEye:
                 chosen = updated
         return estimates
 
-    def fit(self, samples, seen, starts, *, joints: bool):
-        """Return the camera, the board, the joint corrections and their standard errors (radians).
-
-        With joints False the corrections stay zero.
-        """
-        def unpack(x):
-            """Return the transforms and the six corrections of a parameter vector."""
-            correction = np.zeros(6)
-            if joints:
-                correction[list(CHECKED_JOINTS)] = x[12:]
-            return _matrix(x[:6]), _matrix(x[6:12]), correction
+    def fit(self, samples, arms):
+        """Fit camera and board poses while keeping the station kinematics fixed."""
+        from scipy.optimize import least_squares
 
         points, corners = self.observations(samples)
-
-        # Finite differences of camera and board pose share the same joint correction.
-        @lru_cache(maxsize=1)
-        def corrected_arms(correction):
-            return np.array([self.arm(s["joint_positions_rad"], correction) for s in samples])
 
         def residuals(x):
-            camera, board, correction = unpack(x)
-            poses = corrected_arms(tuple(correction))
-            return self.reprojection(poses, points, corners, camera, board)[0].ravel()
+            return self.reprojection(arms, points, corners, _matrix(x[:6]), _matrix(x[6:]))[0].ravel()
 
-        limit = np.full(12 + (len(CHECKED_JOINTS) if joints else 0), np.inf)
-        limit[12:] = MAX_CORRECTION_RAD
-        solution = None
-        for group in WRIST_STARTS_DEG if joints else ((0,),):
-            for wrist_deg in group:
-                correction = np.zeros(6)
-                correction[3] = np.deg2rad(wrist_deg)
-                seeds = self.start(corrected_arms(tuple(correction)), seen) if wrist_deg else starts
-                for camera, board in seeds:
-                    x = np.r_[_vector(camera), _vector(board), correction[list(CHECKED_JOINTS)] if joints else []]
-                    fit = least_squares(residuals, x, x_scale="jac", bounds=(-limit, limit), max_nfev=100)
-                    if solution is None or fit.cost < solution.cost:
-                        solution = fit
-            if solution is not None:
-                rms_px = np.sqrt(2 * np.mean(solution.fun ** 2))
-                if rms_px < MAX_WRONG_RMS_PX:
-                    break
-        if solution is None:
+        starts = self.start(arms, [self.board_poses(sample)[0] for sample in samples])
+        if not starts:
             raise ValueError("The poses do not determine the camera; record more varied ones")
-        if joints and rms_px > MAX_WRONG_RMS_PX:
-            raise ValueError("The pictures and the joints do not fit together: did the board or the camera move?")
-        camera, board, correction = unpack(solution.x)
-        errors = np.zeros(6)
-        if joints:
-            variance = 2 * solution.cost / (len(solution.fun) - len(solution.x))
-            errors[list(CHECKED_JOINTS)] = np.sqrt(np.diag(np.linalg.inv(solution.jac.T @ solution.jac))[12:] * variance)
-        return camera, board, correction, errors
+        seeds = (np.r_[_vector(camera), _vector(board)] for camera, board in starts)
+        fits = (least_squares(residuals, x, x_scale="jac", max_nfev=100) for x in seeds)
+        solution = min(fits, key=lambda fit: fit.cost)
+        return _matrix(solution.x[:6]), _matrix(solution.x[6:])
 
-    def point_errors(self, samples, camera, board, correction_rad) -> list[float]:
+    def point_errors(self, samples, arms, camera, board) -> list[float]:
         """Return each sample's largest corner error across the line of sight, metres at the board."""
         points, corners = self.observations(samples)
-        arms = np.array([self.arm(s["joint_positions_rad"], correction_rad) for s in samples])
         pixels, depth = self.reprojection(arms, points, corners, camera, board)
-        errors = np.linalg.norm(pixels, axis=1) * depth / self.k[0, 0]
+        errors = np.linalg.norm(pixels / self.k.diagonal()[:2] * depth[:, None], axis=1)
         offsets = np.cumsum([len(p) for p in points[:-1]])
         return [float(view.max()) for view in np.split(errors, offsets)]
 
     def solve(self, samples) -> dict:
-        """Return the camera's place, the errors of every pose and the check of the joint origins."""
+        """Return the hand-eye transforms and the errors of every pose."""
+        from scipy.spatial.transform import Rotation
+
         train = [sample for sample in samples if sample["split"] == "calibration"]
         holdout = [sample for sample in samples if sample["split"] == "holdout"]
         if len(train) < SESSION["training_poses"] or len(holdout) < SESSION["holdout_poses"]:
             raise ValueError(f"Record {SESSION['training_poses']} poses to fit and {SESSION['holdout_poses']} to check")
-        arms = np.array([self.arm(s["joint_positions_rad"], np.zeros(6)) for s in train])
+        all_arms = np.array([self.arm(s["joint_positions_rad"]) for s in samples])
+        arms = all_arms[[s["split"] == "calibration" for s in samples]]
         turns = Rotation.from_matrix(arms[0, :3, :3].T @ arms[1:, :3, :3]).as_rotvec()
         excitation = np.linalg.svd(turns, compute_uv=False)
         if excitation[1] < SESSION["min_rotation_rad"]:
             raise ValueError("The poses are too alike: turn the gripper about at least two different axes")
-        seen = self.board_poses(train)
-        starts = self.start(arms, seen)
-        camera, board, zero, _ = self.fit(train, seen, starts, joints=False)
-        errors = self.point_errors(samples, camera, board, zero)
-        checked = [error for sample, error in zip(samples, errors) if sample["split"] == "holdout"]
-        corrected_camera, corrected_board, correction, uncertainty = self.fit(train, seen, starts, joints=True)
-        return dict(
-            method="hand-eye",
-            parent_frame="base_link" if self.fixed else "link6",
-            child_frame="camera_color_optical",
-            T_reference_camera=camera.tolist(),
-            board_pose=dict(parent_frame="link6" if self.fixed else "base_link", T_parent_board=board.tolist()),
-            rotation_excitation=excitation.tolist(),
-            calibration_samples=len(train),
-            heldout_samples=len(holdout),
-            residuals=[dict(sample_id=sample["sample_id"], split=sample["split"], point_max_m=error)
-                       for sample, error in zip(samples, errors)],
-            heldout_max_error_m=max(checked),
-            # Whether the checking poses are within the reference; the operator decides whether to apply.
-            validation_passed=max(checked) <= SESSION["reference_point_error_m"],
-            reference_point_error_m=SESSION["reference_point_error_m"],
-            validation_scope="hand_eye_heldout_poses",
-            joint_calibration=load("robot")["pose_calibration"]["name"],
-            joint_check=dict(
-                correction_deg=np.rad2deg(correction).tolist(),
-                standard_error_deg=np.rad2deg(uncertainty).tolist(),
-                heldout_max_error_m=max(self.point_errors(holdout, corrected_camera, corrected_board, correction)),
-            ),
-        )
+        camera, board = self.fit(train, arms)
+        errors = self.point_errors(samples, all_arms, camera, board)
+        return solution_report("hand-eye", samples, camera, board, errors,
+                               self.fixed, rotation_excitation=excitation.tolist())
+
+    def solve_touch(self, samples, touch) -> dict:
+        """Fit the stationary board to the measured probe positions, then locate the camera from its first view."""
+        tip = self.chain.tool[:, 3].copy()
+        tip[2] += touch["tip_offset_mm"] / 1000
+        measured = np.array([(self.arm(s["joint_positions_rad"]) @ tip)[:3] for s in samples])
+        points = self.board.points[[s["corner_id"] for s in samples]]
+        fit = [s["split"] == "calibration" for s in samples]
+        a, b = points[fit], measured[fit]
+        rotation = _rotation((b - b.mean(0)).T @ (a - a.mean(0)))
+        board = homogeneous(rotation, b.mean(0) - rotation @ a.mean(0))
+        errors = np.linalg.norm(points @ rotation.T + board[:3, 3] - measured, axis=1)
+        poses, errors_px = self.board_poses(touch["reference"])
+        camera = board @ np.linalg.inv(poses[0])
+        repeat, = self.point_errors([touch["check"]], np.eye(4)[None], camera, board)
+        return solution_report("touch-board", samples, camera, board, errors, True,
+                               repeat_error_m=repeat, tip_offset_mm=touch["tip_offset_mm"],
+                               pose_margin_px=float(errors_px[1] - errors_px[0]))
+
+
+def solution_report(method, samples, camera, board, errors, fixed, **details):
+    """Compare the largest held-out error to the station reference. The operator decides whether to apply."""
+    residuals = [dict(sample_id=s["sample_id"], split=s["split"], point_max_m=float(error))
+                 for s, error in zip(samples, errors)]
+    checked = [r["point_max_m"] for r in residuals if r["split"] == "holdout"]
+    touch = method == "touch-board"
+    largest = max(*checked, details["repeat_error_m"]) if touch else max(checked)
+    return dict(
+        method=method,
+        parent_frame="base_link" if fixed else "link6",
+        child_frame="camera_color_optical",
+        T_reference_camera=camera.tolist(),
+        board_pose=dict(parent_frame="link6" if fixed and not touch else "base_link", T_parent_board=board.tolist()),
+        calibration_samples=len(samples) - len(checked),
+        heldout_samples=len(checked),
+        residuals=residuals,
+        heldout_max_error_m=largest,
+        validation_passed=largest <= SESSION["reference_point_error_m"],
+        reference_point_error_m=SESSION["reference_point_error_m"],
+        validation_scope="probe_holdout_and_board_repeatability" if touch else "hand_eye_heldout_poses",
+        joint_calibration=load("robot")["pose_calibration"]["name"],
+        **details,
+    )
 
 
 class FeedbackStability:
@@ -313,6 +290,18 @@ def corner_motion(previous, current) -> float:
     return float(np.linalg.norm(previous["corners"][left] - current["corners"][right], axis=1).max())
 
 
+def capture_contact(reader):
+    """Sample the settled probe even while it obscures the board."""
+    feedback = FeedbackStability()
+    deadline = time.monotonic() + SESSION["sample_wait_s"]
+    while time.monotonic() < deadline:
+        robot = reader.read()
+        if feedback.update(robot):
+            return robot
+        time.sleep(SESSION["poll_s"])
+    raise TimeoutError("No stationary feedback for the probe")
+
+
 def capture_board(capture, board, reader):
     """Return one settled picture of the board with the joints of its moment, after an explicit command.
 
@@ -324,7 +313,7 @@ def capture_board(capture, board, reader):
     next_detection = time.monotonic()
     interval_s = SESSION["detect_interval_s"]
     while time.monotonic() < deadline:
-        stable = feedback.update(reader.read())
+        stable = reader is None or feedback.update(reader.read())
         if stable is None:
             time.sleep(SESSION["poll_s"])
             continue
@@ -345,17 +334,19 @@ def capture_board(capture, board, reader):
             reason = observation["reason"] or "The camera frame is stale"
             first = None
             continue
-        image_monotonic = stamp + time.monotonic() - time.time()
         if not stable:
             reason, first = "The arm is still moving; let go and wait until it settles", None
             continue
-        if not feedback.history[0]["stamp"] <= image_monotonic <= feedback.history[-1]["stamp"]:
-            reason, first = "Camera frame is outside the stationary feedback history", None
-            continue
-        robot = min(feedback.history, key=lambda sample: abs(sample["stamp"] - image_monotonic))
-        if abs(robot["stamp"] - image_monotonic) > MAX_IMAGE_FEEDBACK_SKEW_S:
-            reason, first = "Camera frame and robot feedback are not synchronized", None
-            continue
+        robot = None
+        if reader is not None:
+            image_monotonic = stamp + time.monotonic() - time.time()
+            if not feedback.history[0]["stamp"] <= image_monotonic <= feedback.history[-1]["stamp"]:
+                reason, first = "Camera frame is outside the stationary feedback history", None
+                continue
+            robot = min(feedback.history, key=lambda sample: abs(sample["stamp"] - image_monotonic))
+            if abs(robot["stamp"] - image_monotonic) > MAX_IMAGE_FEEDBACK_SKEW_S:
+                reason, first = "Camera frame and robot feedback are not synchronized", None
+                continue
         if first is None or corner_motion(first[1], observation) > MAX_CORNER_MOTION_PX:
             reason = "The board image is still changing"
             first = (stamp, observation)
@@ -419,37 +410,64 @@ class CalibrationSession:
         self.output: Path | None = None
         self.applied = False
         self.samples: list[dict] = []
+        self.verification = None
+        self._modified_ns = None
+
+    def cameras(self) -> dict:
+        """Observe CLI applications between requests without parsing the YAML at every page poll."""
+        modified_ns = self.config_path.stat().st_mtime_ns
+        if modified_ns != self._modified_ns:
+            self._cameras = yaml.safe_load(self.config_path.read_text())["cameras"]
+            self._modified_ns = modified_ns
+        return self._cameras
 
     def state(self) -> dict:
         """Return calibration progress, recorded poses and validation results for the web page."""
-        cameras = [name for name, camera in load("camera")["cameras"].items() if "mount" in camera]
-        if self.output is None:
-            return dict(active=False, busy=self.lock.locked(), cameras=cameras)
-        return dict(
+        cameras = self.cameras()
+        methods = {name: camera["calibration"]["extrinsics"]["method"]
+                   for name, camera in cameras.items() if camera["calibration"]}
+        state = dict(
             active=self.active,
             busy=self.lock.locked(),
-            cameras=cameras,
+            cameras=list(cameras),
+            fixed_cameras=[name for name, camera in cameras.items() if camera["mount"] == "fixed"],
+            calibration_methods=methods,
+            verification=self.verification,
+        )
+        if self.output is None:
+            return state
+        count = len(self.samples)
+        return dict(
+            state,
             camera_id=self.camera_id,
             fixed=self.solver.fixed,
+            method="touch-board" if self.touch else "hand-eye",
+            tip_offset_mm=self.touch["tip_offset_mm"] if self.touch else None,
+            next_corner_id=TOUCH_IDS[count] if self.touch and count < len(TOUCH_IDS) else None,
             applied=self.applied,
             output=str(self.output),
             result=self.result,
-            samples=[dict(sample_id=sample["sample_id"], split=sample["split"]) for sample in self.samples],
-            required=dict(training=SESSION["training_poses"], holdout=SESSION["holdout_poses"]),
+            samples=[{k: s[k] for k in ("sample_id", "split", "corner_id") if k in s} for s in self.samples],
+            required=self.required,
         )
 
-    def start(self, camera_id: str) -> None:
-        """Start calibrating one configured camera from its shared stream; the robot is not commanded."""
+    def camera(self, camera_id):
+        """Return the requested stream and its settings for either calibration or verification."""
         if self.active:
             raise ValueError("End the current calibration session first")
-        settings = yaml.safe_load(self.config_path.read_text())["cameras"].get(camera_id, {})
-        if "mount" not in settings:
+        settings = self.cameras().get(camera_id)
+        if settings is None:
             raise ValueError("Choose a camera of camera.yaml")
         capture = SharedCalibrationCapture(self.frames(camera_id))
         capture.read()
-        name, device, intrinsics, distortion = capture.signature
-        if name != camera_id:
+        if capture.signature[0] != camera_id:
             raise ValueError("Shared camera does not match camera.yaml")
+        return capture, settings
+
+    def start(self, camera_id: str, method="hand-eye", tip_offset_mm=None) -> None:
+        """Start a session. For a probe, measure the tip offset in mm from the TCP along link6 +Z."""
+        capture, settings = self.camera(camera_id)
+        name, device, intrinsics, distortion = capture.signature
         profile = dict(
             schema="piperx-infra-camera-calibration", camera_id=name, mount=settings["mount"],
             device_info=dict(device or {}), recorded_at=datetime.now(timezone.utc).isoformat(),
@@ -458,20 +476,37 @@ class CalibrationSession:
         )
         if settings["mount"] == "wrist":
             profile.update(parent_frame="link6", child_frame="camera_color_optical", source="hand_eye")
+        solver = HandEye.from_profile(profile)
+        touch = None
+        if method == "touch-board":
+            if settings["mount"] != "fixed":
+                raise ValueError("Touch calibration requires a fixed camera")
+            if type(tip_offset_mm) not in (float, int) or not np.isfinite(tip_offset_mm):
+                raise ValueError("Enter the measured tip offset from the TCP in mm")
+            frame, observation, _ = capture_board(capture, solver.board, None)
+            if not set(TOUCH_IDS).issubset(observation["ids"]):
+                raise ValueError("Show all probe corners in the reference image")
+            touch = dict(tip_offset_mm=tip_offset_mm)
+        elif method != "hand-eye":
+            raise ValueError("Choose hand-eye or touch-board")
         self.camera_id, self.capture = camera_id, capture
-        self._prepare(profile, [])
+        self._prepare(profile, solver, [], touch)
         self.output = record_path(self.root / LOGS_DIR.relative_to(REPO_ROOT) / "calibration" / camera_id)
+        if touch:
+            self.anchor = frame, observation
+            touch["reference"] = self.save_image("reference", frame, observation)
         self.active = True
         self.persist()
 
-    def _prepare(self, profile: dict, samples: list[dict]) -> None:
+    def _prepare(self, profile: dict, solver: HandEye, samples: list[dict], touch) -> None:
         """Set up the solver of a profile's camera with the given samples."""
         self.profile, self.samples, self.result, self.applied = profile, samples, None, False
-        self.board = Board(profile["board"])
-        intr = profile["intrinsics"]
-        self.solver = HandEye(profile["mount"] == "fixed",
-                              [[intr["fx"], 0.0, intr["cx"]], [0.0, intr["fy"], intr["cy"]], [0.0, 0.0, 1.0]],
-                              profile["distortion"], self.board)
+        self.solver = solver
+        self.touch, self.anchor, self.verification = touch, None, None
+        if touch:
+            self.required = dict(training=len(SESSION["touch_fit"]), holdout=len(SESSION["touch_holdout"]))
+        else:
+            self.required = dict(training=SESSION["training_poses"], holdout=SESSION["holdout_poses"])
 
     @classmethod
     def recorded(cls, directory: Path) -> "CalibrationSession":
@@ -479,36 +514,46 @@ class CalibrationSession:
         saved = json.loads((directory / "session.json").read_text())
         session = cls(None)
         session.camera_id, session.output = saved["profile"]["camera_id"], directory
-        session._prepare(saved["profile"], saved["samples"])
+        session._prepare(saved["profile"], HandEye.from_profile(saved["profile"]), saved["samples"], saved.get("touch"))
         return session
 
     def persist(self):
         """Save the current session and candidate profile to its runtime record directory."""
-        atomic_write_json(cast(Path, self.output) / "session.json", dict(profile=self.profile, samples=self.samples))
+        record = dict(profile=self.profile, samples=self.samples, touch=self.touch)
+        atomic_write_json(cast(Path, self.output) / "session.json", record)
 
     def preview(self):
-        """Return the live picture with the detected board corners."""
+        """Return the touch reference or a live image with detected corners."""
         if not self.active:
             raise ValueError("Start a calibration session first")
+        if self.touch:
+            return self.anchor
         frame = self.capture.read()
-        return frame, observe_board(frame["rgb"], self.board)
+        return frame, observe_board(frame["rgb"], self.solver.board)
 
-    def sample(self):
-        """Record one settled board picture with its joints: first the poses to fit, then those that check."""
-        required = SESSION["training_poses"], SESSION["holdout_poses"]
-        if len(self.samples) >= sum(required):
-            raise ValueError("All poses are recorded")
-        frame, observation, robot = capture_board(self.capture, self.board, self.reader)
-        path = cast(Path, self.output) / f"sample-{len(self.samples) + 1:03d}.png"
+    def save_image(self, name, frame, observation):
+        """Keep the optical image and the pixel measurements used by the solver."""
+        path = cast(Path, self.output) / f"{name}.png"
         if not cv2.imwrite(str(path), cv2.cvtColor(frame["rgb"], cv2.COLOR_RGB2BGR)):
             raise OSError(f"Could not save {path}")
+        return dict(image=path.name, image_stamp_unix_s=frame["color_stamp_us"] / 1e6,
+                    corners=observation["corners"].tolist(), ids=observation["ids"].tolist())
+
+    def sample(self):
+        """Record one settled touch or hand-eye pose, reserving the final measurements for checks."""
+        count = len(self.samples)
+        if count >= sum(self.required.values()):
+            raise ValueError("All poses are recorded")
+        if self.touch:
+            robot = capture_contact(self.reader)
+            sample = dict(corner_id=TOUCH_IDS[count])
+        else:
+            frame, observation, robot = capture_board(self.capture, self.solver.board, self.reader)
+            sample = self.save_image(f"sample-{count + 1:03d}", frame, observation)
         self.samples.append(dict(
-            sample_id=len(self.samples) + 1,
-            split="calibration" if len(self.samples) < required[0] else "holdout",
-            image=path.name,
-            image_stamp_unix_s=frame["color_stamp_us"] / 1e6,
-            corners=observation["corners"].tolist(),
-            ids=observation["ids"].tolist(),
+            sample,
+            sample_id=count + 1,
+            split="calibration" if count < self.required["training"] else "holdout",
             joint_positions_rad=list(robot["joints"]),
             gripper_opening_m=robot["gripper_opening_m"],
             robot_stamp_monotonic_s=robot["stamp"],
@@ -526,7 +571,18 @@ class CalibrationSession:
 
     def solve(self):
         """Compute and persist candidate extrinsics and their holdout checks."""
-        self.result = self.profile["extrinsics"] = self.solver.solve(self.samples)
+        if self.touch:
+            if len(self.samples) != len(TOUCH_IDS):
+                raise ValueError("Record all touch points first")
+            if self.active:
+                frame, observation, _ = capture_board(self.capture, self.solver.board, None)
+                self.touch["check"] = self.save_image("check", frame, observation)
+            elif "check" not in self.touch:
+                raise ValueError("The saved session has no final check image")
+            result = self.solver.solve_touch(self.samples, self.touch)
+        else:
+            result = self.solver.solve(self.samples)
+        self.result = self.profile["extrinsics"] = result
         if not self.solver.fixed:
             self.profile.update(T_link6_camera=self.result["T_reference_camera"],
                                 validation_passed=self.result["validation_passed"])
@@ -555,7 +611,9 @@ class CalibrationSession:
         # The block ends at the next key; comments and blank lines before that key belong to it.
         while end_line > key.start_mark.line + 1 and lines[end_line - 1].strip()[:1] in ("", "#"):
             end_line -= 1
-        calibration = yaml.dump(self.profile, Dumper=CalibrationDumper, sort_keys=False, allow_unicode=True)
+        # The device serial belongs only to local session records and the ignored device mapping.
+        profile = {key: value for key, value in self.profile.items() if key != "device_info"}
+        calibration = yaml.dump(profile, Dumper=CalibrationDumper, sort_keys=False, allow_unicode=True)
         replacement = " " * key.start_mark.column + "calibration:\n"
         replacement += "".join(
             " " * (key.start_mark.column + 2) + line for line in calibration.splitlines(keepends=True)
@@ -565,16 +623,38 @@ class CalibrationSession:
         yaml.safe_load(updated)
         temporary.write_text(updated)
         os.replace(temporary, self.config_path)
-        # Readers in this process must see the new calibration, not the cached file.
-        load.cache_clear()
+        self.cameras()
         self.applied = True
         self.active = False
+        self.anchor = None
+
+    def verify(self, camera_id):
+        """Project a new observation with an applied calibration, without fitting or writing anything."""
+        self.verification = None
+        capture, settings = self.camera(camera_id)
+        profile = settings["calibration"]
+        if not profile:
+            raise ValueError("Apply a calibration first")
+        result = profile["extrinsics"]
+        solver = HandEye.from_profile(profile)
+        touch = result["method"] == "touch-board"
+        _, observation, robot = capture_board(capture, solver.board, None if touch else self.reader)
+        arm = np.eye(4) if touch else solver.arm(robot["joints"])
+        camera = np.asarray(result["T_reference_camera"])
+        board = np.asarray(result["board_pose"]["T_parent_board"])
+        error, = solver.point_errors([observation], arm[None], camera, board)
+        reference = SESSION["reference_point_error_m"]
+        self.verification = dict(camera_id=camera_id, method=result["method"], point_max_m=error,
+                                 reference_point_error_m=reference, validation_passed=error <= reference)
 
     def command(self, data):
         """Called under the session lock by the HTTP layer."""
         action = data.get("action")
         if action == "start":
-            self.start(data.get("camera"))
+            self.start(data.get("camera"), data.get("method", "hand-eye"), data.get("tip_offset_mm"))
+            return
+        if action == "verify":
+            self.verify(data.get("camera"))
             return
         if not self.active:
             raise ValueError("Start a calibration session first")
@@ -588,18 +668,15 @@ class CalibrationSession:
             self.apply()
         elif action == "end":
             self.active = False
+            self.anchor = None
         else:
             raise ValueError("Unknown calibration action")
 
 
 def summary(result: dict) -> str:
-    """Return the checked error of a solution and of its joint check in words."""
-    check = result["joint_check"]
-    joints = ", ".join(f"J{joint + 1} {check['correction_deg'][joint]:+.2f} ± {check['standard_error_deg'][joint]:.2f}"
-                       for joint in CHECKED_JOINTS)
-    return (f"Largest error in the checking poses: {result['heldout_max_error_m'] * 1000:.1f} mm "
-            f"(reference {result['reference_point_error_m'] * 1000:g} mm)\n"
-            f"With corrected joint origins: {check['heldout_max_error_m'] * 1000:.1f} mm; corrections in degrees: {joints}")
+    """Return the largest held-out error of the recorded session in mm."""
+    return (f"Largest check error {result['heldout_max_error_m'] * 1000:.1f} mm "
+            f"(reference {result['reference_point_error_m'] * 1000:g} mm)")
 
 
 def main():
