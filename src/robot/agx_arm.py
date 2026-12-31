@@ -14,7 +14,7 @@ from typing import IO
 
 import numpy as np
 
-from src.robot.arm import ArmState
+from src.robot.arm import ArmState, JointBlock
 from src.robot.can_link import claim_can, require_exclusive
 from src.utils.config import load
 
@@ -87,15 +87,16 @@ class AgxArm:
         gripper = self.gripper.get_gripper_status()
         if joints is None or gripper is None or any(state is None for state in (*motors, *drivers)):
             raise RuntimeError("The arm has not reported joint, motor, driver and gripper feedback yet")
-        faults = [
-            f"J{index} {name}"
-            for index, driver in enumerate(drivers, 1)
-            for name in JOINT_FAULTS
-            if getattr(driver.msg.foc_status, name)
-        ]
+        faults = []
+        blocked = False
+        for index, driver in enumerate(drivers, 1):
+            status = driver.msg.foc_status
+            faults.extend(f"J{index} {name}" for name in JOINT_FAULTS if getattr(status, name))
+            blocked |= status.stall_status or status.collision_status
         faults += [f"J{index} driver disabled" for index, driver in enumerate(drivers, 1)
                    if not driver.msg.foc_status.driver_enable_status]
         faults += [f"gripper {name}" for name in GRIPPER_FAULTS if getattr(gripper.msg.foc_status, name)]
+        fault = ", ".join(faults)
         # SDK stamps are Unix seconds of the CAN frame; the servo compares against the monotonic clock.
         offset = time.monotonic() - time.time()
         stamp = min(joints.timestamp, gripper.timestamp, *(motor.timestamp for motor in motors)) + offset
@@ -107,7 +108,7 @@ class AgxArm:
             np.array([motor.msg.torque for motor in motors], float),
             float(gripper.msg.force),
             bool(gripper.msg.foc_status.driver_enable_status),
-            ", ".join(faults) or None,
+            JointBlock(fault) if blocked else fault or None,
         )
 
     def send(self, joints_rad: np.ndarray, gripper_m: float, gripper_force_n: float) -> None:

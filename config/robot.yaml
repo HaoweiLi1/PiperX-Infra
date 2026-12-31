@@ -66,7 +66,6 @@ protection:
 servo:
   # Real arm 2026-11-20, MOVE J, same trajectories: lag 65 ms at 50 Hz, 57 ms at 100 Hz, 52 ms at 200 Hz.
   rate_hz: 200
-  response_s: 0.052  # Measured MOVE J lag at this rate. Time span for net encoder travel.
   # Largest measured-to-command joint difference when a step motion starts and when it counts as arrived,
   # degrees. MOVE J settles within 0.05 degree (real arm 2026-11-20).
   position_tolerance_deg: 0.5

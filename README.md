@@ -130,16 +130,19 @@ commands together. The timing notes distinguish earlier hardware measurements fr
 
 The [servo](src/robot/servo.py) uses [robot.yaml](config/robot.yaml) and URDF joint limits.
 Model predictions are checked for shape and finite values, then clipped to the arm ranges. The servo
-rejects invalid actions. Model fps sets the waypoint timeline. The servo uses signed encoder displacement
-over the arm response time to follow each axis, preserving the ramp across predictions. A stalled axis
-still has a braking distance. [Synthetic feedback tests](docs/MEASUREMENTS.md) cover both a frozen
-start and a stall at speed. The servo limits joint speed to 170°/s and
+rejects invalid actions. Model fps sets the waypoint timeline. Every streaming source uses the same
+speed and acceleration ramp. With fresh, stationary feedback and no driver fault, a target inside
+the 30° tracking tolerance can be sent in full, including a 0.4 rad step.
+[Simulated tests](docs/MEASUREMENTS.md) cover both a silent block and a driver-reported stall.
+The servo limits joint speed to 170°/s and
 acceleration to 720°/s². The configured jaw force is 5 N. The CAN writer is exclusive.
 
 - Expired actions, feedback older than 0.5 s and worsening model collisions trigger holds.
   A fresh valid target can resume tracking once the condition clears.
 - Driver faults and tracking errors over 30° latch. A model session ends on a latched fault.
-  Clear the cause before restarting. See [teleoperation recovery](src/README.md).
+  On a joint stall or collision report with fresh feedback, the servo replaces the outstanding joint
+  command with measured angles and keeps the grip. Clear the cause before restarting.
+  See [teleoperation recovery](src/README.md).
 - Self-contact tolerance is 5 mm. **Table tolerance is 50 mm**, which leaves weak table protection.
   [J4 zero uncertainty](src/README.md#没有验证过的) remains documented. No zero corrections are applied by the policy.
 - The software has no person detection or torque cutoff. A software hold keeps the grip and power.

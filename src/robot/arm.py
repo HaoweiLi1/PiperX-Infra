@@ -21,13 +21,17 @@ JOINTS = [f"joint{i}" for i in range(1, 7)]
 SOURCES = ("teleop", "policy", "program", "check")
 
 
+class JointBlock(str):
+    """A hardware fault message that includes a joint stall or collision report."""
+
+
 @dataclass(frozen=True)
 class ArmState:
     """Measured joints (rad), gripper opening (m) and the host monotonic time they were received (s).
 
     Optional feedback for telemetry, outside the seven-value dataset state:
     joint velocities (rad/s), joint torques (N m), gripper force (N) and whether the gripper is enabled.
-    `fault` names the hardware faults the joint drivers and the gripper report, None when there are none.
+    `fault` names reported faults (a JointBlock for a stall or collision), None when there are none.
     """
 
     joints_rad: np.ndarray

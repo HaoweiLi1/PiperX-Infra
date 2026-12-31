@@ -17,7 +17,7 @@ import time
 from scipy.spatial.transform import Rotation
 from types import SimpleNamespace as S
 
-from src.robot.arm import MockArm, waypoint
+from src.robot.arm import JointBlock, MockArm, waypoint
 from src.robot.model import arm_xml
 from src.utils.config import load
 from src.robot.arm import JOINTS
@@ -579,6 +579,49 @@ def test_servo_holds_pose_and_grip_on_a_hardware_fault_until_resume(monkeypatch,
     assert servo.fault is None and rows[-1]["hold"] == "no target"
 
 
+@pytest.mark.parametrize("source", ["teleop", "policy"])
+def test_driver_block_at_speed_releases_the_outstanding_target(monkeypatch, tmp_path, source):
+    _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
+    servo.set_action(waypoint(home + [1, 0, 0, 0, 0, 0], 0.08, source, clock(), 2))
+    servo_ticks(servo, clock, 55)
+    assert servo.velocity[0] == servo.max_speed
+    measured, grip = arm.read(), servo.gripper_command
+    assert measured.joints_rad[0] < servo.command[0] and servo.velocity[0] > 0
+    blocked = dataclasses.replace(measured, fault=JointBlock("J1 stall_status"))
+    monkeypatch.setattr(arm, "read", lambda: blocked)
+    servo_ticks(servo, clock, 1)
+    monkeypatch.setattr(arm, "read", lambda: measured)
+    servo_ticks(servo, clock, 10)
+    for row in rows[-11:]:
+        assert row["hold"] == "Arm hardware fault: J1 stall_status"
+        np.testing.assert_array_equal(row["command_rad"], measured.joints_rad)
+        assert not any(row["velocity_rad_s"])
+        assert row["command_gripper_m"] == grip
+
+
+@pytest.mark.parametrize("stale_first", [False, True])
+def test_driver_block_uses_the_first_fresh_pose_once(monkeypatch, tmp_path, stale_first):
+    _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
+    servo.set_action(waypoint(home + 0.4, 0.08, "policy", clock(), 2))
+    servo_ticks(servo, clock, 20)
+    sample = arm.read()
+    fault = JointBlock("J2 collision_status")
+    if stale_first:
+        stale = dataclasses.replace(sample, stamp_s=clock() - 1, joints_rad=home, fault=fault)
+        monkeypatch.setattr(arm, "read", lambda: stale)
+        servo_ticks(servo, clock, 1)
+        assert servo.fault and np.all(servo.command > home)
+    fresh = dataclasses.replace(sample, stamp_s=clock(), fault=None if stale_first else fault)
+    monkeypatch.setattr(arm, "read", lambda: fresh)
+    servo_ticks(servo, clock, 1)
+    np.testing.assert_array_equal(servo.command, fresh.joints_rad)
+    shifted = dataclasses.replace(fresh, stamp_s=clock(), joints_rad=fresh.joints_rad + 0.001)
+    monkeypatch.setattr(arm, "read", lambda: shifted)
+    servo_ticks(servo, clock, 1)
+    np.testing.assert_array_equal(servo.command, fresh.joints_rad)
+    assert rows[-1]["hold"] == "Arm hardware fault: J2 collision_status"
+
+
 def test_servo_exit_brakes_to_rest_and_the_next_program_starts_at_the_measured_state(monkeypatch, tmp_path):
     """Leaving stops at rest and sends nothing more; the next start is at the measured joints and jaw opening, and
     stale feedback refuses a start."""
@@ -811,6 +854,12 @@ def test_agx_arm_enables_in_can_mode_and_passes_si_commands_and_feedback(monkeyp
     raised.update({3: ("driver_overcurrent",), "gripper": ("motor_overheating", "sensor_status", "homing_status"),
                    "disabled": (5,)})
     assert arm.read().fault == "J3 driver_overcurrent, J5 driver disabled, gripper motor_overheating"
+    assert not isinstance(arm.read().fault, JointBlock)
+    raised.clear()
+    for bit in ("stall_status", "collision_status"):
+        raised[1] = (bit,)
+        state = arm.read()
+        assert isinstance(state.fault, JointBlock) and state.fault == f"J1 {bit}"
     raised.clear()
     arm.send(np.array([0.1] * 6), 0.05, 0.35)
     assert calls[-2:] == [("j", [0.1] * 6), ("gripper", 0.05, 0.35)]
@@ -1698,7 +1747,8 @@ def test_recording_dispatch_only_stops_on_explicit_stop(monkeypatch):
 
 
 @pytest.mark.parametrize("period_s", [0.2, 0.1, 0.05, 0.01])
-def test_policy_advances_from_measured_joint_and_jaw_motion(monkeypatch, tmp_path, period_s):
+def test_silent_block_inside_tracking_tolerance_keeps_the_scheduled_target(monkeypatch, tmp_path, period_s):
+    """A fresh stationary reading alone does not signal a driver stall."""
     from src.robot.arm import Action
 
     _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
@@ -1709,13 +1759,11 @@ def test_policy_advances_from_measured_joint_and_jaw_motion(monkeypatch, tmp_pat
         for _ in range(2):
             servo.set_action(dataclasses.replace(action, start_s=clock()))
             servo_ticks(servo, clock, 100)
-        assert home[0] < servo.command[0] < goal[0]
-        assert 0.02 < servo.gripper_command < 0.08
-        # Starting at rest, accelerate until the first unacknowledged step and brake symmetrically.
-        increment = servo.max_acceleration * servo.period_s**2
-        ticks = next(n for n in range(100) if n * (n + 1) * increment / 2 > servo.arrival_rad)
-        assert servo.command[0] - home[0] == pytest.approx(ticks**2 * increment)
-        assert servo.gripper_command - 0.02 == pytest.approx(servo.gripper_speed * servo.period_s)
+        assert servo.fault is None
+        np.testing.assert_allclose(servo.command, goal, atol=1e-12)
+        np.testing.assert_array_equal(arm.read().joints_rad, home)
+        assert servo.gripper_command == pytest.approx(0.08)
+        assert arm.read().gripper_m == 0.02
         np.testing.assert_array_equal(rows[-1]["target_rad"], goal)
         np.testing.assert_array_equal(rows[99]["command_rad"], rows[-1]["command_rad"])
         assert rows[99]["command_gripper_m"] == rows[-1]["command_gripper_m"]
@@ -1743,19 +1791,19 @@ def test_planned_joints_do_not_revive_an_expired_jaw_prediction(monkeypatch, tmp
     assert rows[-1]["hold"] == "expired target"
     held = servo.gripper_command
     plan = Action(np.tile(home, (3, 1)), None, "program", clock(), 1, period_s=servo.period_s, planned=True)
-    assert ctl.act(plan, 1, servo.arrival_rad) is None
+    assert ctl.act(plan, 1, np.deg2rad(load("robot")["servo"]["position_tolerance_deg"])) is None
     for _ in range(5):
         assert ctl.tick()["command_gripper_m"] == held
         clock.sleep(servo.period_s)
 
 
-def test_displacement_with_delayed_encoder_samples(monkeypatch, tmp_path):
-    """Pure transport delay has no movement at all during the first response interval."""
+@pytest.mark.parametrize("delay_ticks", [1, 10, 25])
+def test_delayed_samples_do_not_change_the_command_ramp(monkeypatch, tmp_path, delay_ticks):
     _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
     state = arm.read()
 
     def delayed():
-        tick = len(rows) - servo.response_ticks
+        tick = len(rows) - delay_ticks
         if tick < 0:
             return state
         joints, opening, _ = arm.sent[tick]
@@ -1765,7 +1813,9 @@ def test_displacement_with_delayed_encoder_samples(monkeypatch, tmp_path):
     goal = home + [0.4, 0, 0, 0, 0, 0]
     servo.set_action(waypoint(goal, 0.08, "policy", clock(), 2))
     servo_ticks(servo, clock, 250)
-    assert max(row["command_rad"][0] for row in rows[:servo.response_ticks]) <= home[0] + servo.start_rad
+    assert all(row["measured_rad"][0] == home[0] for row in rows[:delay_ticks])
+    ramp = np.arange(1, delay_ticks + 1) * servo.max_acceleration * servo.period_s**2
+    np.testing.assert_allclose([row["command_rad"][0] for row in rows[:delay_ticks]], home[0] + np.cumsum(ramp))
     np.testing.assert_allclose(servo.feedback.joints_rad, goal, atol=1e-9)
     assert servo.feedback.gripper_m == pytest.approx(0.08)
 
@@ -1801,112 +1851,46 @@ def test_model_resampling_preserves_shared_servo_motion(monkeypatch, tmp_path):
         np.testing.assert_allclose(trace(hz, "policy"), baseline, atol=1e-12)
 
 
-def test_model_brakes_a_stalled_axis_but_permits_retreat(monkeypatch, tmp_path):
-    _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
-    servo.set_action(waypoint(home + 0.4, 0.08, "policy", clock(), 2))
-    servo_ticks(servo, clock, 15)
-    read = arm.read
-    stuck = read().joints_rad[0]
-
-    def frozen_joint():
-        state = read()
-        state.joints_rad[0] = stuck
-        return state
-
-    monkeypatch.setattr(arm, "read", frozen_joint)
-    servo_ticks(servo, clock, 100)
-    assert servo.velocity[0] == 0
-    assert stuck < servo.command[0] < home[0] + 0.4
-    np.testing.assert_allclose(servo.command[1:], home[1:] + 0.4)
-    servo.set_action(waypoint(home, 0.02, "policy", clock(), 2))
-    servo_ticks(servo, clock, 10)
-    assert servo.command[0] < rows[-11]["command_rad"][0]
-
-
-def test_new_model_targets_cannot_reuse_the_same_encoder_motion(monkeypatch, tmp_path):
-    """A repeated pair of encoder values cannot acknowledge an unlimited number of new predictions."""
-    _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
-    frozen = arm.read()
-    for tick in range(120):
-        change = 0.00001 * (tick % 2)
-        measured = dataclasses.replace(frozen, stamp_s=clock(), joints_rad=home + change, gripper_m=0.02 + change)
-        arm.read = lambda: measured
-        goal = home + 0.4 if tick % 2 else servo.command
-        jaw = 0.08 if tick % 2 else servo.gripper_command
-        servo.set_action(waypoint(goal, jaw, "policy", clock(), 0.5, velocity_rad_s=np.full(6, 0.5)))
-        servo_ticks(servo, clock, 1)
-    np.testing.assert_array_equal(rows[59]["command_rad"], servo.command)
-    assert home[0] < servo.command[0] < home[0] + 0.4
-    assert rows[59]["command_gripper_m"] == servo.gripper_command < 0.08
-
-
-def test_independent_sensor_cadences_and_a_frozen_sample(monkeypatch, tmp_path):
-    """A slow driver can return one frame more than once. Even the last moving sample expires."""
-    def trace(every):
+def test_model_timing_is_independent_of_encoder_cadence_noise_and_drift(monkeypatch, tmp_path):
+    def trace(every, noisy):
         _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path, lag_s=0.052)
         read = arm.read
-        goal = home + [0.4, 0, 0, 0, 0, 0]
-        servo.set_action(waypoint(goal, 0.08, "policy", clock(), 1))
-        for tick in range(85):
+        noise = np.random.default_rng(7).normal(0, 1e-4, 201)
+        for tick in range(201):
             if tick % every == 0:
                 state = read()
+                if noisy:
+                    joints = state.joints_rad.copy()
+                    joints[0] += noise[tick]
+                    joints[1] += tick * 0.000005
+                    joints[2] = np.round(joints[2], 2)
+                    state = dataclasses.replace(state, joints_rad=joints, velocities_rad_s=None)
             arm.read = lambda: state
+            if tick % 20 == 0:
+                servo.set_action(waypoint(home + 0.4, 0.08, "policy", clock(), 0.5))
             servo_ticks(servo, clock, 1)
+        assert not any(row["hold"] for row in rows)
+        np.testing.assert_allclose(servo.command, home + 0.4)
         return np.array([[*q, jaw] for q, jaw, _ in arm.sent])
 
-    baseline = trace(1)
-    for every in (2, 4):
-        repeated = trace(every)
-        np.testing.assert_allclose(repeated[:, :6], baseline[:, :6], atol=1e-12)
-        np.testing.assert_allclose(repeated[-1], baseline[-1], atol=1e-12)
+    baseline = trace(1, False)
+    for every in (1, 2, 4):
+        np.testing.assert_array_equal(trace(every, True), baseline)
+
+
+def test_model_with_silent_stall_beyond_tracking_tolerance_latches(monkeypatch, tmp_path):
     _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
-    servo.set_action(waypoint(home + 0.4, 0.08, "policy", clock(), 1))
-    servo_ticks(servo, clock, 10)
-    last = arm.read()
-    arm.read = lambda: last
-    servo_ticks(servo, clock, 80)
-    assert np.all(servo.command < home + 0.4) and servo.gripper_command < 0.08
-    np.testing.assert_array_equal(servo.command, rows[-30]["command_rad"])
-
-
-def test_position_changes_distinguish_coarse_encoders_from_a_stall(monkeypatch, tmp_path):
-    _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path, lag_s=0.052)
-    read = arm.read
-    count = np.deg2rad(0.3)
-
-    def coarse():
-        state = read()
-        q = home + np.rint((state.joints_rad - home) / count) * count
-        q[1] = home[1] + (count if len(rows) >= 80 else 0)
-        return dataclasses.replace(state, joints_rad=q, velocities_rad_s=None)
-
-    arm.read = coarse
-    servo.set_action(waypoint(home + 0.4, 0.08, "policy", clock(), 2))
-    servo_ticks(servo, clock, 200)
-    assert servo.command[0] == pytest.approx(home[0] + 0.4)
-    assert abs(coarse().joints_rad[0] - servo.command[0]) <= count / 2
-    # The first step is still acceleration limited. Once settled, one count moves the command by one count.
-    before = rows[79]["command_rad"][1]
-    assert rows[80]["command_rad"][1] - before == pytest.approx(servo.max_acceleration * servo.period_s**2)
-    assert servo.command[1] - before == pytest.approx(count)
-
-
-def test_feedback_travel_does_not_accumulate_noise_or_turn_drift_into_full_motion(monkeypatch, tmp_path):
-    _, servo, arm, clock, rows, home = servo_on_mock(monkeypatch, tmp_path)
-    state = arm.read()
-    noise = np.random.default_rng(7).normal(0, 1e-4, 201)
-    for i in range(201):
-        travel = np.array([i * 1e-10, -i * 0.000005, noise[i], (i // 80) * 0.0001, 0, 0])
-        arm.read = lambda: dataclasses.replace(state, joints_rad=home + travel, stamp_s=clock(),
-                                               gripper_m=0.02 + i * 1e-10)
-        goal = home + [0.4, -0.4, 0.4, 0.4, 0, 0]
-        servo.set_action(waypoint(goal, 0.08, "policy", clock(), 0.5))
-        servo_ticks(servo, clock, 1)
-    assert np.max(np.abs([r["command_rad"] for r in rows] - home)) < 0.03
-    assert servo.command[0] - home[0] == pytest.approx(servo.start_rad + 2e-8, abs=1e-8)
-    assert servo.command[3] - home[3] == pytest.approx(servo.start_rad + 0.0002)
-    assert servo.command[1] - rows[100]["command_rad"][1] == pytest.approx(-0.0005)
-    assert servo.gripper_command == pytest.approx(0.021 + 2e-8, abs=1e-8)
+    servo.set_action(waypoint(home + [1, 0, 0, 0, 0, 0], 0.08, "policy", clock(), 2))
+    servo_ticks(servo, clock, 15)
+    stuck = arm.read()
+    monkeypatch.setattr(arm, "read", lambda: dataclasses.replace(stuck, stamp_s=clock()))
+    servo_ticks(servo, clock, 100)
+    first = next(row for row in rows if row["fault"])
+    assert first["tracking_error_rad"] > servo.path_tolerance
+    assert "Tracking error" in servo.fault
+    np.testing.assert_array_equal(first["command_rad"], stuck.joints_rad)
+    np.testing.assert_array_equal(servo.command, stuck.joints_rad)
+    assert not np.any(servo.velocity)
 
 
 def test_controller_flags_follow_the_active_action(monkeypatch, tmp_path):

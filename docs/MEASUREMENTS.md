@@ -1,46 +1,21 @@
 # Measurements
 
-## Feedback and station page · 2026-12-31
+## Streaming commands and driver faults · 2026-12-31
 
-The same one-second linear J1 trajectory (0 to 0.4 rad) was sampled at 5, 10, 20, 30, 50 and 100 Hz.
-A 200 Hz servo drove a first-order MockArm with 52 ms lag. J1 measured 0.372781 rad after one second
-at every rate. At 50 Hz the previous per-waypoint travel calculation gave 0.045388 rad.
-A new prediction still needs to arrive before its last scheduled waypoint.
+With the same one-second J1 ramp from 0 to 0.4 rad, the 200 Hz servo sent identical commands
+for teleoperation and predictions sampled at 5, 10, 20, 30, 50 and 100 Hz. A first-order MockArm
+with 52 ms lag measured 0.372781 rad after one second. This lag is a test input. Model timestamps
+drive interpolation and expiration. Across 6,000 ticks each at 20, 52 and 100 ms simulated lag,
+changing random targets every 50 ticks gave peak commanded speed 170°/s, acceleration 720°/s² and
+jaw speed 0.2 m/s.
 
-For a 0.4 rad step from rest, the 200 Hz servo accelerated through the existing 0.5° arrival
-tolerance in seven ticks. With fixed readings the command stopped at 0.015394 rad (49 acceleration
-increments) and the jaw advanced 1 mm. The displacement window is the 52 ms MOVE J lag measured
-on 2026-11-20 rounded to ten ticks. The jaw uses the same interval as an approximation.
-A 0.4 rad step with feedback held back ten ticks, then played at its original rate, also reached
-the goal. Pure transport delay and a first-order response have different startup transients.
-
-The table gives final J1 commands relative to the starting pose after one second (201 readings).
-The target was 0.4 rad. The cadence-based controller counted positive changes toward the command.
-The displacement controller uses the difference of two encoder readings over the response interval.
-
-| Synthetic reading | Cadence (rad) | Displacement (rad) |
-| --- | ---: | ---: |
-| Constant | 0.015394 | 0.015394 |
-| Drift of 1e-10 rad/tick | 0.400000 | 0.015394 |
-| 0.001 rad/s | 0.400000 | 0.016544 |
-| 0.001 rad/s in steps of 0.0001 rad | 0.400000 | 0.016608 |
-| Two advances of 0.0001 rad at ticks 80 and 160 | 0.272894 | 0.015594 |
-| Stationary, Gaussian noise, median of 100 runs | 0.098960 | 0.015522 |
-
-Noise had standard deviation 0.0001 rad, NumPy default_rng seeds 0 through 99, relative to
-the first reading. Eight cadence runs and zero displacement runs reached the full target.
-These are counterexamples, not station failure probabilities.
-
-At speed the command can still reach the target during braking. In the same step test with
-52 ms first-order lag, freezing J1 after 35 ticks at 0.118751 rad gave a peak command of
-0.400000 rad and a settled command of 0.134145 rad. A freeze after 15 ticks at 0.014559 rad
-gave 0.113411 rad peak and 0.029953 rad settled. The displacement estimate assumes acceleration
-from rest over two equal intervals. It can overestimate continuing motion. The jaw retains its
-last command at contact. At tick 35 the simulated opening froze at 43.67 mm and the command
-reached 58.89 mm. Position alone cannot identify a grasp.
-
-Across 6,000 ticks each at 20, 52 and 100 ms first-order lag, alternating random absolute targets
-every 50 ticks gave peak commanded speed 170°/s, acceleration 720°/s² and jaw speed 0.2 m/s.
+A fixed, freshly timestamped joint with no driver fault received the full 0.4 rad step.
+The 30° tracking tolerance exceeds that step. A blocked 1 rad move tripped the tracking fault.
+For a separate high-speed test, a fast simulated joint (0.1 ms lag) reached 170°/s before
+its reading froze at 0.473054 rad. Injecting a driver stall on tick 56 used to leave a command
+at 0.815941 rad after braking. Both model and teleoperation now command 0.473054 rad on that tick,
+hold the grip and latch the fault. This is a discontinuous reset of the host position reference.
+These tests do not measure impact force, firmware detection latency or physical stopping distance.
 
 ## RGB-D and servo history · 2026-12-31
 
