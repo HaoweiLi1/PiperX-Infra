@@ -4,6 +4,10 @@ Only the recording service and calibration session accept commands. All arm data
 """
 
 import json
+import os
+import subprocess
+import sys
+from threading import Lock
 import time
 from urllib.parse import urlsplit
 
@@ -18,7 +22,6 @@ from src.robot.model import joint_position_limits
 from src.robot.telemetry import read_state
 from src.utils.config import load
 from src.utils.paths import REPO_ROOT
-from webpage.station.render import install_render_route
 from webpage.station.replay import install_replay_routes
 
 CAMERAS = load("camera")["cameras"]
@@ -74,15 +77,21 @@ def cache_frames(camera):
     return lambda: read_shared(cache_dir(camera))
 
 
+def station_mesh():
+    """Release the MuJoCo compiler and its mesh caches after the first export."""
+    return subprocess.check_output([sys.executable, "-m", "webpage.station.scene"], cwd=REPO_ROOT,
+                                   env={**os.environ, "MUJOCO_GL": "disable"})
+
+
 def create_app():
     """Return the station page app with its camera, calibration, recording and state routes."""
     app = Flask(__name__)
     app.json.sort_keys = False
     install_camera_routes(app)
     install_replay_routes(app, depth_preview)
-    install_render_route(app, picture)
     session = CalibrationSession(cache_frames, REPO_ROOT, RobotReader(read_state))
     can_link = CanLink(load("robot")["can"]["arm"])
+    mesh, mesh_lock = None, Lock()
 
     @app.before_request
     def same_origin():
@@ -99,6 +108,15 @@ def create_app():
         settings = load("recording")
         return render_template("station.html", views=settings["images"], depth=settings["depth_views"],
                                limits=joint_position_limits())
+
+    @app.get("/scene")
+    def scene():
+        """One rest pose for diagnostics and recorded poses."""
+        nonlocal mesh
+        with mesh_lock:
+            if mesh is None:
+                mesh = station_mesh()
+        return Response(mesh, mimetype="application/octet-stream", headers={"Content-Encoding": "gzip"})
 
     @app.get("/state")
     def state():

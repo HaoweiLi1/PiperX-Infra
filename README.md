@@ -50,8 +50,9 @@ to interpolate, enforce limits, and hold when an action expires. The recorder an
 [the same observation builder](src/camera/cameras.py). The bench consumes exported files
 and serves predictions without importing the collection library.
 
-The [station page](webpage/README.md) monitors camera caches and servo telemetry, renders measured and sent
-poses with the same MuJoCo model, calibrates cameras, controls recording and replays saved episodes.
+The [station page](webpage/README.md) monitors camera caches and a one-second servo ring in shared memory.
+It calibrates cameras, controls recording and replays saved episodes. WebGL 2 draws the measured and sent
+poses in the browser from a single download of the MuJoCo meshes and joint geometry.
 The page never writes to CAN. Its simulation view uses the current encoder mapping.
 
 ### Data and timing

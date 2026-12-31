@@ -1907,42 +1907,69 @@ def test_controller_flags_follow_the_active_action(monkeypatch, tmp_path):
     assert first["command"]["deadman"] and "deadman" not in second["command"]
 
 
-def test_diagnostics_renders_measured_and_sent_poses_only_on_request(monkeypatch):
+def test_diagnostics_exports_one_mujoco_scene_for_live_and_recorded_poses(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
+    import gzip
+    from unittest.mock import Mock
 
-    from src.robot.model import load_calibration
+    from src.robot.model import StationModel, load_calibration
     from webpage.station import app
 
-    q = np.deg2rad(load("policy")["ready_joints_deg"])
     monkeypatch.setattr(app, "read_state", lambda: dict(fresh=False))
+    monkeypatch.setattr(app, "station_mesh", Mock(wraps=app.station_mesh))
     station = app.create_app()
     assert "mapping" not in station.test_client().get("/state").json["robot"]
+    app.station_mesh.assert_not_called()
+    with ThreadPoolExecutor(2) as clients:
+        reply, other = clients.map(lambda _: station.test_client().get("/scene"), range(2))
+    app.station_mesh.assert_called_once()
+    assert reply.status_code == 200 and reply.headers["Content-Encoding"] == "gzip"
+    assert other.data == reply.data
+    header, raw = gzip.decompress(reply.data).split(b"\n", 1)
+    scene = json.loads(header)
+    vertices = np.frombuffer(raw, "<f4", scene["vertices"] * 6).reshape(-1, 6)
+    indices = np.frombuffer(raw, "<u4", offset=vertices.nbytes)
+    assert sum(part["count"] for part in scene["parts"]) == indices.size
+    assert indices.max() == len(vertices) - 1
+    assert scene["offsets"] == load_calibration()["applied_offsets_rad"]
 
-    def pose(joints, jaw=0.04):
-        return ",".join(map(str, [*joints, jaw]))
-
-    def image(params):
-        reply = station.test_client().get("/render", query_string=params)
-        assert reply.status_code == 200 and reply.mimetype == "image/jpeg"
-        pixels = cv2.imdecode(np.frombuffer(reply.data, np.uint8), cv2.IMREAD_COLOR)
-        assert pixels.shape == (480, 960, 3)
-        return reply.data, json.loads(reply.headers["X-Frame"])
-
-    # Use independent request threads to exercise EGL context ownership.
-    requests = [
-        dict(pose=pose(q), sent=pose(q + 0.03)),
-        dict(pose=pose(q)),
-        dict(pose=pose(q, 0.08)),
-        dict(pose=pose(q), azimuth=45),
-        dict(pose=pose(q), offsets="0,0,0,0,0,0"),
-    ]
-    with ThreadPoolExecutor(max_workers=3) as clients:
-        frames = list(clients.map(image, requests))
-    assert len({jpeg for jpeg, _ in frames}) == len(requests)
-    for key, angles in (("measured", q), ("commanded", q + 0.03)):
-        np.testing.assert_allclose(frames[0][1][key]["tcp"], tcp_kinematics(angles)[0][:3, 3], atol=1e-9)
-    raw = q - load_calibration()["applied_offsets_rad"]
-    np.testing.assert_allclose(frames[-1][1]["measured"]["tcp"], tcp_kinematics(raw)[0][:3, 3], atol=1e-9)
+    # Check the exported pivots and every mesh against MuJoCo with both jaw slides and recorded offsets.
+    station = StationModel(xml=arm_xml(table=True, calibrated=False))
+    q = np.deg2rad(load("policy")["ready_joints_deg"])
+    for joints, jaw, offsets in [(q, 0.04, scene["offsets"]), (q + 0.03, 0.08, np.zeros(6))]:
+        station.place(joints + offsets, jaw)
+        transforms = [np.eye(4)]
+        for parent, joint in zip(scene["parents"][1:], scene["joints"][1:]):
+            delta = np.eye(4)
+            if joint >= 0:
+                axis = np.array(scene["axes"][joint])
+                if joint < 6:
+                    anchor = np.array(scene["anchors"][joint])
+                    delta[:3, :3] = Rotation.from_rotvec(axis * (joints[joint] + offsets[joint])).as_matrix()
+                    delta[:3, 3] = anchor - delta[:3, :3] @ anchor
+                else:
+                    delta[:3, 3] = axis * (jaw / 2 if joint == 6 else -jaw / 2)
+            transforms.append(transforms[parent] @ delta)
+        tcp = transforms[scene["tool"]] @ [*scene["tcp"], 1]
+        np.testing.assert_allclose(tcp[:3], station.data.site("tcp").xpos, atol=1e-9)
+        saved_tip = [0.025, 0.034, 0.153, 1]
+        rest = np.array(scene["tool_frame"]) @ saved_tip
+        replay = transforms[scene["tool"]] @ [*rest, 1]
+        tool = scene["tool"]
+        expected_tip = station.data.xpos[tool] + station.data.xmat[tool].reshape(3, 3) @ saved_tip[:3]
+        np.testing.assert_allclose(replay[:3], expected_tip, atol=1e-9)
+        for part in scene["parts"]:
+            body = part["body"]
+            if body == 0:
+                continue
+            geom = station.model.body_geomadr[body]
+            mesh = station.model.geom_dataid[geom]
+            faces = station.model.mesh_faceadr[mesh]
+            source = station.model.mesh_vertadr[mesh] + station.model.mesh_face[faces, 0]
+            expected = station.data.geom_xmat[geom].reshape(3, 3) @ station.model.mesh_vert[source]
+            vertex = vertices[indices[part["first"]], :3]
+            mapped = transforms[body] @ [*vertex, 1]
+            np.testing.assert_allclose(mapped[:3], expected + station.data.geom_xpos[geom], atol=1e-7)
 
 
 def test_replay_locates_a_later_episode_in_shared_video_and_serves_ranges(tmp_path, monkeypatch):

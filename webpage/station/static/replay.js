@@ -64,21 +64,21 @@
         const current = () => path === url && slider.value === index && camera === view.value && kind === mode
             && video.paused && tab() === "replay";
         try {
-            let image;
             if (clip.sensors) {
                 const {sample} = await stationRequest(url + "/sensors/" + index);
                 if (!current()) return;
                 showSensors(sample, sample.cameras[camera]);
                 if (kind === "arm") {
-                    const offsets = sample.pose_calibration.applied_offsets_rad;
-                    image = await frame("/render?pose=" + pose(sample.arm) + "&offsets=" + offsets);
+                    showPose(sample.arm, sample.pose_calibration.applied_offsets_rad, sample.tcp_offset);
+                    $("replay-status").textContent = "MuJoCo · recorded joint angles · Double-click to reset";
                 }
             }
-            if (kind === "depth") image = await frame(url + "/depth/" + camera + "/" + index);
-            if (!image || !current()) return;
+            if (kind !== "depth") return;
+            const image = await frame(url + "/depth/" + camera + "/" + index);
+            if (!current()) return;
             display(still, image.blob);
-            $("replay-status").textContent = kind === "arm" ? "MuJoCo · recorded joint angles"
-                : "Depth · 0 – " + Math.round(image.meta.far_mm) + " mm · black is invalid";
+            $("replay-status").textContent = "Depth · 0 – " + Math.round(image.meta.far_mm)
+                + " mm · black is invalid";
         } catch (error) {
             if (current()) empty(error.message);
         }
@@ -99,6 +99,7 @@
         video.play().catch(error => empty(error.message));
     };
     function displayMode(next) {
+        if (mode === "arm") showPose(null);
         mode = next;
         video.hidden = mode !== "rgb";
         still.hidden = true;

@@ -17,20 +17,23 @@
   Episode task 单独填指令。在 Chrome/Linux 按 Alt+R 或点击 Record episode，再按一次 Save episode。
   [主臂的回车和 Quest 的左握键](../data_collection/README.md)也可以开始和保存。页面从录制服务读取实际状态。
   `POST /recording` 只接受 `{"action":"start","label":"Reach","dataset":"Session01"}` 或 `{"action":"stop"}`。其他动作返回 400。
-- Diagnostics 用 MuJoCo 在测绘的桌面上显示实测姿态和夹爪，拖动或按方向键旋转视角，滚轮或加减按钮缩放。
+- Diagnostics 用 WebGL 2 绘制 MuJoCo 的机械臂、夹爪和实测桌面，拖动或按方向键旋转视角，滚轮或加减按钮缩放。
   Overlay sent pose 叠加同一拍已下发的橙色半透明姿态。TCP 在基座坐标系中以 mm 显示。
   伺服频率由同一数据流的序号增量除以指令时间差得到。无数据的字段显示破折号。
-- 仅在请求 `GET /render` 时启动一个 EGL 渲染线程，后续复用同一模型和上下文。输入 `pose` 及可选的
-  `sent` 均为逗号分隔的六个编码器角度（rad）和夹爪开度（m）。可传入录制时的六个 `offsets`（rad），
-  省略时用工位配置。方位角 `azimuth` 和仰角 `elevation` 单位为度，`distance` 单位为 m。
-  例如 `/render?pose=0,1,-1,1,0,0,0.04` 返回 JPEG，`X-Frame` 中的 TCP 坐标单位为 m。渲染不执行控制或动力学步进。
+- Diagnostics 和 Replay 共用一个 WebGL 2 画布。首次显示机械臂时，网页服务用独立进程编译 MuJoCo 场景。
+  导出后进程退出，网页服务只保留 gzip 压缩的网格和运动学参数。更改桌面、TCP 或编码器偏移后重启网页服务并刷新页面。
+  浏览器根据六轴实测角度和偏移量（rad）、夹爪总开度（m）计算各连杆和 TCP 的位置，姿态或视角变化时才绘制。
+  视角操作和姿态叠加都在浏览器内完成，不执行控制或动力学步进。
+  `GET /scene` 解压后首行为 JSON，包含零姿态的轴、支点、TCP（基座系，m）、link6 到基座的 3×4 变换、偏移量及网格索引范围。
+  后续为 `vertices` 个小端 float32 六元组（XYZ，单位 m，及单位法向量）和小端 uint32 三角形顶点索引。
+  查看场景参数可运行 `curl -s --compressed http://127.0.0.1:5001/scene | sed -n '1p'`。
 - [标定操作和单位](../src/README.md#接口)见相机说明。触点法只用于固定视角。开始时拍下参考图，
   黄色标记提示下一点。检验点改变腕部角度。Check board position 只检查板与相机的相对位置，
   不复验探针和基座的几何关系。手眼标定的 Verify applied calibration 使用新姿态。两者均不改标定。应用结果时序列号仅留在本地会话。
 - Replay 默认选中数据集中最近的回合，编号从 0 开始。浏览器须支持 AV1。页面依据各路视频的
   `from_timestamp` 和数据集 fps 定位并通过 HTTP Range 取原始视频。Inspect depth 按同一回合帧号读取单路，
   热力图颜色从近到远，黑色表示无效，显示的最大值单位为 mm。
-  暂停或逐帧查看时显示该帧的关节、夹爪和相机记录。Inspect in MuJoCo 使用录制时的关节读数、夹爪开度和编码器偏移量，
+  暂停或逐帧查看时显示该帧的关节、夹爪和相机记录。Inspect in MuJoCo 使用录制时的关节读数、夹爪开度、编码器偏移量和 TCP 偏移量，
   桌面和机器人模型使用当前配置。Camera parameters 展开相机内外参，未标定时显示 Not calibrated。
   早期没有传感器文件的回合仍可播放 RGB 和已有的深度。定量分析用[原始深度](../data_collection/README.md#可选深度)。
 
@@ -39,7 +42,7 @@
 页面隐藏时暂停轮询。Live 每路每秒最多请求 4 次 JPEG，总览按录制宽度缩放，单路放大请求原尺寸。
 `GET /camera/<camera>/frame` 和 `GET /calibration/frame` 返回二进制 JPEG，`X-Frame` 含 JSON 元数据。
 状态每 0.5 秒刷新，录制状态每秒刷新。标定只取所选相机，触点参考图只取一次。
-诊断和回看都不请求实时画面。MuJoCo 和 Parquet 分别在首次渲染和读取回合时加载，站点页不加载模型权重。
+诊断和回看都不请求实时画面。读取回合时才加载 Parquet，站点页不加载模型权重。
 
 ## Quest
 

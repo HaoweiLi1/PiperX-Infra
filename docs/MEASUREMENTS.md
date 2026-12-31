@@ -78,22 +78,13 @@ the savings. A separate test round-tripped all 65,536 codes and the previous byt
 
 ## Station preview · 2026-12-31
 
-A synthetic 30 Hz test used three native-size camera caches, high-entropy RGB, and sloped depth with noise.
-Two five-second runs, without and with preview, each saved 151 samples including the initial frame.
-All 453 depth maps per run matched bit for bit. Compressed depth took 51.5% of raw bytes on this input.
-The Flask test client requested each RGB view at 4 Hz and state at 2 Hz. Preview response construction
-took 2.12 ms median and 3.58 ms p95 over 60 requests. The requesting thread used 2.60% of one core.
-The mock servo tick interval p95 was 5.028 ms without preview and 5.082 ms with it. Earlier pairs
-gave 5.024 and 5.026 ms, then 5.097 and 5.023 ms. These short runs cannot resolve a small latency effect.
-They exclude USB traffic, HTTP transport and browser decoding. In a fresh process loading the page and requesting
-state and calibration status, peak RSS fell from 265 to 121 MiB by deferring simulation and solver imports.
-
-A named recording with all three depth views, camera metadata and servo feedback saved 151 ticks in
-five seconds at 30 Hz. All 453 depth images matched on reload, including each view's corresponding
-sensor sequence. A separate 150-frame run spent 0.16 ms median and 0.31 ms p95 writing sensor rows.
-The on-demand MuJoCo view used about 122 MiB RSS before the first render and 582 MiB after EGL
-initialization. The first request took about 565 ms and 120 warm frames took about 3 ms median.
-These measurements used a local Flask test client and synthetic device inputs.
+The station process used 125,064 KiB before the first mesh request and 128,744 KiB afterwards.
+Export ran in a temporary process. The first request took 0.517 s and a cached request took
+0.215 ms with the Flask test client. The prior EGL path kept about 582 MiB resident.
+Headless Chrome with software WebGL 2 fetched one 2,932,742-byte compressed scene across live
+diagnostics and replay. Comparing 25 poses and two TCP offsets against MuJoCo gave
+maximum pivot, slide and TCP position error of 2.32e-8 m. The browser test covered orbit, zoom, reset, sent-pose overlay,
+recorded calibration and playback. It excludes network transport and a physical display.
 
 ## Model client timing · 2026-12-31
 

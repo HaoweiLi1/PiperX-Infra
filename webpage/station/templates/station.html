@@ -84,8 +84,8 @@
             </div>
             <div id="viewport">
                 <span id="map-origin" role="status">Waiting for feedback</span>
-                <img id="arm-map" alt="PiPER-X, gripper and tabletop at the measured pose"
-                     draggable="false" tabindex="0" hidden>
+                <canvas id="arm-map" width="960" height="480" tabindex="0" hidden
+                        aria-label="PiPER-X, gripper and tabletop at the measured pose"></canvas>
             </div>
             <div class="map-key mono">
                 <span id="tcp"></span>
@@ -98,7 +98,7 @@
             <div class="heading"><h2 id="replay-title">Episode replay</h2><span id="clip-info" class="mono"></span></div>
             <div class="screen">
                 <video id="clip" playsinline muted preload="metadata"></video>
-                <img id="depth-still" hidden alt="Depth or arm pose at the selected frame">
+                <img id="depth-still" hidden alt="Depth at the selected frame">
                 <p id="empty" role="status">Choose a saved episode</p>
             </div>
             <div id="transport">

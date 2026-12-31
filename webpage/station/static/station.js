@@ -106,64 +106,67 @@ function renderArm(link, robot) {
     $("source").textContent = r ? "Jaw · Target / sent / actual   " +
         [cmd.target_gripper_opening_m, cmd.gripper_opening_m, r.gripper_opening_m]
             .map(value => number(value, 1000)).join(" / ") + " mm" : "";
-    measured = r;
-    updateScene();
+    showPose(r);
 }
 
 const scene = $("arm-map"), overlay = $("overlay");
-const pose = sample => [...sample.joint_positions_rad, sample.gripper_opening_m].join(",");
-let measured, defaults, camera, requested, displayed, rendering = false;
+const defaults = {azimuth: 113, elevation: -23, distance: 1.12};
+let camera = {...defaults}, measured, offsets, tcpOffset, renderer, pending, displayed;
 
-function updateScene() {
-    if (!measured) {
-        requested = displayed = null;
+function showPose(sample, calibration, tool) {
+    measured = sample;
+    offsets = calibration;
+    tcpOffset = tool;
+    const parent = tab() === "replay" ? $("clip").parentNode : $("viewport");
+    if (scene.parentNode !== parent) {
+        parent.append(scene);
+        camera = {...defaults};
+    }
+    if (!sample) {
         scene.hidden = true;
         $("map-origin").textContent = "Waiting for feedback";
         $("tcp").textContent = "";
+        displayed = null;
         return;
     }
-    const params = new URLSearchParams({pose: pose(measured), ...camera});
-    if (overlay.getAttribute("aria-pressed") === "true") params.set("sent", pose(measured.command));
-    requested = "/render?" + params;
-    drawScene();
+    updateScene();
 }
 
-// Keep only the latest camera and arm pose while an image is in flight.
-async function drawScene() {
-    if (rendering || requested === displayed || !requested || document.hidden || tab() !== "diagnostics") return;
-    rendering = true;
-    const url = requested;
-    if (scene.hidden) $("map-origin").textContent = "Rendering station…";
-    try {
-        const {meta, blob} = await frame(url);
-        if (!requested) return;
-        display(scene, blob);
-        $("map-origin").textContent = "";
-        displayed = url;
-        defaults ??= meta.camera;
-        const mm = meta.measured.tcp.map(x => number(x, 1000));
-        $("tcp").textContent = "TCP · X " + mm[0] + "   Y " + mm[1] + "   Z " + mm[2] + " mm";
-    } catch (error) {
-        scene.hidden = true;
-        $("tcp").textContent = "";
-        $("map-origin").textContent = error.message;
-        displayed = null;
-    } finally {
-        rendering = false;
-        if (requested !== url) requestAnimationFrame(drawScene);
-    }
+// Share one GPU context across tabs. Redraw on changed poses or camera input only.
+function updateScene() {
+    if (!measured || pending) return;
+    pending = requestAnimationFrame(async () => {
+        try {
+            if (scene.hidden) $("map-origin").textContent = "Loading station…";
+            renderer ??= import("./scene.js").then(module => module.renderer(scene));
+            const draw = await renderer;
+            if (!measured || !scene.parentNode.offsetWidth) return;
+            const live = tab() === "diagnostics";
+            const sent = live && overlay.getAttribute("aria-pressed") === "true" ? measured.command : null;
+            const angles = r => r && [r.joint_positions_rad, r.gripper_opening_m];
+            const key = JSON.stringify([angles(measured), angles(sent), offsets, tcpOffset, camera]);
+            if (displayed === key) return;
+            const mm = draw(measured, sent, offsets, tcpOffset, camera).map(x => number(x, 1000));
+            scene.hidden = false;
+            $("map-origin").textContent = "";
+            if (live) $("tcp").textContent = "TCP · X " + mm[0] + "   Y " + mm[1] + "   Z " + mm[2] + " mm";
+            displayed = key;
+        } catch (error) {
+            scene.hidden = true;
+            $(tab() === "replay" ? "replay-status" : "map-origin").textContent = error.message;
+        } finally {
+            pending = null;
+        }
+    });
 }
 
 function orbit(dx, dy) {
-    camera ??= {...defaults};
     camera.azimuth -= 180 * dx / scene.clientWidth;
     camera.elevation -= 180 * dy / scene.clientWidth;
     updateScene();
 }
 
 function zoom(direction) {
-    if (!defaults) return;
-    camera ??= {...defaults};
     camera.distance *= Math.exp(direction * 0.1);
     updateScene();
 }
@@ -185,14 +188,16 @@ scene.onkeydown = event => {
 };
 $("zoom-in").onclick = () => zoom(-1);
 $("zoom-out").onclick = () => zoom(1);
-$("reset-view").onclick = () => {
-    camera = null;
+$("reset-view").onclick = scene.ondblclick = () => {
+    camera = {...defaults};
     updateScene();
 };
 overlay.onclick = () => {
     overlay.setAttribute("aria-pressed", overlay.getAttribute("aria-pressed") === "false");
     updateScene();
 };
+
+document.addEventListener("viewchange", () => showPose(null));
 
 watch(async () => {
     try {
