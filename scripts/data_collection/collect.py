@@ -56,8 +56,8 @@ HINTS = {
 class Collection:
     """One teleoperation session: the arm, its policy, the episode markers and the recorder's state."""
 
-    def __init__(self, arm: ArmMotion, policy: Policy, task: str):
-        self.arm, self.policy, self.task = arm, policy, task
+    def __init__(self, arm: ArmMotion, policy: Policy, task: str, dataset: str | None = None):
+        self.arm, self.policy, self.task, self.dataset = arm, policy, task, dataset
         self.leave = threading.Event()  # Set when the program ends.
         self.message = ""
         self.recording = "recorder not reachable"  # The recorder's state, read from it.
@@ -97,7 +97,7 @@ class Collection:
         """
         try:
             closing = recorder_client.status()["recording"]["state"] == "recording"
-            reply = recorder_client.stop() if closing else recorder_client.start(self.task)
+            reply = recorder_client.stop() if closing else recorder_client.start(self.task, self.dataset)
         except OSError as error:
             self.message = f"Recorder not reachable: {error}"
             self.notify("failed")
@@ -130,8 +130,8 @@ class LeaderCollection(Collection):
     It is its own policy: the leader's action is sent only while following.
     """
 
-    def __init__(self, arm: ArmMotion, leader: LeaderArm, task: str):
-        super().__init__(arm, self, task)
+    def __init__(self, arm: ArmMotion, leader: LeaderArm, task: str, dataset: str | None = None):
+        super().__init__(arm, self, task, dataset)
         self.leader, self.period_s = leader, leader.period_s
         self.tolerance = float(np.deg2rad(load("teleop")["leader"]["align_tolerance_deg"]))
         self.phase = "waiting"
@@ -217,8 +217,8 @@ class QuestCollection(Collection):
     HAPTICS = {"started": (0.7, 150), "ended": (0.7, 80), "failed": (1.0, 300)}
     policy: QuestPolicy
 
-    def __init__(self, arm: ArmMotion, policy: QuestPolicy, task: str, *, simulation: bool):
-        super().__init__(arm, policy, task)
+    def __init__(self, arm: ArmMotion, policy: QuestPolicy, task: str, *, simulation: bool, dataset: str | None = None):
+        super().__init__(arm, policy, task, dataset)
         self.simulation = simulation
 
     def notify(self, name: str) -> None:
@@ -292,7 +292,7 @@ class QuestCollection(Collection):
         )
 
 
-def run_quest(backend: str, task: str) -> None:
+def run_quest(backend: str, task: str, dataset: str | None) -> None:
     """Run one Quest 3 session until Ctrl-C."""
     settings = load("teleop")
     home = np.deg2rad(np.asarray(settings["home"]["joints_deg"], float))
@@ -307,12 +307,13 @@ def run_quest(backend: str, task: str) -> None:
     vr.start()
     print(f"Headset page: {vr.url}  (arm: {backend})", flush=True)
     try:
-        QuestCollection(arm, QuestPolicy(teleop, vr), task, simulation=backend != "real").run()
+        session = QuestCollection(arm, QuestPolicy(teleop, vr), task, simulation=backend != "real", dataset=dataset)
+        session.run()
     finally:
         vr.stop()
 
 
-def run_leader(backend: str, task: str) -> None:
+def run_leader(backend: str, task: str, dataset: str | None) -> None:
     """Run one leader-arm session until Ctrl-C; the leader is read from its CAN interface."""
     from src.robot.dual_feedback import DualFeedback
 
@@ -320,7 +321,7 @@ def run_leader(backend: str, task: str) -> None:
     feedback = DualFeedback(settings["leader"]["timeout_s"])
     arm = open_arm("teleop", backend, np.deg2rad(settings["home"]["joints_deg"]), settings["gripper"]["open_m"])
     try:
-        LeaderCollection(arm, LeaderArm(feedback.read_leader, arm.joint_limits, arm.gripper_max_m), task).run()
+        LeaderCollection(arm, LeaderArm(feedback.read_leader, arm.joint_limits, arm.gripper_max_m), task, dataset).run()
     finally:
         feedback.close()
 
@@ -333,9 +334,10 @@ def main() -> None:
     parser.add_argument(
         "--task", default="teleoperation", help="task text stored with every recorded episode"
     )
+    parser.add_argument("--dataset", help="recording name under datasets/original; defaults to the arm type")
     args = parser.parse_args()
     backend = "real" if args.arm == "real" else "sim"
-    (run_leader if args.input == "leader" else run_quest)(backend, args.task)
+    (run_leader if args.input == "leader" else run_quest)(backend, args.task, args.dataset)
 
 
 if __name__ == "__main__":

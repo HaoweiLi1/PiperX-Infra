@@ -55,6 +55,10 @@ class _Intrinsic(ct.Structure):
         ("height", ct.c_int16),
     ]
 
+    def pixels(self):
+        """Read SDK intrinsics in pixel units."""
+        return {name: getattr(self, name) for name, _ in self._fields_}
+
 
 class _Distortion(ct.Structure):
     """SDK OBCameraDistortion: radial k1-k6 and tangential p1, p2 coefficients."""
@@ -74,6 +78,14 @@ class _CameraParam(ct.Structure):
         ("trans", ct.c_float * 3),
         ("isMirrored", ct.c_bool),
     ]
+
+    def registered_optics(self):
+        """Return the SDK parameters after depth-to-colour alignment, before the station rotates the image."""
+        return dict(intrinsics=self.depthIntrinsic.pixels(),
+                    distortion={name: getattr(self.depthDistortion, name) for name, _ in _Distortion._fields_},
+                    rgb_distortion={name: getattr(self.rgbDistortion, name) for name, _ in _Distortion._fields_},
+                    rotation_depth_to_rgb=list(self.rot), translation_depth_to_rgb_mm=list(self.trans),
+                    mirrored=self.isMirrored)
 
 
 _SIGNATURES = {
@@ -298,7 +310,8 @@ class ColorCamera:
         c, d = param.rgbIntrinsic, param.rgbDistortion
         if (c.width, c.height) != (width, height):
             raise ValueError(f"Color intrinsics are for {c.width}x{c.height}, stream is {width}x{height}")
-        self.intrinsics = {name: getattr(c, name) for name, _ in _Intrinsic._fields_}
+        self.intrinsics = c.pixels()
+        self.registered_depth = param.registered_optics() if self.depth_pairing else None
         # ROS plumb_bob / OpenCV order: k1, k2, p1, p2, k3.
         self.distortion = [d.k1, d.k2, d.p1, d.p2, d.k3]
 
@@ -387,13 +400,17 @@ def frame_payload(frame, camera, settings, clock_offset, stream_id) -> tuple[np.
         clock="sdk_host_realtime_us",
         device=device_info.get("name", "Orbbec camera") + " RGB",
         device_info=device_info,
+        configured_serial=settings.get("device_serial"),
         color_controls=camera.color_controls,
         transport=f"Orbbec SDK {getattr(camera, 'sdk_version', 'unknown')} ctypes",
         fps=settings["fps"],
         sdk_timestamp_us=frame["color_stamp_us"],
         device_timestamp_us=frame.get("color_device_stamp_us"),
         received_monotonic_s=frame["color_stamp_us"] / 1e6 + clock_offset,
-        calibration=dict(source="Orbbec SDK factory colour intrinsics", rgb=intrinsic, rgb_distortion=distortion),
+        calibration=dict(source="Orbbec SDK factory colour intrinsics", rgb=intrinsic, rgb_distortion=distortion,
+                         native_rgb=dict(camera.intrinsics, width=width, height=height),
+                         native_distortion=camera.distortion,
+                         registered_depth=getattr(camera, "registered_depth", None)),
     )
     if "depth_raw" in frame:
         raw = frame["depth_raw"]

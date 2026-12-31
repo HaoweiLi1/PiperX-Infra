@@ -47,7 +47,9 @@
 关节在已有到位公差内可以起步（第一拍只有 0.018°，小于部分编码器的一个刻度）。指令已领先且要继续向前时，
 实测位置须向指令推进，否则该轴按原加速度减速到停。夹爪从实测开度走一拍后同样看开度反馈。
 每个关节和夹爪分别按位置变化估计反馈节奏。取相邻两次变化间隔的较短者，首次按一拍计算。
-重复帧和编码器刻度之间的相同读数不续期。持续同向漂移也会被读成运动，此处不做接触判断。
+重复帧和编码器刻度之间的相同读数不续期。该规则只看变化的方向和间隔，不看推进的距离。
+时间间隔不均匀会引起减速，同向漂移、慢速移动或不断刷新极值的噪声可能让指令走到完整目标。
+[合成测量](../docs/MEASUREMENTS.md)给出复现条件。这一判据不能确认是否发生接触。
 向实测位置回退不受阻。反馈不动时仍会有起步和刹车行程，保持中的轴不会因收到下一段相同预测重新起步。
 `target_rad` 保留策略请求，`command_rad` 记录经过伺服处理的下发值。减速过程仍按实际下发速度计算。
 带前馈的目标接近 URDF 边界时，按现有加速度和剩余距离计算能及时停下的速度。下面任一情况都刹停并保持位姿和夹持，同时继续发送
@@ -131,8 +133,8 @@ READY 和实时指令都用它。
 **相机。**
 
 - 三台相机（两台 Gemini 335L 和腕部 DaBai，都是 Orbbec）接在同一台电脑上：`camera.yaml` `cameras` 里一项，对应一个采集进程（`camera_worker.py`）。
-  它按本机 `config/camera_serials.yaml` 的序列号打开设备，默认采集彩色流。选用[深度](../data_collection/README.md#可选深度)时，
-  对应相机同时采集已对齐的 uint16 深度。每个进程持有独占锁 `logs/runtime/camera_<id>.lock`，把画面写进共享内存缓存
+  它按本机 `config/camera_serials.yaml` 的序列号打开设备，默认三台同时采集 RGB 和[配准的 uint16 深度](../data_collection/README.md#可选深度)。
+  每个进程持有独占锁 `logs/runtime/camera_<id>.lock`，把画面写进共享内存缓存
   （`cameras.<id>.cache`）。录制、页面等任意多个进程同时读缓存，从不打开设备。
 - 设备断开或不出帧时，缓存里写明原因，进程重新打开设备；连续 `capture.max_failed_opens` 次打开都没有一帧就退出，
   由 systemd 再启动。各相机互不影响。
@@ -167,7 +169,7 @@ READY 和实时指令都用它。
 `config/` 顶层，每个键带单位注释。`config/tabletop.yaml` 是实测的桌面，碰撞模型读它（`src.robot.model.bounds`）。路径取自 `src.utils.paths`：
 `REPO_ROOT`、`CONFIG_DIR`、`LOGS_DIR`（运行输出，`RUNTIME_DIR` 在其下）、`DATASETS_DIR` 下的 `ORIGINAL_DIR`（录制）和
 `REFINED_DIR`（导出和处理后的数据）、`WEIGHTS_DIR`（权重，其下 `HF_HOME` 是下载缓存，`FINETUNED_DIR` 是微调结果）。
-`src.utils.paths.record_path` 生成 `MMDD_HHMM` 命名的新目录或文件。`utils/` 只依赖标准库、NumPy 和 PyYAML。
+`src.utils.paths.record_path` 生成 `MMDD_HHMM` 命名的新目录或文件。`utils/dataset.py` 在读取传感器或深度数据时加载 PyArrow。
 
 ## 怎么运行
 

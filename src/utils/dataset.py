@@ -112,3 +112,36 @@ def read_depth(root: Path, episode: int, frame: int, *, view: str | None = None)
             raw = planes.reshape(2, -1).T.copy().view("<u2")
             samples[view] = raw.reshape(intrinsic["height"], intrinsic["width"]), info
         return samples
+
+
+def sensor_path(root: Path, episode: int) -> Path:
+    """Indexed telemetry and camera provenance of a station recording, independent of depth."""
+    return root / "sensors" / f"episode-{episode:06d}.arrow"
+
+
+def read_sensors(root: Path, episode: int, frame: int) -> dict:
+    """Read one recording tick and its original calibration without loading RGB or depth pixels."""
+    import pyarrow as pa
+
+    with pa.memory_map(str(sensor_path(root, episode)), "r") as source:
+        reader = pa.ipc.open_file(source)
+        station = json.loads(reader.schema.metadata[b"station"])
+        sample = json.loads(reader.get_batch(frame).column("sample")[0].as_py())
+    for view, camera in sample["cameras"].items():
+        camera.update(station["cameras"][view])
+        optics = camera["intrinsics"]
+        camera["recorded_intrinsics"] = None
+        if optics:
+            height, width = camera["recorded_shape"]
+            x, y = width / optics["width"], height / optics["height"]
+            # OpenCV resize maps pixel centres, including the half-pixel shift of the principal point.
+            camera["recorded_intrinsics"] = dict(width=width, height=height, fx=x * optics["fx"], fy=y * optics["fy"],
+                                                 cx=x * (optics["cx"] + 0.5) - 0.5, cy=y * (optics["cy"] + 0.5) - 0.5)
+        calibration = camera["calibration"]
+        camera["T_reference_upright"] = None
+        if calibration and camera["rotation_deg"] is not None:
+            transform = np.asarray(calibration["extrinsics"]["T_reference_camera"])
+            if camera["rotation_deg"] == 180:
+                transform = transform @ np.diag([-1, -1, 1, 1])
+            camera["T_reference_upright"] = transform.tolist()
+    return dict(station, **sample, frame_index=frame)

@@ -1,6 +1,6 @@
-# Episode recording (data_collection): one LeRobot dataset (format v3.0) per arm kind, one episode per
+# Episode recording (data_collection): one LeRobot dataset (format v3.0) per name, one episode per
 # start and stop. The datasets are written under datasets/original (src.utils.paths.ORIGINAL_DIR).
-# Dataset names by the arm the servo drives. Simulated-arm episodes exercise the pipeline and never join the
+# Default names by the arm the servo drives. Simulated-arm episodes exercise the pipeline and never join the
 # real-arm dataset.
 datasets:
   real: real
@@ -25,6 +25,6 @@ images:
   fixed: fixed_gemini335l
   alternate: alternate_gemini335l
   wrist: dabai
-# Save registered depth for these views, e.g. [fixed, alternate, wrist]. Restart cameras and recorder after edits.
+# Record all three registered depth views. Use [] for RGB only. Restart cameras and recorder after edits.
 # Full-resolution uint16 SDK codes and millimetres per code, lossless Zstandard, original episodes only.
-depth_views: []
+depth_views: [fixed, alternate, wrist]

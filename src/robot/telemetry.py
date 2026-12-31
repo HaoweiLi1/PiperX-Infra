@@ -49,6 +49,7 @@ class ServoTelemetry:
             gripper_opening_m=row["command_gripper_m"],
             gripper_force_n=row["command_gripper_force_n"],
             target_joint_positions_rad=row["target_rad"],
+            target_gripper_opening_m=row["target_gripper_m"],
             **self.details,
         )
         sample = dict(
@@ -62,6 +63,7 @@ class ServoTelemetry:
             gripper_force_n=row["measured_gripper_force_n"],
             gripper_enabled=row["gripper_enabled"],
             tracking_error_rad=row["tracking_error_rad"],
+            fault=row["fault"],
             command=command,
         )
         self.rows.append(_JSON.encode(sample).encode())

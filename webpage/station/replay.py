@@ -2,19 +2,21 @@
 
 import json
 
-from flask import abort, jsonify, make_response, send_file
+from flask import abort, jsonify, make_response, send_file, url_for
 
-from src.utils.config import load
-from src.utils.dataset import depth_views, read_depth
-from src.utils.paths import ORIGINAL_DIR
+from src.utils.dataset import depth_views, read_depth, read_sensors, sensor_path
+from src.utils.paths import ORIGINAL_DIR, recording_path
 
 
-def dataset(kind):
-    """Resolve one of the station's configured original datasets."""
-    name = load("recording")["datasets"].get(kind)
-    if name is None:
+def dataset(name):
+    """Resolve a named LeRobot recording, including the original real and simulated directories."""
+    try:
+        root = recording_path(ORIGINAL_DIR, name)
+    except ValueError:
+        abort(404)
+    if not root.is_dir():
         abort(make_response(jsonify(ok=False, error="Unknown dataset"), 404))
-    return ORIGINAL_DIR / name
+    return root
 
 
 def episode_row(root, index, keys):
@@ -38,15 +40,13 @@ def install_replay_routes(app, depth_preview):
     @app.get("/episodes")
     def datasets():
         counts = {}
-        for kind in load("recording")["datasets"]:
-            info = dataset(kind) / "meta/info.json"
-            if info.is_file():
-                counts[kind] = json.loads(info.read_text())["total_episodes"]
+        for info in sorted(ORIGINAL_DIR.glob("*/meta/info.json")):
+            counts[info.parents[1].name] = json.loads(info.read_text())["total_episodes"]
         return jsonify(ok=True, datasets=counts)
 
-    @app.get("/episodes/<kind>/<int:index>")
-    def episode(kind, index):
-        root = dataset(kind)
+    @app.get("/episodes/<name>/<int:index>")
+    def episode(name, index):
+        root = dataset(name)
         info = json.loads((root / "meta/info.json").read_text())
         keys = [k for k in info["features"] if k.startswith("observation.images.")]
         row = episode_row(root, index, keys)
@@ -55,19 +55,25 @@ def install_replay_routes(app, depth_preview):
             view = key.split(".")[-1]
             base = f"videos/{key}/"
             chunk, file = row[base + "chunk_index"], row[base + "file_index"]
-            videos[view] = dict(url=f"/videos/{kind}/{view}/{chunk}/{file}", start_s=row[base + "from_timestamp"])
+            url = url_for("video", name=name, view=view, chunk=chunk, file=file)
+            videos[view] = dict(url=url, start_s=row[base + "from_timestamp"])
         depth = depth_views(root, index)
         return jsonify(ok=True, fps=info["fps"], frames=row["length"], task=row["tasks"][0],
-                       videos=videos, depth_views=depth)
+                       videos=videos, depth_views=depth, sensors=sensor_path(root, index).is_file(),
+                       robot_type=info.get("robot_type"))
 
-    @app.get("/videos/<kind>/<view>/<int:chunk>/<int:file>")
-    def video(kind, view, chunk, file):
-        root = dataset(kind)
+    @app.get("/episodes/<name>/<int:index>/sensors/<int:frame>")
+    def sensors(name, index, frame):
+        return jsonify(ok=True, sample=read_sensors(dataset(name), index, frame))
+
+    @app.get("/videos/<name>/<view>/<int:chunk>/<int:file>")
+    def video(name, view, chunk, file):
+        root = dataset(name)
         info = json.loads((root / "meta/info.json").read_text())
         path = info["video_path"].format(video_key="observation.images." + view, chunk_index=chunk, file_index=file)
         return send_file(root / path, conditional=True)
 
-    @app.get("/episodes/<kind>/<int:index>/depth/<view>/<int:frame>")
-    def depth(kind, index, view, frame):
-        raw, metadata = read_depth(dataset(kind), index, frame, view=view)[view]
+    @app.get("/episodes/<name>/<int:index>/depth/<view>/<int:frame>")
+    def depth(name, index, view, frame):
+        raw, metadata = read_depth(dataset(name), index, frame, view=view)[view]
         return depth_preview(raw, metadata)

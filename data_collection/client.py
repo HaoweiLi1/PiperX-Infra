@@ -37,9 +37,9 @@ def status() -> dict:
     return request_json(URL + "/status", None, timeout=2.0)
 
 
-def start(label: str) -> dict:
-    """Ask the service to open one episode with this task text."""
-    return request_json(URL + "/start", dict(label=label), timeout=CONTROL_TIMEOUT_S)
+def start(label: str, dataset: str | None = None) -> dict:
+    """Open an episode in the named dataset with this task text."""
+    return request_json(URL + "/start", dict(label=label, dataset=dataset), timeout=CONTROL_TIMEOUT_S)
 
 
 def stop() -> dict:

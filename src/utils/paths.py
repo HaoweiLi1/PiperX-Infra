@@ -13,7 +13,7 @@ LOGS_DIR = REPO_ROOT / "logs"
 RUNTIME_DIR = LOGS_DIR / "runtime"
 # Datasets live on the data drive; `datasets` is a link to ~/hdd1/PiperX-Infra/datasets.
 DATASETS_DIR = REPO_ROOT / "datasets"
-# Recorded data, only appended to: the recorder's LeRobot datasets real/ and simulated/.
+# Append-only LeRobot recordings, one directory per dataset.
 ORIGINAL_DIR = DATASETS_DIR / "original"
 # Everything derived from recordings: the training sets of scripts.data_collection.export.
 REFINED_DIR = DATASETS_DIR / "refined"
@@ -25,6 +25,13 @@ POLICY_CONTRACT = "policy_contract.json"  # Contract file stored next to a fine-
 EXTERNAL_DIR = REPO_ROOT / "external"  # Third-party source, registered in external/sources.json.
 URDF_PACKAGE_DIR = EXTERNAL_DIR / "agx_arm_urdf/piper_x"
 URDF_PATH = URDF_PACKAGE_DIR / "urdf/piper_x_description.urdf"
+
+
+def recording_path(root: Path, name: str) -> Path:
+    """Resolve a single dataset name under the recording root."""
+    if not isinstance(name, str) or not name.strip() or Path(name).name != name or name == "..":
+        raise ValueError("Enter one dataset name, without a path")
+    return root / name
 
 
 def record_path(directory: Path, suffix: str = "", now: datetime | None = None) -> Path:

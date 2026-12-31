@@ -10,19 +10,49 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2  # noqa: F401  Load the Conda JPEG library before LeRobot imports Pillow.
 import numpy as np
+import yaml
 from lerobot.datasets import LeRobotDataset
 
 from src.camera.cameras import CameraViews, Reader, StaleObservation
+from src.robot.model import load_calibration
 from src.utils.config import load
-from src.utils.dataset import ROBOT_TYPES, depth_path, features, validate_layout, view_shapes
-from src.utils.paths import ORIGINAL_DIR
+from src.utils.dataset import ROBOT_TYPES, depth_path, features, sensor_path, validate_layout, view_shapes
+from src.utils.paths import CONFIG_DIR, ORIGINAL_DIR, recording_path
 
 WRITER_THREADS_PER_VIEW = 4  # Image writer threads per view, as LeRobot's own recorder uses.
+
+
+def station_profile(images: dict, shapes: dict) -> dict:
+    """Snapshot the calibration in force when recording starts, including changes applied by the station page."""
+    cameras = yaml.safe_load((CONFIG_DIR / "camera.yaml").read_text())["cameras"]
+    views = {}
+    for view, camera in images.items():
+        settings = cameras[camera]
+        views[view] = dict(configured_camera_id=camera, mount=settings["mount"], recorded_shape=shapes[view],
+                           calibration=settings["calibration"])
+    return dict(recorded_at=datetime.now(timezone.utc).isoformat(), cameras=views,
+                pose_calibration=load_calibration(), tcp_offset=load("robot")["tcp_offset"])
+
+
+@contextmanager
+def sensor_writer(path: Path, station: dict):
+    """Index complete sensor readings by episode frame. Keep the calibration once in the Arrow header."""
+    import pyarrow as pa
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    schema = pa.schema({"sample": pa.string()}, metadata={"station": json.dumps(station)})
+    with pa.ipc.new_file(str(path), schema, options=pa.ipc.IpcWriteOptions(compression="zstd")) as writer:
+        def write(sample):
+            value = json.dumps(sample, separators=(",", ":"), allow_nan=False)
+            writer.write_batch(pa.record_batch([[value]], schema=schema))
+
+        yield write
 
 
 @contextmanager
@@ -109,7 +139,7 @@ def check_recording(path: Path, info: dict) -> set[Path]:
 
 
 class Recorder:
-    """Open and close episodes of one dataset; one episode at a time."""
+    """Append one episode at a time to the selected recording."""
 
     def __init__(self, readers: dict[str, Reader], read_robot: Callable[[], dict], root: Path,
                  settings: dict | None = None):
@@ -157,17 +187,24 @@ class Recorder:
         command = row["command"]
         if command["stream_id"] != stream:
             raise StaleObservation("Another control process took over the arm's rows")
+        sensors = dict(sample_monotonic_s=time.monotonic(), arm=row, cameras={})
         frame = self.views(row["joint_positions_rad"], row["gripper_opening_m"], row["received_monotonic_s"],
-                           depth_views=self.depth_shapes)
+                           depth_views=self.depth_shapes, cameras=sensors["cameras"])
+        frame["sensors"] = sensors
         frame["action"] = np.array([*command["joint_positions_rad"], command["gripper_opening_m"]], np.float32)
         return frame
 
-    def _open(self, simulated: bool):
-        """Return the dataset of this arm kind opened for one more episode, created on first use."""
-        name = self.settings["datasets"]["simulated" if simulated else "real"]
-        path = self.root / name
+    def _open(self, simulated: bool, name: str | None):
+        """Open the named recording or the configured default for this kind of arm."""
+        defaults = self.settings["datasets"]
+        default = defaults["simulated" if simulated else "real"]
+        if name is None:
+            name = default
+        path = recording_path(self.root, name)
+        if name != default and name in defaults.values():
+            raise ValueError(f"{name} is reserved for the other arm type")
         if self.dataset is not None:
-            if Path(self.dataset.root) == path:
+            if Path(self.dataset.root) == path and self.dataset.meta.robot_type == ROBOT_TYPES[simulated]:
                 return self.dataset
             self.dataset.finalize()
             self.dataset = None
@@ -193,7 +230,7 @@ class Recorder:
         self.dataset, self.episodes = dataset, dataset.num_episodes
         return dataset
 
-    def begin(self, task: str) -> Path:
+    def begin(self, task: str, dataset_name: str | None = None) -> Path:
         """Open an episode labelled `task`; every view and the arm must be fresh. Return the dataset's path."""
         with self.lock:
             if self.closed:
@@ -210,7 +247,8 @@ class Recorder:
                 row = self._row()
                 stream = row["command"]["stream_id"]
                 self._frame(row, stream)  # Refuse before a dataset is opened.
-                dataset = self._open(row["simulation"])
+                dataset = self._open(row["simulation"], dataset_name)
+                self.station = station_profile(self.settings["images"], self.shapes)
                 # Opening the dataset takes time. Start the frame clock with a fresh sample.
                 first = self._frame(self._row(), stream)
                 self.task, self.frames, self.last_error = task, 0, None
@@ -230,18 +268,24 @@ class Recorder:
 
         `collecting` tells whether to turn automatic garbage collection on again once no more samples are taken.
         """
+        sensors = sensor_path(Path(dataset.root), self.episodes)
+        outputs = [sensors]
         if self.depth_shapes:
-            output = depth_path(Path(dataset.root), self.episodes)
-            temporary = output.with_suffix(".tmp")
+            depth = depth_path(Path(dataset.root), self.episodes)
+            outputs.append(depth)
         try:
-            with depth_writer(temporary, self.depth_shapes) if self.depth_shapes else nullcontext() as write_depth:
-                self._sample(dataset, frame, stream, write_depth)
+            with ExitStack() as writers:
+                write_sensors = writers.enter_context(sensor_writer(sensors.with_suffix(".tmp"), self.station))
+                write_depth = None
+                if self.depth_shapes:
+                    write_depth = writers.enter_context(depth_writer(depth.with_suffix(".tmp"), self.depth_shapes))
+                self._sample(dataset, frame, stream, write_sensors, write_depth)
         except Exception as error:
             # A failed camera read once left a prefix that finish() then saved as a complete episode.
             self.last_error = f"Episode discarded: {error}"
             self.frames = 0
-            if self.depth_shapes:
-                temporary.unlink(missing_ok=True)
+            for output in outputs:
+                output.with_suffix(".tmp").unlink(missing_ok=True)
             dataset.clear_episode_buffer()
             if not isinstance(error, StaleObservation):
                 raise
@@ -253,8 +297,8 @@ class Recorder:
         try:
             dataset.save_episode()
             dataset.finalize()
-            if self.depth_shapes:
-                temporary.replace(output)
+            for output in outputs:
+                output.with_suffix(".tmp").replace(output)
             self.episodes = dataset.num_episodes
             self.dataset = None
         except (Exception, KeyboardInterrupt) as error:  # An encoder that got SIGINT raises the latter, without text.
@@ -266,10 +310,11 @@ class Recorder:
             dataset.clear_episode_buffer()
             raise
 
-    def _sample(self, dataset, frame: dict, stream: str, write_depth) -> None:
+    def _sample(self, dataset, frame: dict, stream: str, write_sensors, write_depth) -> None:
         """Use one tick and one cache read for the RGB, optional depth and arm data."""
         start_s = time.monotonic()
         while True:
+            write_sensors(frame.pop("sensors"))
             if write_depth:
                 write_depth(frame.pop("depth"))
             dataset.add_frame(dict(frame, task=self.task))

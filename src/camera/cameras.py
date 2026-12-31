@@ -16,7 +16,7 @@ from src.camera.camera import cache_dir, read_shared
 from src.utils.config import load
 from src.utils.dataset import observation, view_shapes
 
-Reader = Callable[..., tuple[np.ndarray, float] | tuple[np.ndarray, float, tuple[np.ndarray, dict]]]
+Reader = Callable[..., tuple[np.ndarray, float] | tuple[np.ndarray, float, dict]]
 
 
 class StaleObservation(ValueError):
@@ -29,18 +29,9 @@ def cache_readers() -> dict[str, Reader]:
         bgr, meta = read_shared(path, depth=depth)
         if not meta.get("ok", True):
             raise StaleObservation(meta["error"])
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        if depth:
-            if "depth" not in meta:
-                raise StaleObservation(f"No registered depth in {path}")
-            info = dict(
-                meta["depth"], camera_id=meta["camera_id"], stream_id=meta["stream_id"], sequence=meta["sequence"],
-                color_stamp_us=meta["sdk_timestamp_us"], color_device_stamp_us=meta["device_timestamp_us"],
-                color_monotonic_s=meta["received_monotonic_s"], rotation_deg=meta["rotation_deg"],
-                intrinsics=meta["calibration"]["rgb"], distortion=meta["calibration"]["rgb_distortion"],
-            )
-            return rgb, min(info["color_monotonic_s"], info["depth_monotonic_s"]), (meta["depth_raw"], info)
-        return rgb, meta["received_monotonic_s"]
+        if depth and "depth" not in meta:
+            raise StaleObservation(f"No registered depth in {path}")
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), meta["received_monotonic_s"], meta
 
     return {view: partial(read, cache_dir(camera)) for view, camera in load("recording")["images"].items()}
 
@@ -59,24 +50,43 @@ class CameraViews:
         """Read the same observation for a policy receiving a local servo row."""
         return self(row["measured_rad"], row["measured_gripper_m"], row["feedback_stamp_s"])
 
-    def __call__(self, joints_rad, opening_m: float, stamp_s: float, *, depth_views=()) -> dict:
+    def __call__(self, joints_rad, opening_m: float, stamp_s: float, *, depth_views=(), cameras=None) -> dict:
         now = time.monotonic()
         if now - stamp_s > self.max_age_s["arm"]:
             raise StaleObservation("The arm's feedback is stale")
         depth = dict.fromkeys(depth_views) if depth_views else None
-        frame = observation(self.read_images(depth), joints_rad, opening_m)
+        frame = observation(self.read_images(depth, cameras), joints_rad, opening_m)
         if depth:
             frame["depth"] = depth
         return frame
 
-    def read_images(self, depth: dict | None = None) -> dict[str, np.ndarray]:
+    def read_images(self, depth: dict | None = None, cameras: dict | None = None) -> dict[str, np.ndarray]:
         """Read fresh RGB at recording size, filling requested depth views at full sensor resolution."""
         images = {}
         for view, read in self.readers.items():
-            if depth is not None and view in depth:
-                picture, received_s, depth[view] = read(depth=True)
-            else:
-                picture, received_s = read()
+            paired = depth is not None and view in depth
+            picture, received_s, *details = read(depth=True) if paired else read()
+            if paired or cameras is not None:
+                meta = details[0] if details else {}
+                optics = meta.get("calibration", {})
+                info = dict(
+                    camera_id=meta.get("camera_id"), stream_id=meta.get("stream_id"), sequence=meta.get("sequence"),
+                    color_stamp_us=meta.get("sdk_timestamp_us"), color_device_stamp_us=meta.get("device_timestamp_us"),
+                    color_monotonic_s=received_s, rotation_deg=meta.get("rotation_deg"),
+                    intrinsics=optics.get("rgb"), distortion=optics.get("rgb_distortion"),
+                )
+                if paired:
+                    info.update(meta["depth"])
+                    received_s = min(received_s, info["depth_monotonic_s"])
+                    depth[view] = (meta["depth_raw"], info)
+                if cameras is not None:
+                    cameras[view] = dict(
+                        info, frame_id=meta.get("frame_id"), device_info=meta.get("device_info"),
+                        configured_serial=meta.get("configured_serial"), transport=meta.get("transport"),
+                        color_controls=meta.get("color_controls"), fps=meta.get("fps"),
+                        native_intrinsics=optics.get("native_rgb"), native_distortion=optics.get("native_distortion"),
+                        registered_depth=optics.get("registered_depth"),
+                    )
             if time.monotonic() - received_s > self.max_age_s["picture"]:
                 raise StaleObservation(f"The {view} view is stale")
             source, size = self.sizes[view]

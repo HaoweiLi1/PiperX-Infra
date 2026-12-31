@@ -1,6 +1,6 @@
 """Episode recording service on a loopback port: start, stop and status over HTTP.
 
-Routes: GET /status; POST /start {"label": str}, /stop {}. One episode at a time
+Routes: GET /status; POST /start {"label": str, "dataset": optional str}, /stop {}. One episode at a time
 (data_collection/recorder.py) from the camera caches of the views in config/recording.yaml and the servo's
 rows, added to the LeRobot dataset under datasets/original/. The label is the episode's task text. A start is
 refused unless every view and the arm are fresh. Run as a station unit
@@ -25,7 +25,7 @@ def handle(recorder: Recorder, method: str, path: str, payload: dict) -> dict:
         label = payload.get("label")
         if not isinstance(label, str) or not label.strip():
             raise ValueError("Enter the episode's task")
-        directory = recorder.begin(label.strip())
+        directory = recorder.begin(label.strip(), payload.get("dataset"))
         return dict(ok=True, path=str(directory), recording=recorder.status())
     if method == "POST" and path == "/stop":
         if not recorder.finish():

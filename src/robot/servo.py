@@ -281,6 +281,8 @@ class Servo:
             t_s=now,
             source=self.source,
             hold=hold,
+            fault=self.fault,
+            target_gripper_m=None if due is None else due.gripper_m,
             command_rad=self.command.tolist(),
             command_gripper_m=self.gripper_command,
             command_gripper_force_n=self.gripper_force_n,

@@ -12,7 +12,7 @@ import pytest
 from src.camera.camera import ColorCamera, frame_payload, publish_shared, read_shared
 from src.camera.cameras import CameraViews, StaleObservation, cache_readers
 from src.utils.config import load
-from src.utils.dataset import depth_path, depth_views, read_depth
+from src.utils.dataset import depth_path, depth_views, read_depth, read_sensors, sensor_path
 
 
 def test_sdk_preserves_depth_codes_and_scale_and_releases_both_frames():
@@ -56,12 +56,26 @@ def test_host_pairing_never_holds_rgb_for_a_future_depth_frame():
 
 
 def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unchanged(tmp_path, monkeypatch):
+    from data_collection import recorder as module
+    from src.camera.camera import _CameraParam
     from data_collection.recorder import Recorder
+    from src.robot.model import load_calibration
+    from src.robot.telemetry import ServoTelemetry, read_state
 
     settings = dict(load("recording"), fps=10, depth_views=["fixed", "wrist"])
     cameras = load("camera")["cameras"]
     for name, config in cameras.items():
         monkeypatch.setitem(config, "cache", str(tmp_path / name))
+    telemetry = ServoTelemetry(tmp_path / "servo.json", 200, simulation=False)
+    telemetry.details = dict(deadman=True)
+    monkeypatch.setitem(load("robot")["servo"], "telemetry_path", str(telemetry.path))
+    monkeypatch.setattr(module, "CONFIG_DIR", tmp_path)
+    params = _CameraParam()
+    params.depthIntrinsic.fx = 480
+    params.depthDistortion.k6 = 0.5
+    params.rot[:] = np.eye(3).ravel()
+    params.trans[:] = [15, 0, 0]
+    recorded_rows = []
     tick, stale = 0, False
     recorded = threading.Event()
 
@@ -74,6 +88,9 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
             cfg = cameras[name]
             h, w = cfg["height"], cfg["width"]
             camera = SimpleNamespace(intrinsics=dict(fx=3, fy=4, cx=0.5, cy=1.25), distortion=[1, 2, 3, 4, 5],
+                                     device_info={"serial_number": "synthetic-" + view},
+                                     registered_depth=params.registered_optics()
+                                     if view in settings["depth_views"] else None,
                                      color_controls=None, depth_pairing=cfg["depth_pairing"])
             stamp = round(time.monotonic() * 1e6)
             frame = dict(rgb=np.full((h, w, 3), tick, np.uint8), frame_index=tick,
@@ -85,17 +102,33 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
                              depth_stamp_us=stamp - (1_000_000 if stale else 200))
             bgr, metadata = frame_payload(frame, camera, cfg, 0, "camera-stream")
             publish_shared(bgr, metadata, Path(cfg["cache"]))
-        return dict(fresh=True, simulation=True, received_monotonic_s=time.monotonic(),
-                    joint_positions_rad=[0.1] * 6, gripper_opening_m=0.02,
-                    command=dict(stream_id="arm", joint_positions_rad=[0.2] * 6, gripper_opening_m=0.01))
+        now = time.monotonic()
+        telemetry(dict(t_s=now, source="teleop", hold=None, fault=None, command_rad=[0.2] * 6,
+                       command_gripper_m=0.01, command_gripper_force_n=5.0, target_gripper_m=0.03,
+                       target_rad=[0.25] * 6, measured_rad=[0.1] * 6, measured_gripper_m=0.02,
+                       measured_velocity_rad_s=[0.05] * 6, measured_effort_nm=[tick / 10] * 6,
+                       measured_gripper_force_n=0.4, gripper_enabled=True, feedback_stamp_s=now - 0.002,
+                       tracking_error_rad=0.1))
+        recorded_rows.append(read_state())
+        return recorded_rows[-1]
 
     recorder = Recorder(cache_readers(), row, tmp_path / "data", settings)
     assert recorder.status()["depth_views"] == ["fixed", "wrist"]
+    # Applying a new calibration after constructing the recorder must affect this episode.
+    snapshot = {name: dict(mount=cfg["mount"], calibration=None) for name, cfg in cameras.items()}
+    transform = np.eye(4)
+    transform[:3, 3] = [0.01, 0.02, 0.03]
+    extrinsics = dict(parent_frame="link6", T_reference_camera=transform.tolist())
+    snapshot["dabai"]["calibration"] = dict(extrinsics=extrinsics)
+    (tmp_path / "camera.yaml").write_text(json.dumps(dict(cameras=snapshot)))
     root = recorder.begin("Record registered depth")
     assert recorded.wait(5)
     recorder.finish()
     recorder.thread.join()
     assert recorder.status()["error"] is None
+    assert root.name == settings["datasets"]["real"]
+    snapshot["dabai"]["calibration"] = None
+    (tmp_path / "camera.yaml").write_text(json.dumps(dict(cameras=snapshot)))
     info = json.loads((root / "meta/info.json").read_text())
     assert not any("depth" in key for key in info["features"])
     assert info["total_frames"] == recorder.frames >= 4
@@ -103,6 +136,22 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
     assert set(read_depth(root, 0, 0, view="wrist")) == {"wrist"}
     assert depth_path(root, 0).stat().st_size < 2 * 1280 * 800 * recorder.frames
     for index in reversed(range(recorder.frames)):
+        sensors = read_sensors(root, 0, index)
+        assert sensors["frame_index"] == index and sensors["arm"] == recorded_rows[index + 1]
+        assert sensors["pose_calibration"] == load_calibration()
+        fixed, wrist = sensors["cameras"]["fixed"], sensors["cameras"]["wrist"]
+        assert fixed["device_info"]["serial_number"] == "synthetic-fixed"
+        assert fixed["calibration"] is None and fixed["T_reference_upright"] is None
+        assert fixed["recorded_intrinsics"] == dict(width=640, height=400, fx=1.5, fy=2, cx=0, cy=0.375)
+        registered = wrist["registered_depth"]
+        assert registered["intrinsics"]["fx"] == 480 and registered["distortion"]["k6"] == 0.5
+        assert registered["rotation_depth_to_rgb"] == np.eye(3).ravel().tolist()
+        assert registered["translation_depth_to_rgb_mm"] == [15, 0, 0]
+        assert wrist["native_intrinsics"]["cx"] == 0.5 and wrist["recorded_intrinsics"]["cx"] == 638.5
+        assert wrist["native_distortion"] == [1, 2, 3, 4, 5] and wrist["distortion"] == [1, 2, -3, -4, 5]
+        assert wrist["calibration"]["extrinsics"]["parent_frame"] == "link6"
+        np.testing.assert_array_equal(wrist["T_reference_upright"], transform @ np.diag([-1, -1, 1, 1]))
+        assert sensors["cameras"]["alternate"]["sequence"] == index + 2
         frames = read_depth(root, 0, index)
         assert set(frames) == {"fixed", "wrist"}
         for view, (raw, meta) in frames.items():
@@ -112,14 +161,25 @@ def test_recorded_depth_pairs_keep_native_resolution_and_leave_rgb_contract_unch
             assert raw.dtype == np.uint16 and meta["scale_mm"] == 0.1 and meta["sequence"] == index + 2
             assert meta["color_stamp_us"] - meta["depth_stamp_us"] == 200
             assert meta["color_device_stamp_us"] - meta["depth_device_stamp_us"] == 5
+            assert meta["depth_stamp_us"] == sensors["cameras"][view]["depth_stamp_us"]
             assert meta["pairing"] == ("host" if view == "wrist" else "device")
 
     stale = True
     with pytest.raises(StaleObservation, match="fixed view is stale"):
         recorder.begin("Stale depth")
     recorder.close()
-    assert not depth_path(root, 1).exists()
+    assert not depth_path(root, 1).exists() and not sensor_path(root, 1).exists()
     assert "depth_raw" not in read_shared(tmp_path / settings["images"]["wrist"])[1]
     policy = CameraViews(cache_readers(), settings)([0.1] * 6, 0.02, time.monotonic())
     assert "depth" not in policy
     assert policy["observation.images.fixed"].shape == (400, 640, 3)
+
+    settings["depth_views"] = []
+    rgb_only = Recorder(cache_readers(), row, tmp_path / "data", settings)
+    assert rgb_only.begin("Record RGB with telemetry") == root
+    rgb_only.close()
+    assert rgb_only.status()["error"] is None and not depth_views(root, 1)
+    latest = read_sensors(root, 1, 0)
+    assert latest["arm"]["command"]["target_gripper_opening_m"] == 0.03
+    assert latest["cameras"]["wrist"]["calibration"] is None and "depth_stamp_us" not in latest["cameras"]["wrist"]
+    assert read_sensors(root, 0, 0)["cameras"]["wrist"]["calibration"] is not None
