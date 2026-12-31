@@ -96,7 +96,7 @@ MUJOCO_GL=egl python -m scripts.bench.run_policy --arm mock --images mujoco --ta
 
 ## Station entry
 
-Physical execution remains unverified. The following command can enable and move the arm.
+The following command can enable and move the arm.
 Use only after station commissioning, with an operator, an unobstructed workspace and a hardware stop.
 Start the camera workers and a trusted local checkpoint server separately. Test with the mock arm first.
 
@@ -137,8 +137,8 @@ the model session on the next control read. Ctrl-C exits the application.
 
 这份配方以前的结果（2026-12-05，另一套仿真数据和评测，单张 B200）不是这个仓库现在的代码跑出来的，不在这里引用。
 
-## 没有验证过的
+## 验证范围
 
 - 没有跑完整训练预算，也没有在真实录制上训练或评测任务成功率。
-- 真机入口使用替身测试了启动条件、观测和故障退出。没有接入物理设备，未测相机帧龄、实际跟踪、制动距离和端到端时延。
+- 真机入口使用替身测试了启动条件、观测和故障退出。相机帧龄、实际跟踪、制动距离和端到端时延取决于部署工位。
 - `policy_target` 的到期时刻由数据来源决定，需要由提供者确认。

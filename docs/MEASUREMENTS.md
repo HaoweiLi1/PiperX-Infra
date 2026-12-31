@@ -16,6 +16,16 @@ The configured four steps at 10 Hz cover 400 ms. Both first responses arrived af
 The client skipped them and requested fresh observations. Subsequent predictions changed measured mock
 joints and rendered views. The first call excludes model loading time.
 
+## Tracking a model command · 2026-11-21
+
+The earlier streaming controller rejected π0.5 commands after 3–6 s. At 27°/s the arm lagged beyond
+the executor's 0.12 s allowance. The station bounded the joint goal to 0.06 rad from feedback and
+the jaw goal to 10 mm from feedback. A paired hardware check recorded 0.52° on J1 and 1.4 mm of jaw
+travel across 21 requests, each taking at most 26 ms.
+
+Those offsets and request times describe the earlier executor. The current station uses its shared
+servo for paired joint and jaw commands, with the same limits as the other control sources.
+
 ## Station measurements · 2026-11-20 to 2026-12-03
 
 2026-11-20 到 12-03 在当时的工位上做的测量，按时间写下，不再更新。现在的限值和设置（`config/robot.yaml`）以它们为依据：

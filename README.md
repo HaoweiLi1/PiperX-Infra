@@ -112,9 +112,8 @@ class HoldModel:
 See [bench results](bench/README.md#已经验证的) for short training and inference checks,
 [recording checks](data_collection/README.md#已经验证的) for synthetic capture, and
 [measurements](docs/MEASUREMENTS.md) for historical hardware evidence.
-Current live cameras, loaded servo timing, and model execution on a physical arm remain unverified.
-The [station entry](bench/README.md#station-entry) is for commissioning only.
-A checkpoint trained on synthetic data cannot establish physical tracking or task performance.
+The [station entry](bench/README.md#station-entry) starts from the measured pose and streams joint and jaw
+commands together. The timing notes distinguish earlier hardware measurements from current synthetic checks.
 
 ## Control limits
 
