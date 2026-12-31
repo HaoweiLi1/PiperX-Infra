@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The one capture process of one configured camera; no models, calibration solver or robot.
 
-Input: --camera, a key of config/camera.yaml and config/camera_serials.yaml. Output: RGB pictures in
-its shared cache (its ``cache``), under the camera's exclusive lock. Run as a station unit (scripts/station.sh
-start cameras); any number of processes read the cache.
+Input: --camera, a key of config/camera.yaml and config/camera_serials.yaml. Output: RGB pictures and optional
+registered uint16 depth in the shared cache under the camera's exclusive lock.
+Run as a station unit (scripts/station.sh start cameras); any number of processes read the cache.
 """
 
 import argparse

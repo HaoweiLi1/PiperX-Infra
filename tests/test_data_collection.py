@@ -270,9 +270,9 @@ def test_collection_drives_the_simulated_arm_from_a_headset_stream_and_records_a
     def run(client, message, ticks):
         """Send the same controller packet before each of the given control ticks."""
         for _ in range(ticks):
+            count = vr.packet_count
             client.send(message)
             deadline = time.monotonic() + 1.0
-            count = vr.packet_count
             while vr.packet_count == count and time.monotonic() < deadline:
                 time.sleep(0.001)
             link.act(policy.act(link.row, time.monotonic()))

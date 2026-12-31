@@ -1,6 +1,6 @@
 """Append station episodes to a LeRobot dataset, one frame per recording tick.
 
-Inputs are RGB readers with monotonic timestamps and fresh servo telemetry. Each output row pairs measured
+Inputs are RGB or RGB-D readers with monotonic timestamps and fresh servo telemetry. Each output row pairs measured
 radians and jaw metres with the command sent on that tick. Save and close each episode before the next one.
 """
 
@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import cv2  # noqa: F401  Load the Conda JPEG library before LeRobot imports Pillow.
@@ -18,10 +19,33 @@ from lerobot.datasets import LeRobotDataset
 
 from src.camera.cameras import CameraViews, Reader, StaleObservation
 from src.utils.config import load
-from src.utils.dataset import ROBOT_TYPES, features, validate_layout, view_shapes
+from src.utils.dataset import ROBOT_TYPES, depth_path, features, validate_layout, view_shapes
 from src.utils.paths import ORIGINAL_DIR
 
 WRITER_THREADS_PER_VIEW = 4  # Image writer threads per view, as LeRobot's own recorder uses.
+
+
+@contextmanager
+def depth_writer(path: Path, shapes: dict):
+    """Write one indexed Arrow batch per LeRobot frame. Zstandard compresses the original uint16 codes."""
+    import pyarrow as pa
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = {view: pa.binary(height * width * 2) for view, (height, width) in shapes.items()}
+    schema = pa.schema({"metadata": pa.string(), **fields}, metadata={"layout": "uint16, low then high byte planes"})
+    options = pa.ipc.IpcWriteOptions(compression=pa.Codec("zstd", compression_level=1))
+    with pa.ipc.new_file(str(path), schema, options=options) as writer:
+        def write(samples):
+            meta = {view: info for view, (_, info) in samples.items()}
+            columns = [pa.array([json.dumps(meta, separators=(",", ":"))])]
+            for view, dtype in fields.items():
+                # Adjacent depths often share their high byte. Grouping it improves both ratio and throughput.
+                planes = samples[view][0].view(np.uint8).reshape(-1, 2).T.copy()
+                pixels = pa.py_buffer(planes)
+                columns.append(pa.Array.from_buffers(dtype, 1, [None, pixels]))
+            writer.write_batch(pa.record_batch(columns, schema=schema))
+
+        yield write
 
 
 def create_dataset(path: Path, fps: int, robot_type: str, shapes: dict, *, name: str | None = None):
@@ -94,6 +118,7 @@ class Recorder:
         self.views = CameraViews(readers, self.settings)
         self.read_robot, self.root = read_robot, Path(root)
         self.shapes = {view: size for view, (_, size) in self.views.sizes.items()}
+        self.depth_shapes = {view: self.views.sizes[view][0] for view in self.settings["depth_views"]}
         self.fps = self.settings["fps"]
         self.lock = threading.Lock()
         self.dataset = None  # The open LeRobot dataset, from a start until its episode is saved.
@@ -115,7 +140,7 @@ class Recorder:
             state = "finalizing" if self.stop.is_set() else "recording"
         return dict(state=state, path=self.last_path, error=self.last_error, task=self.task, frames=self.frames,
                     episodes=self.episodes, fps=self.fps,
-                    views=dict(self.settings["images"]))
+                    views=dict(self.settings["images"]), depth_views=list(self.depth_shapes))
 
     def _row(self) -> dict:
         """Read the latest sample. An unavailable source cannot contribute a frame."""
@@ -132,7 +157,8 @@ class Recorder:
         command = row["command"]
         if command["stream_id"] != stream:
             raise StaleObservation("Another control process took over the arm's rows")
-        frame = self.views(row["joint_positions_rad"], row["gripper_opening_m"], row["received_monotonic_s"])
+        frame = self.views(row["joint_positions_rad"], row["gripper_opening_m"], row["received_monotonic_s"],
+                           depth_views=self.depth_shapes)
         frame["action"] = np.array([*command["joint_positions_rad"], command["gripper_opening_m"]], np.float32)
         return frame
 
@@ -204,22 +230,18 @@ class Recorder:
 
         `collecting` tells whether to turn automatic garbage collection on again once no more samples are taken.
         """
-        start_s = time.monotonic()
+        if self.depth_shapes:
+            output = depth_path(Path(dataset.root), self.episodes)
+            temporary = output.with_suffix(".tmp")
         try:
-            while True:
-                dataset.add_frame(dict(frame, task=self.task))
-                self.frames += 1
-                wait_s = start_s + self.frames / self.fps - time.monotonic()
-                if wait_s < -1 / self.fps:
-                    raise StaleObservation(f"Frame {self.frames} started {-1000 * wait_s:.0f} ms late; "
-                                           f"this computer does not keep {self.fps} frames per second")
-                if self.stop.wait(max(0.0, wait_s)):
-                    break
-                frame = self._frame(self._row(), stream)
+            with depth_writer(temporary, self.depth_shapes) if self.depth_shapes else nullcontext() as write_depth:
+                self._sample(dataset, frame, stream, write_depth)
         except Exception as error:
             # A failed camera read once left a prefix that finish() then saved as a complete episode.
             self.last_error = f"Episode discarded: {error}"
             self.frames = 0
+            if self.depth_shapes:
+                temporary.unlink(missing_ok=True)
             dataset.clear_episode_buffer()
             if not isinstance(error, StaleObservation):
                 raise
@@ -231,6 +253,8 @@ class Recorder:
         try:
             dataset.save_episode()
             dataset.finalize()
+            if self.depth_shapes:
+                temporary.replace(output)
             self.episodes = dataset.num_episodes
             self.dataset = None
         except (Exception, KeyboardInterrupt) as error:  # An encoder that got SIGINT raises the latter, without text.
@@ -241,6 +265,22 @@ class Recorder:
                            "restart the recorder before recording again")
             dataset.clear_episode_buffer()
             raise
+
+    def _sample(self, dataset, frame: dict, stream: str, write_depth) -> None:
+        """Use one tick and one cache read for the RGB, optional depth and arm data."""
+        start_s = time.monotonic()
+        while True:
+            if write_depth:
+                write_depth(frame.pop("depth"))
+            dataset.add_frame(dict(frame, task=self.task))
+            self.frames += 1
+            wait_s = start_s + self.frames / self.fps - time.monotonic()
+            if wait_s < -1 / self.fps:
+                raise StaleObservation(f"Frame {self.frames} started {-1000 * wait_s:.0f} ms late; "
+                                       f"this computer does not keep {self.fps} frames per second")
+            if self.stop.wait(max(0.0, wait_s)):
+                break
+            frame = self._frame(self._row(), stream)
 
     def finish(self) -> bool:
         """Signal the recording worker to finish its last frame and save exactly once."""

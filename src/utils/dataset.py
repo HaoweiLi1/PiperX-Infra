@@ -5,6 +5,9 @@ config/recording.yaml, `observation.state` and `action`: six joint angles in rad
 opening in metres, measured for the state and commanded for the action (`absolute_joint_jaw_m`).
 """
 
+import json
+from pathlib import Path
+
 import numpy as np
 
 from src.robot.arm import JOINTS
@@ -72,3 +75,40 @@ def mock_observation(row: dict) -> dict:
     """Return black views of the recorded sizes and the measured state, for a run without cameras."""
     images = {view: np.zeros((*size, 3), np.uint8) for view, (_, size) in view_shapes().items()}
     return observation(images, row["measured_rad"], row["measured_gripper_m"])
+
+
+def depth_path(root: Path, episode: int) -> Path:
+    """Path of optional registered depth in an original LeRobot recording."""
+    return root / "depth" / f"episode-{episode:06d}.arrow"
+
+
+def depth_views(root: Path, episode: int) -> list[str]:
+    """Read the available depth columns without decoding any images."""
+    path = depth_path(root, episode)
+    if not path.is_file():
+        return []
+    import pyarrow as pa
+
+    with pa.memory_map(str(path), "r") as source:
+        return pa.ipc.open_file(source).schema.names[1:]
+
+
+def read_depth(root: Path, episode: int, frame: int, *, view: str | None = None) -> dict[str, tuple[np.ndarray, dict]]:
+    """Read one episode-local frame by index. Each view holds uint16 codes and metadata including scale_mm."""
+    import pyarrow as pa
+
+    with pa.memory_map(str(depth_path(root, episode)), "r") as source:
+        reader = pa.ipc.open_file(source)
+        if view is not None:
+            fields = [0, reader.schema.names.index(view)]
+            reader = pa.ipc.open_file(source, options=pa.ipc.IpcReadOptions(included_fields=fields))
+        batch = reader.get_batch(frame)
+        metadata = json.loads(batch.column("metadata")[0].as_py())
+        samples = {}
+        for view in batch.schema.names[1:]:
+            info = metadata[view]
+            intrinsic = info["intrinsics"]
+            planes = np.frombuffer(batch.column(view)[0].as_buffer(), dtype=np.uint8)
+            raw = planes.reshape(2, -1).T.copy().view("<u2")
+            samples[view] = raw.reshape(intrinsic["height"], intrinsic["width"]), info
+        return samples

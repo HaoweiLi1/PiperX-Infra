@@ -1,7 +1,8 @@
-"""Orbbec cameras through SDK v1: the colour stream of one device, and the shared frame cache.
+"""Orbbec cameras through SDK v1: colour with optional registered depth, and the shared frame cache.
 
-Calls the SDK library through ctypes and opens only the colour stream; depth is not captured. Each frame keeps
-its host-clock timestamp. Shared acquisition only; src/camera/calibration.py owns calibration sessions.
+Calls the SDK through ctypes. Each frame keeps its host and device timestamps in microseconds.
+Depth is the SDK's uint16 image with its native scale in millimetres per code.
+Shared acquisition only. src/camera/calibration.py owns calibration sessions.
 
 The frame cache in this module is the multi-reader store on tmpfs. The camera producer writes one of four slots
 and publishes a small JSON index only after the array is complete, so readers never observe a partly written
@@ -31,6 +32,7 @@ SDK = (
 )
 P, U, INT, U64 = ct.c_void_p, ct.c_uint32, ct.c_int, ct.c_uint64
 SENSOR_COLOR, FORMAT_RGB = 2, 22
+FORMAT_Y16, FORMAT_Y11, ALIGN_D2C_SW, AGGREGATION_DISABLED = 8, 11, 2, 3
 # SDK v1 Property.h IDs. Exposure uses the device's integer control units.
 COLOR_AUTO_EXPOSURE, COLOR_AUTO_WHITE_BALANCE = 2000, 2003
 COLOR_INT_CONTROLS = {"exposure": 2001, "gain": 2002, "white_balance": 2004, "brightness": 2005}
@@ -102,9 +104,21 @@ _SIGNATURES = {
     "ob_create_config": (P, []),
     "ob_pipeline_get_stream_profile_list": (P, [P, INT]),
     "ob_stream_profile_list_get_video_stream_profile": (P, [P, INT, INT, INT, INT]),
+    "ob_get_d2c_depth_profile_list": (P, [P, P, INT]),
+    "ob_stream_profile_list_count": (U, [P]),
+    "ob_stream_profile_list_get_profile": (P, [P, INT]),
+    "ob_stream_profile_format": (INT, [P]),
+    "ob_video_stream_profile_width": (U, [P]),
+    "ob_video_stream_profile_height": (U, [P]),
+    "ob_video_stream_profile_fps": (U, [P]),
     "ob_delete_stream_profile_list": (None, [P]),
     "ob_delete_stream_profile": (None, [P]),
     "ob_config_enable_stream": (None, [P, P]),
+    "ob_config_set_align_mode": (None, [P, INT]),
+    "ob_config_set_frame_aggregate_output_mode": (None, [P, INT]),
+    "ob_pipeline_enable_frame_sync": (None, [P]),
+    "ob_frameset_depth_frame": (P, [P]),
+    "ob_depth_frame_get_value_scale": (ct.c_float, [P]),
     "ob_pipeline_start_with_config": (None, [P, P]),
     "ob_pipeline_get_camera_param": (_CameraParam, [P]),
     "ob_pipeline_wait_for_frameset": (P, [P, U]),
@@ -121,7 +135,7 @@ _SIGNATURES = {
 
 
 class ColorCamera:
-    """The colour stream of one Orbbec device through SDK v1."""
+    """One Orbbec colour stream, optionally paired with depth registered to its pixels."""
     def __init__(
         self,
         width=640,
@@ -131,6 +145,7 @@ class ColorCamera:
         color_controls=None,
         device_pid=None,
         device_serial=None,
+        depth_pairing=None,
     ):
         """Load the SDK, open the selected device at the stream size and rate, and apply colour controls."""
         library = Path(sdk_path) if sdk_path is not None else SDK
@@ -154,6 +169,8 @@ class ColorCamera:
             version.append(str(function()))
         self.sdk_version = ".".join(version)
         self.shape = (height, width)
+        self.depth_pairing = depth_pairing
+        self.latest_depth = None
         self.color_controls = None
         with ExitStack() as resources:
             self._open(resources, width, height, fps, device_pid, device_serial)
@@ -223,8 +240,32 @@ class ColorCamera:
                     raise ValueError(f"Expected camera serial {device_serial!r}, found {actual!r}")
             return self._call("ob_create_pipeline_with_device", device)
 
+    def _enable_depth(self, config, color, fps):
+        """Match the colour profile with an SDK-supported D2C pair, preferring unpacked native-size Y16."""
+        profiles = self._call("ob_get_d2c_depth_profile_list", self.pipeline, color, ALIGN_D2C_SW)
+        with ExitStack() as stack:
+            stack.enter_context(self._handle("stream_profile_list", profiles))
+            candidates = []
+            for index in range(self._call("ob_stream_profile_list_count", profiles)):
+                handle = self._call("ob_stream_profile_list_get_profile", profiles, index)
+                profile = stack.enter_context(self._handle("stream_profile", handle))
+                fmt = self._call("ob_stream_profile_format", profile)
+                if fmt in (FORMAT_Y16, FORMAT_Y11) and self._call("ob_video_stream_profile_fps", profile) == fps:
+                    shape = (self._call("ob_video_stream_profile_height", profile),
+                             self._call("ob_video_stream_profile_width", profile))
+                    candidates.append((fmt != FORMAT_Y16, shape != self.shape, profile))
+            if not candidates:
+                raise ValueError(f"No registered Y16 or Y11 depth profile at {fps} Hz")
+            self._call("ob_config_enable_stream", config, min(candidates, key=lambda item: item[:2])[2])
+        self._call("ob_config_set_align_mode", config, ALIGN_D2C_SW)
+        if self.depth_pairing == "host":
+            # DaBai's RGB and depth clocks drift apart. Waiting for complete SDK sets queues the faster stream.
+            self._call("ob_config_set_frame_aggregate_output_mode", config, AGGREGATION_DISABLED)
+        else:
+            self._call("ob_pipeline_enable_frame_sync", self.pipeline)
+
     def _open(self, resources, width, height, fps, device_pid, device_serial):
-        """Start one RGB stream and read its factory parameters."""
+        """Start the selected streams and read the camera's factory parameters."""
         # SDK v1 OFF disables the file sink before any context or pipeline can create a log.
         self._call("ob_set_logger_to_file", 5, b"")
         self._call("ob_set_logger_to_console", 3)  # ERROR; worker stderr remains visible.
@@ -247,6 +288,8 @@ class ColorCamera:
                                FORMAT_RGB, fps, error_type=ValueError)
             with self._handle("stream_profile", color):
                 self._call("ob_config_enable_stream", config, color)
+                if self.depth_pairing:
+                    self._enable_depth(config, color, fps)
         self._call("ob_pipeline_start_with_config", self.pipeline, config)
         resources.callback(self._call, "ob_pipeline_stop", self.pipeline)
         # Without depth alignment the SDK documents these as its default parameters. Whether they are the colour
@@ -269,24 +312,45 @@ class ColorCamera:
             raise error_type(f"{name}: {message}")
         return result
 
+    def _pixels(self, frame, dtype, shape):
+        """Copy the SDK buffer before releasing its frame handle."""
+        size = self._call("ob_frame_data_size", frame)
+        if size != math.prod(shape) * ct.sizeof(dtype):
+            raise ValueError(f"Orbbec frame has {size} bytes, expected {dtype.__name__} for {shape}")
+        pointer = ct.cast(self._call("ob_frame_data", frame), ct.POINTER(dtype))
+        return np.ctypeslib.as_array(pointer, shape=shape).copy()
+
+    def _host_pair(self, color, depth):
+        """Publish RGB on arrival with the latest available depth, preserving both host timestamps."""
+        if depth is not None:
+            self.latest_depth = depth
+        if color is None or self.latest_depth is None:
+            return None
+        return {**color, **self.latest_depth}
+
     def read(self, timeout_ms=100):
-        """Return owned RGB pixels and host/device timestamps in µs, or None on timeout."""
+        """Return owned SDK pixels and host/device timestamps in µs, or None until a sample is complete."""
         frameset = self._call("ob_pipeline_wait_for_frameset", self.pipeline, timeout_ms)
         if not frameset:
             return None
         with self._handle("frame", frameset):
-            with self._handle("frame", self._call("ob_frameset_color_frame", frameset)) as color:
-                if not color:
-                    return None
-                size = self._call("ob_frame_data_size", color)
-                if size != math.prod(self.shape) * 3:
-                    raise ValueError(f"Orbbec frame has {size} bytes, expected RGB for {self.shape}")
-                pointer = ct.cast(self._call("ob_frame_data", color), ct.POINTER(ct.c_uint8))
-                return {
-                    "rgb": np.ctypeslib.as_array(pointer, shape=(*self.shape, 3)).copy(),
-                    "color_stamp_us": self._call("ob_frame_system_time_stamp_us", color),
-                    "color_device_stamp_us": self._call("ob_frame_time_stamp_us", color),
-                }
+            color = depth = None
+            with self._handle("frame", self._call("ob_frameset_color_frame", frameset)) as frame:
+                if frame:
+                    color = dict(rgb=self._pixels(frame, ct.c_uint8, (*self.shape, 3)),
+                                 color_stamp_us=self._call("ob_frame_system_time_stamp_us", frame),
+                                 color_device_stamp_us=self._call("ob_frame_time_stamp_us", frame))
+            if not self.depth_pairing:
+                return color
+            with self._handle("frame", self._call("ob_frameset_depth_frame", frameset)) as frame:
+                if frame:
+                    depth = dict(depth_raw=self._pixels(frame, ct.c_uint16, self.shape),
+                                 scale_mm=self._call("ob_depth_frame_get_value_scale", frame),
+                                 depth_stamp_us=self._call("ob_frame_system_time_stamp_us", frame),
+                                 depth_device_stamp_us=self._call("ob_frame_time_stamp_us", frame))
+            if self.depth_pairing == "host":
+                return self._host_pair(color, depth)
+            return {**color, **depth} if color and depth else None
 
     def close(self):
         """Stop the stream and release all SDK references."""
@@ -331,6 +395,14 @@ def frame_payload(frame, camera, settings, clock_offset, stream_id) -> tuple[np.
         received_monotonic_s=frame["color_stamp_us"] / 1e6 + clock_offset,
         calibration=dict(source="Orbbec SDK factory colour intrinsics", rgb=intrinsic, rgb_distortion=distortion),
     )
+    if "depth_raw" in frame:
+        raw = frame["depth_raw"]
+        meta["depth_raw"] = raw[::-1, ::-1] if settings["rotation_deg"] == 180 else raw
+        meta["depth"] = dict(
+            scale_mm=frame["scale_mm"], pairing=camera.depth_pairing,
+            depth_stamp_us=frame["depth_stamp_us"], depth_device_stamp_us=frame["depth_device_stamp_us"],
+            depth_monotonic_s=frame["depth_stamp_us"] / 1e6 + clock_offset,
+        )
     return np.ascontiguousarray(bgr), meta
 
 
@@ -353,20 +425,25 @@ def publish_shared(data: np.ndarray, metadata: dict, cache_root: Path) -> None:
     slot = int(metadata["sequence"]) % SLOT_COUNT
     frame_path = cache_root / f"rgb-{slot}.npy"
     temporary_frame = cache_root / f".rgb-{slot}-{os.getpid()}.tmp"
+    value = dict(metadata)
+    depth = value.pop("depth_raw", None)
     with temporary_frame.open("wb") as stream:
         np.save(stream, np.ascontiguousarray(data), allow_pickle=False)
+        if depth is not None:
+            np.save(stream, np.ascontiguousarray(depth), allow_pickle=False)
     os.replace(temporary_frame, frame_path)
 
-    value = dict(metadata)
     value.update(shared_cache="tmpfs-four-slot", slot=slot, published_monotonic_s=time.monotonic())
     temporary_index = cache_root / f".rgb-{os.getpid()}.json.tmp"
     temporary_index.write_text(json.dumps(value, separators=(",", ":")))
     os.replace(temporary_index, cache_root / "rgb.json")
 
 
-def read_shared(cache_root: Path, retries: int = 2):
+def read_shared(cache_root: Path, retries: int = 2, *, depth: bool = False):
     """Return a coherent ``(BGR picture, metadata)`` snapshot of a camera's cache.
 
+    With depth=True, metadata also contains depth_raw if captured. Reading from the same open slot
+    keeps the pair together across ring wraparound. RGB-only readers never load the second array.
     The index is checked again after loading. A producer advancing during a read causes a short retry instead
     of returning mismatched pixels and metadata.
     """
@@ -376,7 +453,10 @@ def read_shared(cache_root: Path, retries: int = 2):
         try:
             first_text = index_path.read_text()
             metadata = json.loads(first_text)
-            data = np.load(cache_root / f"rgb-{int(metadata['slot'])}.npy", allow_pickle=False)
+            with (cache_root / f"rgb-{int(metadata['slot'])}.npy").open("rb") as stream:
+                data = np.load(stream, allow_pickle=False)
+                if depth and "depth" in metadata:
+                    metadata["depth_raw"] = np.load(stream, allow_pickle=False)
             if index_path.read_text() != first_text:
                 continue
             return data, metadata
@@ -400,6 +480,9 @@ class CameraStopped(RuntimeError):
 def run(settings, stop, camera_factory=ColorCamera):
     """Capture pictures and publish them to the shared cache until interrupted."""
     selection = {key: settings[key] for key in ("device_pid", "device_serial") if key in settings}
+    recording = load("recording")
+    if settings["camera_id"] in (recording["images"][view] for view in recording["depth_views"]):
+        selection["depth_pairing"] = settings["depth_pairing"]
     camera = camera_factory(
         settings["width"],
         settings["height"],

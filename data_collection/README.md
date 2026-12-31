@@ -18,7 +18,7 @@
 
 ## 录制格式
 
-一个录制就是一个 LeRobot 数据集（格式 v3.0，LeRobot 0.6.2 写出），不另加文件。真机录到 `datasets/original/real/`，
+一个录制就是一个 LeRobot 数据集（格式 v3.0，LeRobot 0.6.2 写出）。真机录到 `datasets/original/real/`，
 模拟臂录到 `datasets/original/simulated/`；一次开始到保存是一个回合，回合不断追加。
 
 ```text
@@ -28,6 +28,7 @@ datasets/original/real/
 ├── meta/tasks.parquet                                 指令文字和它的 task_index
 ├── meta/episodes/chunk-000/file-000.parquet           每个回合一行：帧数、指令、在数据和视频文件里的位置
 ├── data/chunk-000/file-000.parquet                    每帧一行：状态、指令和索引
+├── depth/episode-000000.arrow                         可选，每回合一份按帧索引的无损深度
 └── videos/observation.images.<视角>/chunk-000/file-000.mp4    每路视角一个视频，回合首尾相接
 ```
 
@@ -48,10 +49,35 @@ datasets/original/real/
 - 视频是 AV1（yuv420p，CRF 30，每 2 帧一个关键帧），没有音轨。
 - 一帧里的东西是这一帧时刻各自最新的：画面最多早 0.1 秒，机械臂记录最多早 0.05 秒（`max_age_s`）。
 - 30 Hz 是取样的频率，不保证每秒有 30 幅不同的画面。相机和录制器各走各的时钟，标称同为 30 Hz 也会重复或跳过画面，
-  相机更慢时重复更多（腕部相机 11 月时每秒只有 13 到 15 幅）。数据里没有标记。
-- 没有存的：深度、声音、各相机的采集时刻、关节速度和力矩、夹爪力、servo 的保持和故障标志、遥操设备给的目标、
-  相机内外参。其中关节速度和力矩、夹爪力、保持标志、目标，servo 每拍都发布（`piperx-infra-servo`），录制器没有写进数据集。
+  相机更慢时重复更多（腕部相机 11 月时每秒只有 13 到 15 幅）。启用深度的视角可由流 ID 和序号识别重复帧。
+- LeRobot 行中未保存声音、相机时间戳及内外参、关节速度和力矩、夹爪力、servo 的保持和故障标志、遥操设备给的目标。
+  其中关节速度和力矩、夹爪力、保持标志、目标，servo 每拍都发布（`piperx-infra-servo`），录制器没有写进数据集。
 - 导出的训练集是同一种格式，10 Hz，另有一份 `manifest.json`，见下面“导出”。
+
+### 可选深度
+
+`config/recording.yaml` 的 `depth_views` 默认是 `[]`。选好视角，如 `[fixed, alternate, wrist]`，在工位空闲时重启相机和录制服务。
+只为选中的相机开启深度。Gemini 使用 SDK 的设备时钟同步，DaBai 在彩色帧到达时取最新可用深度帧，不等下一帧。两者的主机时间戳分别保留，运动时要考虑帧间时差。相机之间没有硬件同步。
+每台相机将配对的 RGB 和深度放在同一个缓存槽里。录制时二者共用 `max_age_s.picture`，缺深度或超时的回合沿用原有失效规则。
+只看 RGB 的读者（包括模型）跳过深度数组。
+
+- 从 SDK 取对齐到彩色像素的 uint16 深度原码，和 RGB 一起转正。固定视角保留 1280×800，腕部保留 640×480。
+  固定视角的深度对应缩放前的彩色图。原码 0 表示无效，每帧的 `scale_mm` 为每个码值对应的毫米数。
+- 每个回合的 `depth/episode-<六位回合号>.arrow` 与 LeRobot 行按回合内的 `frame_index` 对应。
+  一个 Arrow IPC batch 是一帧，按视角分列。每列先存低字节平面，再存高字节平面，以 Zstandard 无损压缩。
+  `metadata` 中有相机名、流 ID 与序号、配对时钟、两帧的设备和主机时间戳（µs）、主机单调时间（s）、
+  转正后的内参（像素）和畸变系数。录制时写临时文件，LeRobot 保存并关闭后才改名。中断可能留下 `.tmp`。
+- 深度只随原始回合保存。策略观测和导出数据沿用 RGB 字段。可按导出清单的源回合号和降采样步长定位原图。
+
+```python
+from src.utils.dataset import depth_views, read_depth
+from src.utils.paths import ORIGINAL_DIR
+
+root = ORIGINAL_DIR / "real"
+if "fixed" in depth_views(root, episode=0):
+    raw, meta = read_depth(root, episode=0, frame=0, view="fixed")["fixed"]
+    depth_m = raw.astype("float32") * (meta["scale_mm"] / 1000)
+```
 
 ## 仿真数据接入
 
@@ -159,6 +185,10 @@ lerobot-dataset-viz --repo-id real --root datasets/original/real --episode-index
   直到人把这个文件夹移出数据集；程序不删除、不修复它。
 
 ## 已经验证的
+
+- 可选深度，2026-12-31，合成画面和模拟遥测。三路缓存各按 30 Hz 写 5 秒，录制 150 帧，保存后 450 张深度图逐像素一致。
+  深度为带均匀噪声的斜面，文件 364 MB，约为原始字节数的 51.5%。单次三路压缩和写入耗时中位 2.44 ms，
+  第 95 百分位 3.04 ms。真实场景的压缩率、相机传输和落盘开销需按设备测量。
 
 - 录制器，2026-12-08，合成画面：三路 640 宽的噪声画面（最难压缩的情况）30 Hz 连录 10 秒，300 帧一帧不少，保存用 7 秒。
   按相机原始分辨率（两路 1280×800）录时只有约 25 Hz，所以默认缩到 640 宽。

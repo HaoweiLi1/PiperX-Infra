@@ -25,3 +25,6 @@ images:
   fixed: fixed_gemini335l
   alternate: alternate_gemini335l
   wrist: dabai
+# Save registered depth for these views, e.g. [fixed, alternate, wrist]. Restart cameras and recorder after edits.
+# Full-resolution uint16 SDK codes and millimetres per code, lossless Zstandard, original episodes only.
+depth_views: []
