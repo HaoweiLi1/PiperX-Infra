@@ -1,6 +1,8 @@
 # Station and Quest pages
 
-站点页使用 Flask、浏览器原生视频和 Canvas。无需前端构建或额外服务。工位空闲时用
+[Hardware setup](../docs/Hardware.md) · [Recording format](../data_collection/README.md#录制格式)
+
+站点页使用 Flask 提供数据，浏览器用原生视频、Canvas 和 WebGL 2 显示回合与机械臂。无需前端构建或额外服务。工位空闲时用
 `scripts/station.sh start page` 启动，默认地址为 `http://127.0.0.1:5001/`。端口见 `config/ports.yaml`。
 页面只读相机缓存、遥测和录制文件。网页操作可以改变录制和标定状态，不能给机械臂发指令。
 

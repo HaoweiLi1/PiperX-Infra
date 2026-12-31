@@ -2,7 +2,8 @@
 
 ## 作用
 
-遥操作时把三路相机和机械臂录成 LeRobot 数据集，再把录制导出成 bench 能直接读的训练集。也可在仿真时按逻辑步写入，或直接读取外部生成的同格式数据。
+录制器从三路相机缓存和伺服遥测写入 LeRobot 回合。导出器按回合划分训练集和测试集。
+离线仿真可以按逻辑步写入同一数据格式。首次连接设备见[硬件配置](../docs/Hardware.md)。
 
 | 路径 | 内容 |
 | --- | --- |
@@ -92,7 +93,8 @@ datasets/original/real/
 只看 RGB 的读者（包括模型）跳过深度数组。
 录制器用一个独立线程按顺序压缩和写入深度。采完下一帧才等待上一帧写完，结束时等最后一次写完再保存回合。
 深度和传感器的 Arrow 写入均关闭内部并行压缩。深度写入期间可以采样下一帧，采样时间戳和设备序号保持不变。
-若长期写不完一帧，录制线程会等上一帧写完，迟到超过一个画面周期时沿用原规则放弃本回合。
+下一次提交深度前，录制线程必须等上一帧写完。单次写入过慢也可能使录制进度落后超过一个画面周期，
+此时当前回合会被整体丢弃。参见[同机并发测试](../docs/MEASUREMENTS.md#concurrent-recording-and-inference)。
 
 - 从 SDK 取对齐到彩色像素的 uint16 深度原码，和 RGB 一起转正。固定视角保留 1280×800，腕部保留 640×480。
   固定视角的深度对应缩放前的彩色图。原码 0 表示无效，每帧的 `scale_mm` 为每个码值对应的毫米数。
@@ -199,13 +201,16 @@ python -m scripts.data_collection.export "$SIM_DATASET" datasets/refined/targets
 
 ## 怎么运行
 
+按[硬件配置](../docs/Hardware.md)启动站点。以下命令用 Quest 输入和模拟臂，
+录制仍需要相机缓存和录制服务。导出前先保存回合，确认数据集名和动作来源。
+
 ```bash
-scripts/station.sh start                       # 三台相机、录制服务、站点页（真机工位，暂不执行）
-python -m scripts.data_collection.collect --input quest --arm mock --task "指令文字"          # 模拟臂
-python -m scripts.data_collection.collect --input leader|quest --arm real --task "指令文字"   # 真机，暂不执行
-python -m scripts.data_collection.export datasets/original/real datasets/refined/<名字> --action-source servo_command --test-episodes 3 7
-lerobot-dataset-viz --repo-id real --root datasets/original/real --episode-index 0            # 回看
+python -m scripts.data_collection.collect --input quest --arm mock --dataset Session01 --task "Move the arm."
+python -m scripts.data_collection.export datasets/original/Session01 datasets/refined/example --action-source servo_command
 ```
+
+真机采集使用 `--arm real` 和 `--input leader` 或 `--input quest`，会使能并驱动机械臂。
+先阅读[控制限制](../README.md#control-limits)。在站点页 **Replay** 选择数据集和回合回看。
 
 站点页的 Record episode 和 Save episode 也能开始和保存回合。网页选择的名称只作用于从网页开始的回合。
 配置：`config/recording.yaml`、`config/camera.yaml`。检查：`python -m pytest tests/test_data_collection.py`。

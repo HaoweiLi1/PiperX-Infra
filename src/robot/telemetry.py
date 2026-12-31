@@ -1,8 +1,8 @@
-"""Publish one second of servo feedback and commands in a single-writer shared-memory ring.
+"""Share the last second of servo feedback and commands with independent readers.
 
-Input: a row from Servo each tick. Each slot holds one JSON sample with optional controller details.
-Readers copy only new slots, independently of the writer. Times are host monotonic seconds.
-Feedback is SI (rad, rad/s, N m, m, N).
+The servo writes one JSON row per tick and publishes the sequence after copying the payload.
+The station page reads the newest row. The recorder drains all rows since its last sequence.
+Times use host monotonic seconds. Joint readings use rad, rad/s and N·m, jaw readings use m and N.
 """
 
 import ctypes
@@ -27,7 +27,8 @@ WINDOW_S = 1.0
 _HEADER = struct.Struct(f"=8x{len(SCHEMA)}s?32sQQ")  # Schema, simulation, stream, slots, bytes per slot.
 _SLOT = struct.Struct("=dQ")  # Publication time and JSON byte count.
 
-# Python mmap slices are not atomic. Use GCC's atomic operations so a paused reader can never block the servo.
+# A reader may pause mid-copy. Publishing the head atomically lets it detect a wrap
+# without making the servo wait for a reader lock.
 _atomic = ctypes.CDLL("libatomic.so.1")
 _load = _atomic.__atomic_load_8
 _load.argtypes = (ctypes.c_void_p, ctypes.c_int)
@@ -42,6 +43,10 @@ def _head(ring: mmap.mmap) -> int:
     """Get the address of the publication word, including on read-only mappings."""
     return np.frombuffer(ring, dtype=np.uint64, count=1).ctypes.data
 
+
+# ============================================================================
+# Single writer
+# ============================================================================
 
 class ServoTelemetry:
     """Keep the last second visible while preparing the next sample in one extra slot."""
@@ -118,6 +123,10 @@ class ServoTelemetry:
         if resized:
             os.replace(self.temporary, self.path)
 
+
+# ============================================================================
+# Latest state and incremental history
+# ============================================================================
 
 def _snapshot(ring: mmap.mmap, last: tuple[str, int] | None, latest: bool) -> tuple[bool, float, list[bytes]]:
     """Copy the requested slots before decoding. Retry if the writer wrapped onto one during the copy."""

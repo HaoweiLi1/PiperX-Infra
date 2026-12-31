@@ -2,8 +2,8 @@
 
 ## 作用
 
-在一个训练集上微调两个模型，把 checkpoint 起成策略服务。VLA 是 π0.5，WAM 是 LaWAM，都用 LeRobot 0.6.2 里的实现
-和它的训练程序。评测、API 模型没有。
+从[导出的训练集](../data_collection/README.md#接口)微调 π0.5 或 LaWAM，用 checkpoint 和对应的动作契约
+启动本机推理服务。训练和模型实现来自 LeRobot 0.6.2。接入自定义模型见[策略接口](../README.md#extension-points)。
 
 | 路径 | 内容 |
 | --- | --- |

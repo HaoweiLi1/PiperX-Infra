@@ -1,8 +1,10 @@
 # Installation
 
-One Conda environment, `piperx-infra`, in `~/miniconda3/envs`: the control base on the arm SDK, teleoperation,
-cameras, recording into LeRobot datasets, and fine-tuning and serving pi0.5 and LaWAM. Create no other
-environment for this repository and install no unrelated packages.
+Run the commands below from the repository root on Linux. One Conda environment covers control,
+recording, the station page and both model backends. The mock tests need neither camera serials
+nor model weights.
+
+## Environment
 
 | Environment | Contents |
 | --- | --- |
@@ -25,8 +27,7 @@ declared dependencies). `python -m install.sources`, which `setup.sh` runs, clon
 `check_environment` compares the `==` pins of the pip section only. It does not look at the Conda packages'
 versions, the packages installed from local source, or the checkouts. `python -m install.sources` checks the
 checkouts: it stops when one is at another revision than `sources.json` records, and applies missing patches.
-The linter `ruff`, which the checks before a commit use, is not in `environment-piperx-infra.yaml`; a new
-environment does not have it until it is installed separately.
+Install `ruff` separately for development checks.
 
 ## Data and weights
 
@@ -38,16 +39,15 @@ findmnt -T ~/hdd1
 mkdir -p ~/hdd1/PiperX-Infra/{datasets/{original,refined},weights}
 ln -sT ~/hdd1/PiperX-Infra/datasets datasets
 ln -sT ~/hdd1/PiperX-Infra/weights weights
-python -m install.weights                    # about 26 GB
 ```
 
-Before capture, create the ignored file `config/camera_serials.yaml` with the three device serials.
-The two Gemini cameras share a product ID. Only camera workers need this file.
+For camera capture, follow the [hardware guide](../docs/Hardware.md) to set up the local
+serial file, USB permissions and SocketCAN. Model weights are only needed for training and inference.
 
-```yaml
-fixed_gemini335l: "FIXED_SERIAL"
-alternate_gemini335l: "ALTERNATE_SERIAL"
-dabai: "WRIST_SERIAL"
+### Model weights
+
+```bash
+python -m install.weights                    # about 26 GB
 ```
 
 `install.weights` needs the data drive. It downloads the
@@ -69,5 +69,3 @@ each bring a JPEG library, and the process must load Conda's first. The entries 
 
 `torchcodec` is installed but does not load in this environment (no FFmpeg shared libraries); LeRobot then
 decodes dataset videos with PyAV.
-
-`bash install/setup.sh can [can0] [1000000]` configures the CAN interface with sudo and nothing else.

@@ -1,7 +1,8 @@
-"""Append station episodes to a LeRobot dataset, one frame per recording tick.
+"""Record RGB-D observations and servo commands as LeRobot episodes.
 
-Inputs are RGB or RGB-D readers with monotonic timestamps and fresh servo telemetry. Each output row pairs measured
-radians and jaw metres with the command sent on that tick. Retain every intervening servo tick alongside it.
+Each image tick pairs six measured joint angles (rad) and jaw opening (m) with the command
+sent at the same servo tick. Indexed Arrow files keep native depth codes, camera calibration
+and the intervening servo history. All host timestamps use monotonic seconds.
 """
 
 import gc
@@ -27,8 +28,12 @@ from src.utils.config import load
 from src.utils.dataset import DEPTH_LAYOUT, ROBOT_TYPES, depth_path, features, sensor_path, validate_layout, view_shapes
 from src.utils.paths import CONFIG_DIR, ORIGINAL_DIR, recording_path
 
-WRITER_THREADS_PER_VIEW = 4  # Image writer threads per view, as LeRobot's own recorder uses.
+WRITER_THREADS_PER_VIEW = 4  # Match LeRobot's recorder.
 
+
+# ============================================================================
+# Camera calibration, telemetry and depth
+# ============================================================================
 
 def station_profile(images: dict, shapes: dict) -> dict:
     """Snapshot the calibration in force when recording starts, including changes applied by the station page."""
@@ -74,7 +79,8 @@ def depth_writer(path: Path, shapes: dict):
             meta = {view: info for view, (_, info) in samples.items()}
             columns = [pa.array([json.dumps(meta, separators=(",", ":"))])]
             for view, dtype in fields.items():
-                # Modulo 2^16 preserves every code. Biasing [-128, 127] puts small deltas in one byte.
+                # Bias small differences into the low byte. The high plane then compresses to
+                # mostly zeros. Unsigned wraparound makes the transform reversible at depth edges.
                 raw = samples[view][0]
                 delta = np.empty_like(raw)
                 delta[:, 0] = raw[:, 0]
@@ -88,6 +94,10 @@ def depth_writer(path: Path, shapes: dict):
 
         yield write
 
+
+# ============================================================================
+# LeRobot datasets and offline episodes
+# ============================================================================
 
 def create_dataset(path: Path, fps: int, robot_type: str, shapes: dict, *, name: str | None = None):
     """Create a LeRobot writer for RGB views (height, width in pixels) and the station's state and action."""
@@ -148,6 +158,10 @@ def check_recording(path: Path, info: dict) -> set[Path]:
     return {path / info["data_path"].format(chunk_index=row["data/chunk_index"], file_index=row["data/file_index"])
             for row in rows}
 
+
+# ============================================================================
+# Live recording
+# ============================================================================
 
 class Recorder:
     """Append one episode at a time to the selected recording."""
@@ -250,8 +264,8 @@ class Recorder:
                 raise ValueError("A recording is open or being saved")
             if self.failed is not None:
                 raise ValueError(self.failed)
-            # Observed: an automatic full garbage collection stops every thread for 74 to 105 ms, which refused a
-            # start or discarded the episode. None runs while samples are taken; _record ends the pause.
+            # A full collection paused capture for 74–105 ms and cost an entire episode.
+            # Restore the caller's GC setting after the last sample or a failed start.
             collecting = gc.isenabled()
             gc.disable()
             try:
@@ -325,13 +339,18 @@ class Recorder:
             raise
 
     def _sample(self, dataset, frame: dict, stream: str, write_sensors, submit_depth) -> None:
-        """Use one tick and one cache read for the RGB, optional depth and arm data."""
+        """Sample the latest camera slots on the recording clock and drain every servo tick.
+
+        A camera sequence can repeat or skip between reads. Each RGB image and its depth
+        share a slot, while the servo sequence determines which commands belong to this frame.
+        """
         start_s = time.monotonic()
         pending = None
         while True:
             sample = frame.pop("sensors")
             if submit_depth:
-                # Capture the next frame before joining the previous write. Propagate errors before saving.
+                # One write can overlap the next capture. Waiting here bounds the backlog,
+                # so a slow write still counts against this frame's deadline.
                 if pending is not None:
                     pending.result()
                 pending = submit_depth(frame.pop("depth"))

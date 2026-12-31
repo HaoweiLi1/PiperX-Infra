@@ -1,24 +1,18 @@
-# Episode recording (data_collection): one LeRobot dataset (format v3.0) per name, one episode per
-# start and stop. The datasets are written under datasets/original (src.utils.paths.ORIGINAL_DIR).
-# Default names by the arm the servo drives. Simulated-arm episodes exercise the pipeline and never join the
-# real-arm dataset.
+# Each Start/Save pair appends one episode to datasets/original/<name>.
+# Keep real and simulated recordings in separate LeRobot datasets.
 datasets:
   real: real
   simulated: simulated
-# Frames per second: one picture per view, one arm state and one command per frame.
+# Sample the latest camera slots at this rate (Hz). The sensor file keeps every servo tick.
 fps: 30
-# Rate of exported training sets (scripts.data_collection.export), Hz: every (fps / export_fps)-th recorded
-# frame. The bench recipe expects it (config/bench.yaml data.fps).
+# Export every third frame at the default rates. Match data.fps in bench.yaml.
 export_fps: 10
-# Oldest picture and oldest arm row a frame may hold, seconds, measured at the frame's tick. They bound how far a
-# frame's pictures and arm values can be apart: a 30 Hz camera's newest picture is up to 33 ms old plus transfer.
-# Not yet measured on the station's cameras; the wrist camera delivered 13 to 15 pictures a second in November.
+# Maximum age at sampling (s). Camera clocks are independent, so a view may repeat.
 max_age_s:
   picture: 0.1
   arm: 0.05
-# Recorded picture width, pixels: a wider camera picture is scaled down to it, keeping its aspect ratio (1280x800
-# becomes 640x400). Policy models read 224 to 512 pixels. Three views at the cameras' own resolution did not keep
-# 30 frames per second on a 24-thread computer (measured 2026-12-08: about 25).
+# RGB width cap (px). Native RGB reached about 25 Hz on 24 threads (2026-12-08).
+# A 1280 × 800 image becomes 640 × 400. Registered depth stays at native resolution.
 width_px: 640
 # Dataset view (observation.images.<view>) -> camera of config/camera.yaml.
 images:

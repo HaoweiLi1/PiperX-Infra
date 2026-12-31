@@ -1,14 +1,10 @@
-# The station's three cameras, all Orbbec on one computer: one entry per camera under `cameras`, whose key is the
-# camera's name everywhere. Each has one capture process (src.camera.camera_worker, unit piperx-infra-camera-<name>),
-# which opens the colour stream of the device by serial (config/camera_serials.yaml) through Orbbec SDK v1.10.37;
-# every other program reads the caches. Optional RGB-D pairs use device timestamps on Gemini cameras and host
-# timestamps on DaBai. Intrinsics come from the devices' factory colour parameters.
-# Edit the stream settings by hand. `calibration` is the only program-written setting: the station page writes it
-# when the operator applies a hand-eye or touch calibration; null means not calibrated.
+# Each worker opens one Orbbec device by serial (local camera_serials.yaml).
+# Recording, preview and inference share the worker's cache. Depth pairing uses the
+# device clock on Gemini and host arrival times on DaBai. Stream sizes are in pixels.
+# Apply on the station page updates calibration. A null value means no extrinsics.
 cameras:
   fixed_gemini335l:
     camera_id: fixed_gemini335l
-    # Shared-memory frame cache written by this camera's worker and read by every consumer.
     cache: /dev/shm/piperx_infra_camera_fixed_gemini335l
     device_pid: 2052
     mount: fixed
@@ -25,7 +21,6 @@ cameras:
     calibration: null
   dabai:
     camera_id: dabai
-    # Shared-memory frame cache written by this camera's worker and read by every consumer.
     cache: /dev/shm/piperx_infra_camera_dabai
     device_pid: 1623
     mount: wrist
@@ -33,16 +28,14 @@ cameras:
     width: 640
     height: 480
     fps: 30
-    # Display rotation; frame_payload converts the intrinsics with it.
+    # Rotate both image planes and the intrinsics into the upright frame.
     rotation_deg: 180
     sdk_path: null
     calibration: null
 
-  # The second fixed view. On a USB 2 link it delivered about 11 fps at 640x480 and later left the bus; 30 fps
-  # needs USB 3 (docs/MEASUREMENTS.md).
+  # This camera delivered about 11 fps over USB 2. Use USB 3 for 30 fps.
   alternate_gemini335l:
     camera_id: alternate_gemini335l
-    # Shared-memory frame cache written by this camera's worker and read by every consumer.
     cache: /dev/shm/piperx_infra_camera_alternate_gemini335l
     device_pid: 2052
     mount: fixed
@@ -65,7 +58,8 @@ capture:
   max_failed_opens: 3
   # Pause before a worker reopens its camera. Seconds.
   reopen_delay_s: 1.0
-# Camera calibration sessions of the station page (src/camera/calibration.py).
+
+# Hand-eye and touch calibration on the station page.
 calibration_session:
   # Arm poses used for the fit, and poses recorded after them that only check it.
   training_poses: 12

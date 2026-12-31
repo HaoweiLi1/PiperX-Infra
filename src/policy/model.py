@@ -1,20 +1,17 @@
-"""A served model as a policy: observations in, one `src.robot.arm.Action` per prediction out.
+"""Turn policy predictions into timed joint and gripper waypoints.
 
-Input: a policy server that speaks `PROTOCOL` and a function that turns the servo's latest row into the
-model's observation. An observation has the names of the recorded dataset (data_collection):
+The model receives the same fields as a recorded observation plus the task text.
 
-    observation.images.<view>   one RGB picture per view of config/recording.yaml, uint8 height x width x 3
-    observation.state           six measured joint angles, rad, and the measured jaw opening, m, float32
-    task                        the instruction text, added here
+    observation.images.<view>   uint8 RGB, height × width × 3
+    observation.state           float32, six measured angles (rad) and jaw opening (m)
+    task                        instruction for the current episode
 
-The metadata the server sends on connection is the checkpoint contract: `protocol`, `action_contract`,
-`inference`, `fps`, and for chunk servers `n_action_steps`. Output: `Action`s of `absolute_joint_jaw_m`
-waypoints (six joint radians and a jaw opening in metres), one action period apart, the first due one period
-after the observation. A `chunk` server returns its whole chunk and `n_action_steps` says how many of its
-actions run before the next prediction (without it they all run); a `select_action` server returns one action
-per request. In real time, act() predicts from the first servo row at or after the last executed waypoint.
-Interpolation starts at the command from the observation row. The servo keeps ticking during inference.
-Times are monotonic seconds.
+A model returns absolute waypoints in the same units. Its metadata defines the action
+contract, inference mode and waypoint rate (Hz). A chunk can schedule its first
+``n_action_steps`` or the full prediction. Single-action clients predict one step per call.
+
+Scheduled execution anchors each chunk to the observation's host monotonic timestamp (s).
+The servo continues to run while the model predicts.
 """
 
 from dataclasses import replace
@@ -29,7 +26,6 @@ from src.robot.arm import Action, ActionRejected
 from src.utils.config import load
 from src.utils.dataset import ACTION_CONTRACT
 
-# What a server must declare for its model to control the arm.
 PROTOCOL = "piperx-infra-policy"
 INFERENCE_MODES = ("chunk", "select_action")
 
@@ -81,13 +77,15 @@ class PolicyClient:
 
 
 class ModelPolicy:
-    """Let one served model control the arm; a `src.robot.arm.Policy`."""
+    """Schedule model waypoints on the observation clock for the independent servo."""
 
     def __init__(self, model: Model, observe: Callable[[dict], dict], task: str, joint_limits: np.ndarray,
                  gripper_max_m: float):
-        """`observe(state)` turns the servo's latest row into the model's views and state; `task` is the
-        instruction; the model's actions are clipped to the limits (URDF joint limits in radians, gripper range
-        in metres): a regressed jaw opening ends a little below zero."""
+        """Build observations from servo rows and attach the episode instruction.
+
+        Regressed jaw widths can fall below zero. Clip absolute predictions to the
+        gripper range (m) and URDF joint ranges (rad) before creating an action.
+        """
         contract = model.metadata
         if (contract.get("protocol") != PROTOCOL or contract.get("action_contract") != ACTION_CONTRACT
                 or contract.get("inference") not in INFERENCE_MODES or "fps" not in contract):
@@ -103,7 +101,7 @@ class ModelPolicy:
         if not 0 < contract["fps"] < np.inf:
             raise ValueError("Policy fps must be finite and positive")
         self.action_period_s = 1 / contract["fps"]
-        # Actions of one prediction that run before the next one; None runs them all.
+        # An omitted step count schedules the whole chunk.
         self.execute_steps = 1 if self.inference == "select_action" else contract.get("n_action_steps")
         if self.execute_steps is not None and (type(self.execute_steps) is not int or self.execute_steps < 1):
             raise ValueError("n_action_steps must be a positive integer")
@@ -145,13 +143,13 @@ class ModelPolicy:
             return None
         action = self.predict(state)
         self.next_s = state["t_s"] + len(action.joints_rad) * self.action_period_s
-        # The hold interval may keep an existing target alive, but cannot start a late prediction.
+        # A hold extends the last command. It cannot make an expired prediction timely.
         if now_s + self.last_inference_s >= self.next_s:
             logging.warning("Skipped prediction after its last scheduled waypoint (%.0f ms old)",
                             1000 * (now_s + self.last_inference_s - state["t_s"]))
             return None
-        # Include the observation-time command for interpolation up to the first prediction.
-        # It is already on the arm and consumes no prediction or time slot.
+        # Start interpolation at the command that was active when the observation was taken.
+        # The first predicted waypoint is due one model period later.
         return replace(action, start_s=state["t_s"],
                        joints_rad=np.vstack((state["command_rad"], action.joints_rad)),
                        gripper_m=np.r_[state["command_gripper_m"], action.gripper_m])

@@ -1,17 +1,24 @@
 # Robot control and sensing
 
+[Hardware setup](../docs/Hardware.md) · [Recording](../data_collection/README.md) · [Models](../bench/README.md)
+
 ## 作用
 
-`scripts/`、`tests/`、`webpage/` 都引用这里，这里不引用它们。这份说明讲底层：三层架构里的运控（`robot/`）和 policy 层（`robot/arm.py` 的接口、`teleop/`、`policy/`），以及相机和公用工具，总图见根 README。两个应用的库各有说明：[data_collection](../data_collection/README.md)、[bench](../bench/README.md)；底层不引用它们。引用任何模块都不会启动设备、进程、线程或界面。只有 `robot/` 接触 CAN，
-机械臂和夹爪的每一条指令都从它发出。
+`Policy.act` 产生动作，`robot/` 负责向机械臂和夹爪发送指令，只有这一层访问 CAN。
+录制和模型推理从相机缓存和伺服遥测构建观测。导入模块不会启动设备、进程、线程或界面。
 
 | 路径 | 内容 |
 | --- | --- |
-| `robot/` | 机械臂：`arm.py` 接口约定（`Policy`、`Action`、`Arm`）和模拟机械臂；`motion.py` 打开机械臂（`open_arm`）并执行规划好的运动；`planner.py` 规划步骤运动；`control.py` 控制进程和让 policy 控制机械臂的 `follow`；`servo.py` 限速、保持和记录；`model.py` 由官方 URDF 生成 MuJoCo 模型，提供碰撞检查和渲染所用的工位几何；`ik.py` 正逆解；`agx_arm.py` 经 SDK 接 CAN；`telemetry.py` 给录制的每拍记录；`dual_feedback.py` 被动读两条臂的反馈；`can_link.py` CAN 接口状态和独占；`arm_check.py` 上真机用的测量 |
-| `teleop/` | 主臂和 quest3，各是一个 `Policy`：`leader.py` 主臂跟随（对齐补偿、平滑、限位处停）；`quest.py`、`mapping.py`、`grasp_assist.py` 是 quest3 的 D-R2 控制器，`vr_server.py` 头显页面服务 |
-| `policy/` | 模型接到机械臂的那一层：`model.py` 的 `PolicyClient` 连接策略服务，`ModelPolicy` 把服务的应答变成 `Action`，并定义服务协议 `piperx-infra-policy` |
-| `camera/` | `camera_worker.py` 每台相机的唯一采集进程；`camera.py` 彩色和可选深度采集（`ColorCamera`）和共享帧缓存；`cameras.py` 从相机缓存或 MuJoCo 生成多视角观测；`calibration.py` 手眼和触点标定，`board.py` 标定板的识别和打印 |
-| `utils/` | `config.py` 读配置；`paths.py` 管理路径、输出命名和 JSON 原子写入；`dataset.py` 数据集和策略观测共用的视角和字段 |
+| [robot/arm.py](robot/arm.py) | 定义 `Policy`、`Action`、`Arm` 及模拟臂 `MockArm` |
+| [robot/control.py](robot/control.py) · [servo.py](robot/servo.py) | 控制进程、动作插值、限速、保持与故障处理 |
+| [robot/telemetry.py](robot/telemetry.py) | 发布每拍的实测反馈、下发指令和策略目标 |
+| [robot/motion.py](robot/motion.py) · [planner.py](robot/planner.py) | 打开机械臂，规划和执行路径 |
+| [robot/model.py](robot/model.py) · [ik.py](robot/ik.py) | 从 URDF 构建 MuJoCo 模型，计算运动学和碰撞 |
+| [robot/agx_arm.py](robot/agx_arm.py) · [can_link.py](robot/can_link.py) | 通过厂商 SDK 访问真机，检查 CAN 接口及独占状态 |
+| [teleop/](teleop) | 主臂跟随、Quest 3 手柄映射和头显服务 |
+| [policy/model.py](policy/model.py) | `PolicyClient` 连接推理服务，`ModelPolicy` 将预测转成定时动作 |
+| [camera/](camera) | 每台相机独立采集，共享 RGB-D 缓存，提供多视角观测和标定 |
+| [utils/](utils) | 配置、路径和数据格式 |
 
 站点页在 `webpage/station/`（[说明](../webpage/README.md)）。
 
@@ -164,7 +171,7 @@ READY 和实时指令都用它。
     触点标定时板须留在桌上原位。图像误差是角点重投影偏差按焦距和板深度换算的横向距离，无法单独证明绝对三维精度。
   - 变换记作 `T_parent_child`（子坐标到父坐标），单位米，固定相机的父坐标系是 `base_link`，腕部相机是 `link6`。
     用 `python -m src.camera.calibration logs/calibration/<相机>/<会话>` 重新求解已记录的会话，加 `--apply` 写入参数。
-- 三台同时采彩色加深度时至少需要 128 MB 的 USBFS 缓冲；只采彩色需要多少没有测过。工位电脑在开机参数里设 `usbcore.usbfs_memory_mb=256`（本机是默认的 16 MB，没有接相机）。
+- 三台同时采集 RGB-D 时，原工位记录的 USBFS 缓冲下限为 128 MB，开机参数见[硬件配置](../docs/Hardware.md)。
 
 
 **配置和路径。** `src.utils.config.load(name)` 读 `config/<name>.yaml`，结果有缓存，当只读用。参数都在
@@ -175,17 +182,12 @@ READY 和实时指令都用它。
 
 ## 怎么运行
 
-在仓库根目录、Conda 环境 `piperx-infra` 下运行。`scripts/station.sh` 把每个部件作为 systemd 用户单元启动，
-它本身不让机械臂运动；启动、停止服务和真机操作都需要负责人授权。
+设备连接和服务管理见[硬件配置](../docs/Hardware.md)。在仓库根目录激活 `piperx-infra` 后，
+用模拟臂检查控制环，或在工位空闲时检查 CAN 接口。
 
 ```bash
-scripts/station.sh start                   # 整个站点：相机、录制服务、站点页
-scripts/station.sh start cameras           # 每台相机一个 piperx-infra-camera-<id>
-scripts/station.sh start recorder|page     # piperx-infra-recorder、piperx-infra-page
-scripts/station.sh stop [cameras|recorder|page] | status   # stop 不带部件名则全部停止
-# 诊断和工具
-python -m src.robot.arm_check hold|step --arm mock|real [--joint N]   # 保持位姿、单关节测滞后
-python -m src.robot.can_link [--exclusive]     # CAN 接口是否可用、有没有别的程序占用
+python -m src.robot.arm_check hold --arm mock
+python -m src.robot.can_link --exclusive
 ```
 
 - 机械臂不是站点的部件：让它运动的程序（采集 `scripts.data_collection.collect`）自己驱动它。录制要三台相机、
