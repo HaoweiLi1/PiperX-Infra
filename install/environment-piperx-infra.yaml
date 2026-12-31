@@ -1,7 +1,7 @@
-# SocialArm environment, the only one: the control base on the arm SDK, teleoperation, cameras, recording
+# PiperX-Infra environment, the only one: the control base on the arm SDK, teleoperation, cameras, recording
 # into LeRobot datasets, and fine-tuning and serving of pi0.5 and LaWAM through LeRobot.
 # Create through: bash install/setup.sh --create-env
-name: socialarm
+name: piperx-infra
 channels:
   - conda-forge
   - nodefaults

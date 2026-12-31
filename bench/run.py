@@ -56,13 +56,13 @@ def local_tokenizer_base(base: Path, tokenizer: Path, output: Path) -> Path:
 def train(output: Path, record: dict) -> None:
     """Run the recorded command; restart a known transient crash from the last save if training got further."""
     environment = dict(os.environ, HF_HOME=str(HF_HOME), TOKENIZERS_PARALLELISM="false",
-                       HF_HUB_DISABLE_XET="1", SOCIALARM_BENCH_MODEL=record["model"],
-                       SOCIALARM_INSTRUCTION_MODE=record["instruction_mode"],
-                       SOCIALARM_POLICY_CONTRACT=json.dumps(record["policy_contract"]))
+                       HF_HUB_DISABLE_XET="1", PIPERX_INFRA_BENCH_MODEL=record["model"],
+                       PIPERX_INFRA_INSTRUCTION_MODE=record["instruction_mode"],
+                       PIPERX_INFRA_POLICY_CONTRACT=json.dumps(record["policy_contract"]))
     if record["sample_indices"]:
-        environment["SOCIALARM_TRAIN_INDICES"] = record["sample_indices"]
+        environment["PIPERX_INFRA_TRAIN_INDICES"] = record["sample_indices"]
     if record["weights_only"]:
-        environment["SOCIALARM_SMOKE_WEIGHTS_ONLY"] = "1"
+        environment["PIPERX_INFRA_SMOKE_WEIGHTS_ONLY"] = "1"
     attempts = record.setdefault("attempts", [])
     command, previous_step = record["command"], 0
     while True:

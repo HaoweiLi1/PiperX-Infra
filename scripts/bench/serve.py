@@ -3,7 +3,7 @@
     python -m scripts.bench.serve weights/finetuned/pi05/<run>/run/checkpoints/last/pretrained_model
 
 Input: a checkpoint folder with its `policy_contract.json` (written by scripts.bench.finetune). Output: a
-server of `socialarm-policy` on 127.0.0.1 at `policy_server` of config/ports.yaml; scripts.bench.run_policy
+server of `piperx-infra-policy` on 127.0.0.1 at `policy_server` of config/ports.yaml; scripts.bench.run_policy
 is its client. Opens one GPU model and no hardware.
 """
 

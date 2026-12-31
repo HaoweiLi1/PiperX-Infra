@@ -1,7 +1,7 @@
-"""Check the SocialArm environment: Python, pinned packages, native imports and GPU.
+"""Check the PiperX-Infra environment: Python, pinned packages, native imports and GPU.
 
 Run from the repository root in the activated environment: python -m install.check_environment.
-The pins are those of install/environment-socialarm.yaml.
+The pins are those of install/environment-piperx-infra.yaml.
 Prints one line per check and exits with status 1 when a check fails. Starts nothing.
 """
 
@@ -16,7 +16,7 @@ from packaging.utils import canonicalize_name
 from src.camera.camera import SDK
 from src.utils.paths import REPO_ROOT, URDF_PATH
 
-ENVIRONMENT = REPO_ROOT / "install/environment-socialarm.yaml"
+ENVIRONMENT = REPO_ROOT / "install/environment-piperx-infra.yaml"
 
 
 def pinned_requirements() -> dict:

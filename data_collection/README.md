@@ -7,7 +7,7 @@
 | 路径 | 内容 |
 | --- | --- |
 | `recorder.py` | 录制器：每帧取三路最新画面和一条 servo 记录，写进 LeRobot 数据集 |
-| `src/robot/telemetry.py` | 从 `socialarm-servo` 取最新的一对反馈和指令 |
+| `src/robot/telemetry.py` | 从 `piperx-infra-servo` 取最新的一对反馈和指令 |
 | `client.py` | 录制服务的客户端：采集程序和站点页用它开始、保存、查状态 |
 | `export.py` | 把录制导出成训练集：降到训练帧率，按回合分 train 和 test |
 | `scripts/data_collection/collect.py` | 采集程序：主臂或 quest3 控制机械臂（真机或模拟臂），任务标记开始和保存一个回合。加一种输入：写一个 `Policy` 和一个会话类 |
@@ -50,7 +50,7 @@ datasets/original/real/
 - 30 Hz 是取样的频率，不保证每秒有 30 幅不同的画面。相机和录制器各走各的时钟，标称同为 30 Hz 也会重复或跳过画面，
   相机更慢时重复更多（腕部相机 11 月时每秒只有 13 到 15 幅）。数据里没有标记。
 - 没有存的：深度、声音、各相机的采集时刻、关节速度和力矩、夹爪力、servo 的保持和故障标志、遥操设备给的目标、
-  相机内外参。其中关节速度和力矩、夹爪力、保持标志、目标，servo 每拍都发布（`socialarm-servo`），录制器没有写进数据集。
+  相机内外参。其中关节速度和力矩、夹爪力、保持标志、目标，servo 每拍都发布（`piperx-infra-servo`），录制器没有写进数据集。
 - 导出的训练集是同一种格式，10 Hz，另有一份 `manifest.json`，见下面“导出”。
 
 ## 仿真数据接入
@@ -121,7 +121,7 @@ python -m scripts.data_collection.export "$SIM_DATASET" datasets/refined/targets
 **导出**（`export(source, output, fps, test_episodes, episodes, *, action_source)`）
 
 - 输入是一个录制数据集，输出是新目录 `output`：`train/`、`test/`（给了 `--test-episodes` 才有）两个 LeRobot 数据集和
-  `manifest.json`（格式 `socialarm-training-set`）。
+  `manifest.json`（格式 `piperx-infra-training-set`）。
 - 从源 `meta/info.json` 读取帧率，降到 `recording.yaml` 的 `export_fps`（10 Hz）。工位 30 Hz 每 3 帧取 1 帧，
   仿真 20 Hz 每 2 帧取 1 帧。每回合从第 0 帧开始，图像、状态、动作同时取出。仅支持整倍数降采样。
 - 每个回合整个进 train 或 test。测试回合由人给出，不随机抽，没有 dev 集。`--episodes` 只导出一部分回合。
@@ -151,7 +151,7 @@ lerobot-dataset-viz --repo-id real --root datasets/original/real --episode-index
 - 录制中退出采集程序，机械臂的记录随之过期，这个回合作废。单独停相机也一样。
 - `scripts/station.sh stop` 和 `stop recorder` 会结束还开着的回合并尝试保存，等保存成功或失败后才返回，没有时限；全部停止时，
   录制服务退出后才停相机和站点页。停止期间不再接受新的开始，连着不发请求的客户端不影响停止。
-- 保存失败时录制服务以状态 1 退出，原因在 `journalctl --user -u socialarm-recorder`。`station.sh stop` 本身不报告它，
+- 保存失败时录制服务以状态 1 退出，原因在 `journalctl --user -u piperx-infra-recorder`。`station.sh stop` 本身不报告它，
   所以仍要先看状态再停。
 - 停止信号只能发给录制服务的主进程，编码进程收到会中断。在终端里直接运行时，保存中按 Ctrl-C 会丢掉这个回合，
   服务报错退出。

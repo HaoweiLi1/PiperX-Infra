@@ -1,4 +1,4 @@
-# SocialArm agent guide
+# PiperX-Infra agent guide
 
 For every contributor and coding agent in this checkout. The current user request comes first, then this guide and
 the code as they are now. Assumptions carried over from earlier sessions, saved notes or other projects are leads
@@ -42,7 +42,7 @@ to check against them. Use a skill when it helps or when the user's instructions
 - Paths come from `src.utils.paths`, settings from `src.utils.config.load`. Tunable parameters, ports, data names
   and calibration profiles live in `config/`; each key has a reader and each quantity a unit.
 - Importing a module starts no process, thread, device or page. Never modify `sys.path`.
-- One Conda environment, `socialarm`; create no others. There is no ROS.
+- One Conda environment, `piperx-infra`; create no others. There is no ROS.
 - Third-party source stays unmodified in `external/` apart from the patches recorded in `external/sources.json`.
   An unknown revision is recorded as unknown. Keep licenses intact.
 - Each fact has one README, in Chinese where useful, and READMEs describe the present only. Measurements that justify
@@ -65,7 +65,7 @@ to check against them. Use a skill when it helps or when the user's instructions
 
 - One layout everywhere: LeRobot v3.0 datasets with the names of `src/utils/dataset.py`. The frame rate of a source
   comes from its own metadata.
-- Datasets and weights live on the data drive under `~/hdd1/SocialArm/`, reached through the ignored root links
+- Datasets and weights live on the data drive under `~/hdd1/PiperX-Infra/`, reached through the ignored root links
   `datasets` and `weights`. Check the mount (`findmnt -T ~/hdd1`) before writing. There is no local fallback.
 - `datasets/original/` only gains episodes. Recorded episodes and external recordings are never edited, and derived
   data goes to `datasets/refined/<name>/` with a manifest of its source, rates, stride and episode mapping.

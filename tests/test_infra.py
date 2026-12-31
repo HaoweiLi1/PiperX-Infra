@@ -213,7 +213,7 @@ def test_the_arm_contract_keeps_its_fields_under_its_name():
     def names(kind):
         return [field.name for field in dataclasses.fields(kind)]
 
-    assert arm.CONTRACT == "socialarm-arm"
+    assert arm.CONTRACT == "piperx-infra-arm"
     assert arm.SOURCES == ("teleop", "policy", "program", "check")
     assert names(arm.ArmState) == ["joints_rad", "gripper_m", "stamp_s", "velocities_rad_s", "efforts_nm",
                                    "gripper_force_n", "gripper_enabled", "fault"]

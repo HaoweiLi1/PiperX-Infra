@@ -38,7 +38,7 @@ home:
 headset:
   host: 10.42.0.1  # Address of the headset hotspot interface the page listens on.
   timeout_s: 0.15  # Controller data older than this holds the arm, seconds.
-  tls_directory: ~/.cache/socialarm/vr_tls  # Self-signed certificate and key of the headset page.
+  tls_directory: ~/.cache/piperx-infra/vr_tls  # Self-signed certificate and key of the headset page.
 leader:
   # The offset between the two arms' encoders (src.teleop.leader); it is measured again when an arm is moved.
   alignment: config/calibration/leader_alignment.json

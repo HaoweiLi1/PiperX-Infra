@@ -12,7 +12,7 @@ from src.utils.config import load
 
 ACTION_CONTRACT = "absolute_joint_jaw_m"
 ACTION_SOURCES = ("servo_command", "policy_target")
-TRAINING_SCHEMA = "socialarm-training-set"
+TRAINING_SCHEMA = "piperx-infra-training-set"
 VALUE_NAMES = [*JOINTS, "gripper"]  # Names of the seven values of `observation.state` and `action`.
 
 

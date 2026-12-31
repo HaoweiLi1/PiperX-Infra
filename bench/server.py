@@ -1,4 +1,4 @@
-"""A LeRobot checkpoint as a policy server of `socialarm-policy` on localhost (entry: scripts.bench.serve).
+"""A LeRobot checkpoint as a policy server of `piperx-infra-policy` on localhost (entry: scripts.bench.serve).
 
 Request: the observation of `src.policy.model` (`observation.images.<view>` as uint8 RGB, `observation.state`,
 `task`) and an optional nonnegative integer `sampling_seed`. Response: `actions`, the unnormalized

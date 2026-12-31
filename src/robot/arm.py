@@ -14,7 +14,7 @@ from typing import Callable, Protocol
 import numpy as np
 
 # Name of this contract (`Policy`, `Action`, `Arm`, `ArmState`, `SOURCES`).
-CONTRACT = "socialarm-arm"
+CONTRACT = "piperx-infra-arm"
 JOINTS = [f"joint{i}" for i in range(1, 7)]
 # What can control the arm, as stored with every command: `program` is a program that runs planned steps,
 # `check` the commissioning tool arm_check.

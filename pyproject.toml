@@ -1,4 +1,4 @@
-# Tool configuration only: SocialArm is run from the repository root (python -m ...), not installed.
+# Tool configuration only: PiperX-Infra is run from the repository root (python -m ...), not installed.
 
 # python -m pytest tests/test_<area>.py [-k "name words"]; see AGENTS.md.
 [tool.pytest.ini_options]

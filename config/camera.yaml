@@ -1,5 +1,5 @@
 # The station's three cameras, all Orbbec on one computer: one entry per camera under `cameras`, whose key is the
-# camera's name everywhere. Each has one capture process (src.camera.camera_worker, unit socialarm-camera-<name>),
+# camera's name everywhere. Each has one capture process (src.camera.camera_worker, unit piperx-infra-camera-<name>),
 # which opens the colour stream of the device with `device_serial` through Orbbec SDK v1.10.37 and writes `cache`;
 # every other program reads the caches. Depth is not captured. Intrinsics come from the devices' factory colour
 # parameters.
@@ -9,7 +9,7 @@ cameras:
   fixed_gemini335l:
     camera_id: fixed_gemini335l
     # Shared-memory frame cache written by this camera's worker and read by every consumer.
-    cache: /dev/shm/socialarm_camera_fixed_gemini335l
+    cache: /dev/shm/piperx_infra_camera_fixed_gemini335l
     device_pid: 2052
     # The serial tells this camera from the other Gemini, which has the same USB PID.
     device_serial: REPLACE_CAMERA_1
@@ -27,7 +27,7 @@ cameras:
   dabai:
     camera_id: dabai
     # Shared-memory frame cache written by this camera's worker and read by every consumer.
-    cache: /dev/shm/socialarm_camera_dabai
+    cache: /dev/shm/piperx_infra_camera_dabai
     device_pid: 1623
     device_serial: REPLACE_CAMERA_2
     mount: wrist
@@ -44,7 +44,7 @@ cameras:
   alternate_gemini335l:
     camera_id: alternate_gemini335l
     # Shared-memory frame cache written by this camera's worker and read by every consumer.
-    cache: /dev/shm/socialarm_camera_alternate_gemini335l
+    cache: /dev/shm/piperx_infra_camera_alternate_gemini335l
     device_pid: 2052
     device_serial: REPLACE_CAMERA_3
     mount: fixed

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the SocialArm Conda environment, or explicitly configure the CAN interface. The build starts no
+# Build the PiperX-Infra Conda environment, or explicitly configure the CAN interface. The build starts no
 # service and changes no system device.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +19,7 @@ if [[ "${1:-}" == can ]]; then
 fi
 install_packages=false
 create_environment=false
-environment=socialarm
+environment=piperx-infra
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --install-packages) install_packages=true ;;
@@ -39,14 +39,14 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 # install/check_environment.py and the package step below read the same specification.
-export SOCIALARM_SPECIFICATION="$ROOT/install/environment-$environment.yaml"
+export PIPERX_INFRA_SPECIFICATION="$ROOT/install/environment-$environment.yaml"
 if [[ ! -x "${CONDA_EXE:-}" ]]; then
     printf 'Initialize Conda in this terminal before running setup.sh.\n' >&2
     exit 1
 fi
 cd "$ROOT"
 if [[ "$create_environment" == true ]]; then
-    environment_name="$(sed -n 's/^name: //p' "$SOCIALARM_SPECIFICATION")"
+    environment_name="$(sed -n 's/^name: //p' "$PIPERX_INFRA_SPECIFICATION")"
     # conda create --yes replaces an existing environment of the same name without asking.
     environments="$("$CONDA_EXE" env list)"
     if awk -v name="$environment_name" '$1 == name { found = 1 } END { exit !found }' <<< "$environments"; then
@@ -56,7 +56,7 @@ if [[ "$create_environment" == true ]]; then
     fi
     # Create from the YAML channels and Conda section only; configured default channels are not used.
     # The pip section is last and installs after creation.
-    specification="$SOCIALARM_SPECIFICATION"
+    specification="$PIPERX_INFRA_SPECIFICATION"
     mapfile -t channels < <(sed -n '/^channels:$/,/^dependencies:$/s/^  - //p' "$specification" \
         | grep -vx nodefaults)
     mapfile -t packages < <(sed -n '/^dependencies:$/,/^  - pip:$/s/^  - //p' "$specification" \
@@ -83,7 +83,7 @@ python -I -c 'import sys; assert sys.version_info[:2] == (3, 12), "Deployment re
 if [[ "$install_packages" == true ]]; then
     # The pip section of the specification; local sources follow, each without its declared dependencies.
     requirements="$(mktemp)"
-    python -c 'import os, yaml; spec = yaml.safe_load(open(os.environ["SOCIALARM_SPECIFICATION"])); print(*next(item["pip"] for item in spec["dependencies"] if isinstance(item, dict)), sep="\n")' > "$requirements"
+    python -c 'import os, yaml; spec = yaml.safe_load(open(os.environ["PIPERX_INFRA_SPECIFICATION"])); print(*next(item["pip"] for item in spec["dependencies"] if isinstance(item, dict)), sep="\n")' > "$requirements"
     python -m pip install -r "$requirements"
     rm -f "$requirements"
     python -m pip install "$ROOT/external/pyAgxArm"

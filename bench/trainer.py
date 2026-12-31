@@ -2,11 +2,11 @@
 
     python -m bench.trainer <LeRobot training arguments>      (started by bench.run, one per GPU)
 
-Input: LeRobot training arguments and environment variables set by bench.run: SOCIALARM_BENCH_MODEL
-(`pi05` or `lawam`), SOCIALARM_INSTRUCTION_MODE (`scenario` keeps each episode's task text, `neutral` replaces
-it with `data.neutral_instruction`), SOCIALARM_POLICY_CONTRACT (checkpoint metadata),
-SOCIALARM_TRAIN_INDICES (optional file of bench.sampling) and
-SOCIALARM_SMOKE_WEIGHTS_ONLY (`1` saves no optimizer state). Output: LeRobot's run directory. In this process
+Input: LeRobot training arguments and environment variables set by bench.run: PIPERX_INFRA_BENCH_MODEL
+(`pi05` or `lawam`), PIPERX_INFRA_INSTRUCTION_MODE (`scenario` keeps each episode's task text, `neutral` replaces
+it with `data.neutral_instruction`), PIPERX_INFRA_POLICY_CONTRACT (checkpoint metadata),
+PIPERX_INFRA_TRAIN_INDICES (optional file of bench.sampling) and
+PIPERX_INFRA_SMOKE_WEIGHTS_ONLY (`1` saves no optimizer state). Output: LeRobot's run directory. In this process
 only, LeRobot functions are wrapped before training starts: the dataset factory replaces the training set's
 action statistics with those of chunk-relative actions and installs the selected starts, and for LaWAM the
 processor factory inserts the paired relative/absolute action steps around its normalizer (pi0.5 has them
@@ -63,7 +63,7 @@ def prepare_training_dataset(trainer, data: dict) -> None:
     from lerobot.utils.constants import ACTION
 
     original = trainer.make_train_eval_datasets
-    install_instruction_mode(trainer, os.environ["SOCIALARM_INSTRUCTION_MODE"], data["neutral_instruction"])
+    install_instruction_mode(trainer, os.environ["PIPERX_INFRA_INSTRUCTION_MODE"], data["neutral_instruction"])
 
     def make_datasets(cfg):
         dataset, evaluation = original(cfg)
@@ -72,14 +72,14 @@ def prepare_training_dataset(trainer, data: dict) -> None:
             dataset.meta.stats[ACTION] = compute_relative_action_stats(
                 numeric_statistics_inputs(dataset), dataset.meta.features, chunk_size=horizon,
                 exclude_joints=data["absolute_action_names"])
-        index_path = os.environ.get("SOCIALARM_TRAIN_INDICES")
+        index_path = os.environ.get("PIPERX_INFRA_TRAIN_INDICES")
         if index_path:
             install_sampler(trainer, Path(cfg.dataset.root), Path(index_path))
         return dataset, evaluation
 
     trainer.make_train_eval_datasets = make_datasets
 
-    if os.environ.get("SOCIALARM_SMOKE_WEIGHTS_ONLY") == "1":
+    if os.environ.get("PIPERX_INFRA_SMOKE_WEIGHTS_ONLY") == "1":
         from lerobot.common import train_utils
 
         save_state = train_utils.save_training_state
@@ -146,9 +146,9 @@ def main() -> None:
     from lerobot.scripts import lerobot_train
 
     data = load("bench")["data"]
-    install_checkpoint_contract(lerobot_train, json.loads(os.environ["SOCIALARM_POLICY_CONTRACT"]))
+    install_checkpoint_contract(lerobot_train, json.loads(os.environ["PIPERX_INFRA_POLICY_CONTRACT"]))
     prepare_training_dataset(lerobot_train, data)
-    if os.environ["SOCIALARM_BENCH_MODEL"] == "lawam":
+    if os.environ["PIPERX_INFRA_BENCH_MODEL"] == "lawam":
         install_lawam_relative_actions(data["absolute_action_names"])
     lerobot_train.main()
 

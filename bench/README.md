@@ -11,7 +11,7 @@
 | `sampling.py` | 挑训练起点：运动和运动前的一段全留，静止段抽稀 |
 | `trainer.py` | 训练进程：LeRobot 的训练程序，加上相对动作的统计、起点列表、指令方式、LaWAM 的相对动作处理 |
 | `run.py` | 启动一次微调：建运行目录、写记录、起训练进程、已知的两种崩溃后续跑、给每个 checkpoint 写契约 |
-| `server.py` | LeRobot checkpoint 的策略服务（`socialarm-policy`），只监听本机 |
+| `server.py` | LeRobot checkpoint 的策略服务（`piperx-infra-policy`），只监听本机 |
 | `scripts/bench/{sample,finetune,serve,run_policy}.py` | 四个命令行入口 |
 
 把服务的应答变成机械臂动作的那一层在 `src/policy/`（[说明](../src/README.md)）。

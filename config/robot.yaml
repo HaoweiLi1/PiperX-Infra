@@ -70,7 +70,7 @@ servo:
   # degrees. MOVE J settles within 0.05 degree (real arm 2026-11-20).
   position_tolerance_deg: 0.5
   # Every tick's command and feedback, for the recorder: one atomic file with the rows of the last second.
-  telemetry_path: /dev/shm/socialarm_servo_state.json
+  telemetry_path: /dev/shm/piperx_infra_servo_state.json
 
 # Gripper hardware: openings in metres.
 gripper:

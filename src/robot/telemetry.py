@@ -1,7 +1,7 @@
 """Publish the servo's rows for the recorder: one atomic file holding the most recent rows.
 
 Input: the dictionaries `src.robot.servo.Servo` records each tick, plus optional details of the program
-that supplies the targets. Output: `socialarm-servo` JSON at the configured path, rewritten every
+that supplies the targets. Output: `piperx-infra-servo` JSON at the configured path, rewritten every
 tick with the rows of the last second, so a reader polling slower than the servo still sees every row.
 Each row is serialized once when it arrives; a tick joins the stored bytes instead of encoding
 the whole window again (at 200 Hz re-serializing the window took 1 ms of the 5 ms period).
@@ -18,7 +18,7 @@ from pathlib import Path
 from src.robot.arm import JOINTS
 from src.utils.config import load
 
-SCHEMA = "socialarm-servo"
+SCHEMA = "piperx-infra-servo"
 _JSON = json.JSONEncoder(allow_nan=False, separators=(",", ":"))
 WINDOW_S = 1.0  # Rows kept in the file; a reader must poll at least this often to see every row.
 

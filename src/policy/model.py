@@ -27,7 +27,7 @@ from src.utils.config import load
 from src.utils.dataset import ACTION_CONTRACT
 
 # What a server must declare for its model to control the arm.
-PROTOCOL = "socialarm-policy"
+PROTOCOL = "piperx-infra-policy"
 INFERENCE_MODES = ("chunk", "select_action")
 
 

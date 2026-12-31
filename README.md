@@ -1,4 +1,4 @@
-# SocialArm
+# PiperX-Infra
 
 面向一条 PiPER-X 机械臂和三台相机的工位基础设施。可用模拟臂和 MuJoCo 三视角验证策略闭环，接入仿真数据，或在工位采集真实数据。
 用这条机械臂的项目在它上面加自己的 policy、任务和评测。三个部分：
@@ -54,9 +54,9 @@
 
 | 约定 | 名字 | 在哪 | 内容 |
 | --- | --- | --- | --- |
-| 机械臂接口 | `socialarm-arm` | `src/robot/arm.py` | `Policy`、`Action`、`Arm`、`ArmState`、来源名单 |
-| 策略服务 | `socialarm-policy` | `src/policy/model.py` | 观测的字段名、服务声明的元数据：动作 `absolute_joint_jaw_m`、`fps`、推理方式；传输是 OpenPI 的 WebSocket 客户端 |
-| 遥测 | `socialarm-servo` | `src/robot/telemetry.py` | servo 每拍的记录，录制服务读它 |
+| 机械臂接口 | `piperx-infra-arm` | `src/robot/arm.py` | `Policy`、`Action`、`Arm`、`ArmState`、来源名单 |
+| 策略服务 | `piperx-infra-policy` | `src/policy/model.py` | 观测的字段名、服务声明的元数据：动作 `absolute_joint_jaw_m`、`fps`、推理方式；传输是 OpenPI 的 WebSocket 客户端 |
+| 遥测 | `piperx-infra-servo` | `src/robot/telemetry.py` | servo 每拍的记录，录制服务读它 |
 
 `Policy`、`Action`、`Arm` 的字段，防护的做法，规划、相机和标定，都在 [src/README.md](src/README.md)。
 
@@ -65,7 +65,7 @@
 | 要换或要加 | 写什么 | 在哪里接上 | 别的不用动 |
 | --- | --- | --- | --- |
 | 控制方式（新的遥操设备、规则、模型） | 一个 `Policy` | 自己的程序里 `follow(arm, policy, leave)`；要录数据就在 `scripts/data_collection/collect.py` 加一个会话 | servo、限值、录制 |
-| 分段预测的模型，自己训练和加载 | 一个按 `socialarm-policy` 应答的策略服务，或进程内的 `metadata` 和 `infer` | 服务的端口；进程内的在自己的程序里交给 `ModelPolicy` 和 `follow` | `bench/`、`src/policy`、`scripts/bench/run_policy.py` |
+| 分段预测的模型，自己训练和加载 | 一个按 `piperx-infra-policy` 应答的策略服务，或进程内的 `metadata` 和 `infer` | 服务的端口；进程内的在自己的程序里交给 `ModelPolicy` 和 `follow` | `bench/`、`src/policy`、`scripts/bench/run_policy.py` |
 | 模型，用 bench 微调 | 只加配置不够：`config/bench.yaml` 一节，加上它的训练命令、相对动作处理和 checkpoint 加载；现在只适配了 π0.5 和 LaWAM | `bench/`、`scripts/bench/finetune.py`、`install/weights.py` | `src/policy`、`scripts/bench/run_policy.py` |
 | 机械臂驱动（SDK、总线） | 一个 `Arm` | `src/robot/motion.py` 的 `station_arm` | servo、规划、policy |
 | 机械臂型号 | URDF、`config/robot.yaml`、标定 | `src/robot/model.py` 的 URDF、标定、碰撞和渲染；主臂反馈的 CAN 帧在 `dual_feedback.py` | servo、policy；代码按六个关节加一个夹爪写 |
@@ -107,7 +107,7 @@ quest3 没有 Resume，要退出采集程序再启动，停住的原因以 `ARM 
 
 ```text
  遥操采集                 录制                      导出                        微调                    服务
- scripts.data_collection  datasets/original/real    datasets/refined/<名字>/    weights/finetuned/      socialarm-policy
+ scripts.data_collection  datasets/original/real    datasets/refined/<名字>/    weights/finetuned/      piperx-infra-policy
  .collect            ──▶  30 Hz，不断追加回合   ──▶  train、test，10 Hz     ──▶  <模型>/<MMDD_HHMM>/ ──▶  scripts.bench.serve
 ```
 
@@ -126,8 +126,8 @@ quest3 没有 Resume，要退出采集程序再启动，停住的原因以 `ARM 
 | [`install/`](install/README.md) | Conda 环境、安装脚本、第三方源码的取回和补丁、基座权重的下载 |
 | [`external/`](external/README.md) | 第三方源码；来源、版本和补丁登记在 `sources.json` |
 | `docs/` | [真机测量记录](docs/MEASUREMENTS.md)，限值的依据 |
-| `datasets/` | 指向 `~/hdd1/SocialArm/datasets` 的链接，不入库：`original/` 是录制，`refined/` 是导出和处理得到的 |
-| `weights/` | 指向 `~/hdd1/SocialArm/weights` 的链接，不入库：基座权重、下载缓存、`finetuned/` 是微调结果 |
+| `datasets/` | 指向 `~/hdd1/PiperX-Infra/datasets` 的链接，不入库：`original/` 是录制，`refined/` 是导出和处理得到的 |
+| `weights/` | 指向 `~/hdd1/PiperX-Infra/weights` 的链接，不入库：基座权重、下载缓存、`finetuned/` 是微调结果 |
 | `logs/` | 运行输出和运行时状态，不入库：`runtime/`（相机的独占锁）、`calibration/<相机>/<时间>/`（标定会话）、`arm_check/<时间>/`（上机测量） |
 
 - 引用方向、路径和配置的规则见 [AGENTS.md](AGENTS.md#structure)。
@@ -167,7 +167,7 @@ python -m pytest tests/test_data_collection.py -k 'simulation_round_trip or came
 
 ## 运行
 
-在仓库根目录、Conda 环境 `socialarm` 下运行（[安装](install/README.md)）。
+在仓库根目录、Conda 环境 `piperx-infra` 下运行（[安装](install/README.md)）。
 
 不需要机械臂和相机：
 

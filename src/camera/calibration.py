@@ -451,7 +451,7 @@ class CalibrationSession:
         if name != camera_id:
             raise ValueError("Shared camera does not match camera.yaml")
         profile = dict(
-            schema="socialarm-camera-calibration", camera_id=name, mount=settings["mount"],
+            schema="piperx-infra-camera-calibration", camera_id=name, mount=settings["mount"],
             device_info=dict(device or {}), recorded_at=datetime.now(timezone.utc).isoformat(),
             intrinsics=intrinsics, distortion=distortion, intrinsic_source="Orbbec SDK factory color parameters",
             optical_frame="camera_color_optical", extrinsics=None, board=load("camera")["board"],

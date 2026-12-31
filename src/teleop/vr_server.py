@@ -111,7 +111,7 @@ def ensure_tls_certificate(directory: Path) -> tuple[Path, Path]:
             "-out",
             str(certificate),
             "-subj",
-            "/CN=socialarm-quest-teleop",
+            "/CN=piperx-infra-quest-teleop",
         ],
         check=True,
         capture_output=True,

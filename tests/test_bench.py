@@ -243,7 +243,7 @@ def test_model_policy_hands_on_new_chunks_once_and_holds_when_inference_stops(tm
 
     limits = (servo.joint_limits, servo.gripper_max_m)
     for wrong in ({"action_contract": "native_delta"}, {"protocol": "another"}, {"inference": "queue"}):
-        with pytest.raises(ValueError, match="must speak socialarm-policy"):
+        with pytest.raises(ValueError, match="must speak piperx-infra-policy"):
             ModelPolicy(SimpleNamespace(metadata={**FakeModel.metadata, **wrong}), mock_observation, "fist", *limits)
     for key, value in (("fps", 0), ("fps", float("nan")), ("n_action_steps", -1), ("n_action_steps", 1.5)):
         with pytest.raises(ValueError, match=key):
@@ -685,9 +685,10 @@ def test_a_known_transient_crash_restarts_once_per_saved_step_and_keeps_every_lo
     assert (output / "train.log").read_text() == failure and (output / "train_attempt_2.log").read_text() == failure
     assert json.loads((output / "provenance.json").read_text())["attempts"] == record["attempts"]
     environment = environments[0]
-    assert environment["SOCIALARM_BENCH_MODEL"] == "lawam" and environment["SOCIALARM_INSTRUCTION_MODE"] == "neutral"
-    assert environment["SOCIALARM_TRAIN_INDICES"] == "/starts.npz"
-    assert "SOCIALARM_SMOKE_WEIGHTS_ONLY" not in environment
+    assert environment["PIPERX_INFRA_BENCH_MODEL"] == "lawam"
+    assert environment["PIPERX_INFRA_INSTRUCTION_MODE"] == "neutral"
+    assert environment["PIPERX_INFRA_TRAIN_INDICES"] == "/starts.npz"
+    assert "PIPERX_INFRA_SMOKE_WEIGHTS_ONLY" not in environment
 
 
 @pytest.mark.parametrize("difference", ["recorded episode", "action source"])

@@ -9,7 +9,7 @@
 | --- | --- |
 | `robot/` | 机械臂：`arm.py` 接口约定（`Policy`、`Action`、`Arm`）和模拟机械臂；`motion.py` 打开机械臂（`open_arm`）并执行规划好的运动；`planner.py` 规划步骤运动；`control.py` 控制进程和让 policy 控制机械臂的 `follow`；`servo.py` 限速、保持和记录；`model.py` 由官方 URDF 生成 MuJoCo 模型，提供碰撞检查和渲染所用的工位几何；`ik.py` 正逆解；`agx_arm.py` 经 SDK 接 CAN；`telemetry.py` 给录制的每拍记录；`dual_feedback.py` 被动读两条臂的反馈；`can_link.py` CAN 接口状态和独占；`arm_check.py` 上真机用的测量 |
 | `teleop/` | 主臂和 quest3，各是一个 `Policy`：`leader.py` 主臂跟随（对齐补偿、平滑、限位处停）；`quest.py`、`mapping.py`、`grasp_assist.py` 是 quest3 的 D-R2 控制器，`vr_server.py` 头显页面服务 |
-| `policy/` | 模型接到机械臂的那一层：`model.py` 的 `PolicyClient` 连接策略服务，`ModelPolicy` 把服务的应答变成 `Action`，并定义服务协议 `socialarm-policy` |
+| `policy/` | 模型接到机械臂的那一层：`model.py` 的 `PolicyClient` 连接策略服务，`ModelPolicy` 把服务的应答变成 `Action`，并定义服务协议 `piperx-infra-policy` |
 | `camera/` | `camera_worker.py` 每台相机的唯一采集进程；`camera.py` 彩色画面采集（`ColorCamera`）和共享帧缓存；`cameras.py` 从相机缓存或 MuJoCo 生成多视角观测；`calibration.py` 手眼标定，`board.py` 标定板的识别和打印 |
 | `utils/` | `config.py` 读配置；`paths.py` 管理路径、输出命名和 JSON 原子写入；`dataset.py` 数据集和策略观测共用的视角和字段 |
 
@@ -159,13 +159,13 @@ READY 和实时指令都用它。
 
 ## 怎么运行
 
-在仓库根目录、Conda 环境 `socialarm` 下运行。`scripts/station.sh` 把每个部件作为 systemd 用户单元启动，
+在仓库根目录、Conda 环境 `piperx-infra` 下运行。`scripts/station.sh` 把每个部件作为 systemd 用户单元启动，
 它本身不让机械臂运动；启动、停止服务和真机操作都需要负责人授权。
 
 ```bash
 scripts/station.sh start                   # 整个站点：相机、录制服务、站点页
-scripts/station.sh start cameras           # 每台相机一个 socialarm-camera-<id>
-scripts/station.sh start recorder|page     # socialarm-recorder、socialarm-page
+scripts/station.sh start cameras           # 每台相机一个 piperx-infra-camera-<id>
+scripts/station.sh start recorder|page     # piperx-infra-recorder、piperx-infra-page
 scripts/station.sh stop [cameras|recorder|page] | status   # stop 不带部件名则全部停止
 # 诊断和工具
 python -m src.robot.arm_check hold|step --arm mock|real [--joint N]   # 保持位姿、单关节测滞后
@@ -173,7 +173,7 @@ python -m src.robot.can_link [--exclusive]     # CAN 接口是否可用、有没
 ```
 
 - 机械臂不是站点的部件：让它运动的程序（采集 `scripts.data_collection.collect`）自己驱动它。录制要三台相机、
-  录制服务和 servo 发布的记录（`socialarm-servo`）；相机标定也用这份记录里的关节角。
+  录制服务和 servo 发布的记录（`piperx-infra-servo`）；相机标定也用这份记录里的关节角。
 
 检查：`python -m pytest tests/test_infra.py -k "<关键词>"`，修改时只跑相关的关键词。
 
