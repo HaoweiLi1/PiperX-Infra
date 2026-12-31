@@ -61,10 +61,10 @@ owns the arm separately from the station services. Review the [control limits](.
 before starting a program that moves the arm.
 
 Verify the [data drive and symlinks](../install/README.md#data-and-weights) on this machine.
-Reserve space for temporary RGB images as well as the final videos, depth and telemetry.
+Live recording encodes RGB during capture and stores depth and telemetry alongside the videos.
 At these resolutions, uncompressed uint16 depth alone is 141.3 MB/s across the three views.
 Compression depends on scene detail and noise. A short trial on the target disk measures both
-peak space during capture and final size after encoding.
+sustained write throughput and final size.
 
 ## 3. Start the station
 
@@ -97,7 +97,7 @@ The operator positions the arm. The page only samples poses.
 
 Review the residuals before **Apply**. Applying a result updates that camera's `calibration` in
 `config/camera.yaml`. Review the Git diff before sharing a station profile. Uncalibrated views store
-null extrinsics. The [frame conventions](../src/README.md#接口) distinguish the physical camera
+null extrinsics. The [frame conventions](../src/README.md#calibration) distinguish the physical camera
 from the upright recorded view. The procedure leaves joint zero offsets unchanged.
 
 ## 5. Check a recording
@@ -107,9 +107,9 @@ from the upright recorded view. The procedure leaves joint zero offsets unchange
 2. Keep the cameras and controller running until the recorder returns to `idle`.
    Confirm the episode count increased and the error field is empty.
 3. In **Replay**, select the dataset and episode. Inspect all three videos, depth, camera parameters
-   and the measured pose. Use [the sensor reader](../data_collection/README.md#传感器记录)
+   and the measured pose. Use [the sensor reader](../data_collection/README.md#sensor-history)
    for the complete servo history between frames.
 4. When the station is idle, run `scripts/station.sh stop`. The recorder finishes before the cameras stop.
 
-If an episode disappears, check the recorder error and journal first. A single slow depth write can
-delay the next recording tick enough to discard an open episode. See [measurements](MEASUREMENTS.md#concurrent-recording-and-inference).
+If the count does not increase, inspect the recorder error and journal. Finalization waits for queued
+writes and video encoders. See [recording measurements](MEASUREMENTS.md#concurrent-recording-and-inference).

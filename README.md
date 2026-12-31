@@ -125,7 +125,7 @@ Replay uses the calibration saved with the episode.
 - RGB views are `fixed` and `alternate` at 640 × 400, and `wrist` at 640 × 480.
 - Pick a dataset name and a separate episode task on the station page or use `--dataset` and `--task`.
   Leaving the name blank on the page uses `real` or `simulated` for the active arm.
-- Station recordings include [sensor data](data_collection/README.md#传感器记录) and lossless registered
+- Station recordings include [sensor data](data_collection/README.md#sensor-history) and lossless registered
   uint16 depth for all three views by default. Indexed Arrow files retain velocities, efforts, camera
   identity, timestamps, optics and applied extrinsics. Uncalibrated views keep null extrinsics.
 - `observation.state` holds six measured joint angles in radians and jaw opening in metres.
@@ -134,7 +134,7 @@ Replay uses the calibration saved with the episode.
   produce repeated or skipped image sequences. The same episode keeps every 200 Hz servo tick in the sensor
   file. Join by sequence, or use `iter_servo(root, episode)` to read the original timeline.
   Export uses the source metadata and defaults to 10 Hz.
-  Split by episode. The [dataset manifest](data_collection/README.md#录制格式) preserves the mapping.
+  Split by episode. The [dataset manifest](data_collection/README.md#dataset-layout) preserves the mapping.
 - A `servo_command` was already sent at the observation time. Chunk serving skips that first label.
   A `policy_target` is a request and keeps label zero. Both models learn relative joint offsets and
   absolute jaw widths. Their saved processors recover absolute actions for the servo.
@@ -166,15 +166,10 @@ class HoldModel:
 
 ## Validation
 
-The [ten-minute load test](docs/MEASUREMENTS.md#concurrent-recording-and-inference)
-exposed two recording deadline misses with concurrent inference and live preview.
-The recorder discards an open episode when it falls more than a frame period behind.
-
-See [bench results](bench/README.md#已经验证的) for short training and inference checks,
-[recording checks](data_collection/README.md#已经验证的) for synthetic capture, and
-[measurements](docs/MEASUREMENTS.md) for historical hardware evidence.
-The [station entry](bench/README.md#station-entry) starts from the measured pose and streams joint and jaw
-commands together. The timing notes distinguish earlier hardware measurements from current synthetic checks.
+The [recording measurements](docs/MEASUREMENTS.md#concurrent-recording-and-inference) cover
+three RGB-D streams, 200 Hz telemetry, browser preview and local inference on one host.
+See [model checks](bench/README.md#validation) for short training and inference tests and
+[station entry](bench/README.md#station-entry) for hardware operation.
 
 ## Control limits
 
@@ -194,7 +189,7 @@ acceleration to 720°/s². The configured jaw force is 5 N. The CAN writer is ex
   command with measured angles and keeps the grip. Clear the cause before restarting.
   See [teleoperation recovery](src/README.md).
 - Self-contact tolerance is 5 mm. **Table tolerance is 50 mm**, which leaves weak table protection.
-  [J4 zero uncertainty](src/README.md#没有验证过的) remains documented. No zero corrections are applied by the policy.
+  [J4 zero uncertainty](src/README.md#encoder-mapping) remains documented. No zero corrections are applied by the policy.
 - The software has no person detection or torque cutoff. A software hold keeps the grip and power.
   Hardware emergency stopping is separate.
 
