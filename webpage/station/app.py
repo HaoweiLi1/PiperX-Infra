@@ -4,7 +4,6 @@ Only the recording service and calibration session accept commands. All arm data
 """
 
 import json
-import threading
 import time
 from urllib.parse import urlsplit
 
@@ -15,10 +14,11 @@ from data_collection import client as recording_client
 from src.camera.calibration import CalibrationSession, RobotReader
 from src.camera.camera import MAX_FRAME_AGE_S, cache_dir, read_shared
 from src.robot.can_link import CanLink, arm_connection
-from src.robot.model import FINGERS, StationModel, joint_position_limits
+from src.robot.model import joint_position_limits
 from src.robot.telemetry import read_state
 from src.utils.config import load
 from src.utils.paths import REPO_ROOT
+from webpage.station.render import install_render_route
 from webpage.station.replay import install_replay_routes
 
 CAMERAS = load("camera")["cameras"]
@@ -69,15 +69,6 @@ def install_camera_routes(app):
             return jsonify(ok=False, error=str(exc)), 503
 
 
-def arm_map(station, pose):
-    """Joint origins, fingertips and TCP in base-frame metres, from the simulator's encoder mapping."""
-    station.place(pose["joint_positions_rad"], pose["gripper_opening_m"])
-    data = station.data
-    links = ["base_link", *(f"link{i}" for i in range(1, 7))]
-    return dict(links=[data.body(name).xpos.tolist() for name in links],
-                jaws=[data.body(name).xpos.tolist() for name in FINGERS], tcp=data.site("tcp").xpos.tolist())
-
-
 def cache_frames(camera):
     """Return the call that reads one camera's shared picture, for the calibration session."""
     return lambda: read_shared(cache_dir(camera))
@@ -89,8 +80,7 @@ def create_app():
     app.json.sort_keys = False
     install_camera_routes(app)
     install_replay_routes(app, depth_preview)
-    station = None
-    map_lock = threading.Lock()
+    install_render_route(app, picture)
     session = CalibrationSession(cache_frames, REPO_ROOT, RobotReader(read_state))
     can_link = CanLink(load("robot")["can"]["arm"])
 
@@ -113,14 +103,7 @@ def create_app():
     @app.get("/state")
     def state():
         """Return robot feedback and the arm connection status."""
-        nonlocal station
         feedback = read_state()
-        if "map" in request.args and feedback["fresh"]:
-            with map_lock:
-                if station is None:
-                    station = StationModel()
-                feedback["mapping"] = dict(measured=arm_map(station, feedback),
-                                           commanded=arm_map(station, feedback["command"]))
         backend = "sim" if feedback.get("simulation") else "real"
         link = arm_connection(can_link.state(), backend, feedback["fresh"])
         return jsonify(ok=True, robot=feedback, robot_link=link)
@@ -159,7 +142,7 @@ def create_app():
             else:
                 match request.get_json():
                     case {"action": "start"} as data:
-                        result = recording_client.start(data.get("label", ""))
+                        result = recording_client.start(data.get("label", ""), data.get("dataset"))
                     case {"action": "stop"}:
                         result = recording_client.stop()
                     case _:

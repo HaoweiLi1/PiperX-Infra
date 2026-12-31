@@ -1685,14 +1685,16 @@ def test_recording_dispatch_only_stops_on_explicit_stop(monkeypatch):
 
     calls = []
     client = app.create_app().test_client()
-    monkeypatch.setattr(app.recording_client, "start", lambda label: calls.append(label) or dict(ok=True))
+    monkeypatch.setattr(app.recording_client, "start",
+                        lambda label, dataset: calls.append((label, dataset)) or dict(ok=True))
     monkeypatch.setattr(app.recording_client, "stop", lambda: calls.append("stop") or dict(ok=True))
     assert client.post("/recording", json=dict(action="start", label="reach")).status_code == 200
     for payload in (dict(action="stats"), {}, ["stop"]):
         assert client.post("/recording", json=payload).status_code == 400
-    assert calls == ["reach"]
+    assert calls == [("reach", None)]
+    assert client.post("/recording", json=dict(action="start", label="reach", dataset="trial")).status_code == 200
     assert client.post("/recording", json=dict(action="stop")).status_code == 200
-    assert calls == ["reach", "stop"]
+    assert calls == [("reach", None), ("reach", "trial"), "stop"]
 
 
 @pytest.mark.parametrize("period_s", [0.2, 0.1, 0.05, 0.01])
@@ -1847,21 +1849,42 @@ def test_position_changes_distinguish_coarse_encoders_from_a_stall(monkeypatch, 
     assert delta == pytest.approx(servo.max_acceleration * servo.period_s**2)
 
 
-def test_diagnostics_maps_measured_and_sent_poses_only_on_request(monkeypatch):
+def test_diagnostics_renders_measured_and_sent_poses_only_on_request(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.robot.model import load_calibration
     from webpage.station import app
 
     q = np.deg2rad(load("policy")["ready_joints_deg"])
+    monkeypatch.setattr(app, "read_state", lambda: dict(fresh=False))
+    station = app.create_app()
+    assert "mapping" not in station.test_client().get("/state").json["robot"]
 
-    def pose(joints):
-        return dict(joint_positions_rad=joints.tolist(), gripper_opening_m=0.04)
+    def pose(joints, jaw=0.04):
+        return ",".join(map(str, [*joints, jaw]))
 
-    monkeypatch.setattr(app, "read_state", lambda: dict(pose(q), fresh=True, simulation=True, command=pose(q + 0.03)))
-    page = app.create_app().test_client()
-    assert "mapping" not in page.get("/state").json["robot"]
-    mapping = page.get("/state?map").json["robot"]["mapping"]
+    def image(params):
+        reply = station.test_client().get("/render", query_string=params)
+        assert reply.status_code == 200 and reply.mimetype == "image/jpeg"
+        pixels = cv2.imdecode(np.frombuffer(reply.data, np.uint8), cv2.IMREAD_COLOR)
+        assert pixels.shape == (480, 960, 3)
+        return reply.data, json.loads(reply.headers["X-Frame"])
+
+    # Use independent request threads to exercise EGL context ownership.
+    requests = [
+        dict(pose=pose(q), sent=pose(q + 0.03)),
+        dict(pose=pose(q)),
+        dict(pose=pose(q, 0.08)),
+        dict(pose=pose(q), azimuth=45),
+        dict(pose=pose(q), offsets="0,0,0,0,0,0"),
+    ]
+    with ThreadPoolExecutor(max_workers=3) as clients:
+        frames = list(clients.map(image, requests))
+    assert len({jpeg for jpeg, _ in frames}) == len(requests)
     for key, angles in (("measured", q), ("commanded", q + 0.03)):
-        np.testing.assert_allclose(mapping[key]["tcp"], tcp_kinematics(angles)[0][:3, 3], atol=1e-9)
-        assert len(mapping[key]["links"]) == 7 and len(mapping[key]["jaws"]) == 2
+        np.testing.assert_allclose(frames[0][1][key]["tcp"], tcp_kinematics(angles)[0][:3, 3], atol=1e-9)
+    raw = q - load_calibration()["applied_offsets_rad"]
+    np.testing.assert_allclose(frames[-1][1]["measured"]["tcp"], tcp_kinematics(raw)[0][:3, 3], atol=1e-9)
 
 
 def test_replay_locates_a_later_episode_in_shared_video_and_serves_ranges(tmp_path, monkeypatch):

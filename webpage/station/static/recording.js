@@ -2,6 +2,11 @@
 (() => {
     const button = $("recording-toggle");
     const label = $("recording-label");
+    const dataset = $("recording-dataset");
+    dataset.onfocus = async () => {
+        const {datasets} = await stationRequest("/episodes");
+        $("recordings").replaceChildren(...Object.keys(datasets).map(name => new Option(name, name)));
+    };
     let recording = false;
     let changing = false;
 
@@ -12,7 +17,7 @@
         $("recording-state").textContent = saving ? "Saving" : recording ? "Recording" : "Idle";
         $("frames").textContent = state.frames.toLocaleString("en-US");
         $("recording-config").textContent = state.fps + " Hz · " + Object.keys(state.views).length + " views";
-        label.disabled = saving || recording;
+        dataset.disabled = label.disabled = saving || recording;
         if (state.depth_views) $("channels").textContent = state.depth_views.length
             ? "RGB + depth · " + state.depth_views.join(", ") : "RGB";
         button.disabled = saving;
@@ -33,7 +38,8 @@
         changing = true;
         button.disabled = true;
         try {
-            const data = recording ? {action: "stop"} : {action: "start", label: label.value};
+            const data = recording ? {action: "stop"}
+                : {action: "start", label: label.value, dataset: dataset.value.trim() || null};
             show((await stationRequest("/recording", data)).recording);
         } catch (error) {
             $("recording-status").textContent = error.message;

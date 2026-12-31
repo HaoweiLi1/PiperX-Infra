@@ -15,6 +15,14 @@ compared with 0.178024 rad when each unchanged reading counted as a stall. One i
 after 80 static samples advanced the command by one acceleration step. Sustained drift in the commanded
 direction still counts as measured progress.
 
+A second test drove the same servo with a single 0.4 rad step and supplied J1 readings directly.
+At 200 Hz over one second, a ramp of 0.001 rad/s and a drift of just 1e-10 rad per tick each
+allowed the full command after 350 ms. With the 0.001 rad/s ramp quantized to 0.0001 rad it
+took 545 ms. With a stationary axis and independent Gaussian noise (standard deviation 0.0001 rad,
+NumPy default_rng seeds 0 through 99, 201 readings per run relative to the first), 8 of 100 runs
+reached the full command. The median final command was 0.099 rad. These synthetic counterexamples
+give no estimate of station noise or failure probabilities. The cadence rule does not bound lead by actual travel.
+
 A synthetic 30 Hz test used three native-size camera caches, high-entropy RGB, and sloped depth with noise.
 Two five-second runs, without and with preview, each saved 151 samples including the initial frame.
 All 453 depth maps per run matched bit for bit. Compressed depth took 51.5% of raw bytes on this input.
@@ -24,6 +32,13 @@ The mock servo tick interval p95 was 5.028 ms without preview and 5.082 ms with 
 gave 5.024 and 5.026 ms, then 5.097 and 5.023 ms. These short runs cannot resolve a small latency effect.
 They exclude USB traffic, HTTP transport and browser decoding. In a fresh process loading the page and requesting
 state and calibration status, peak RSS fell from 265 to 121 MiB by deferring simulation and solver imports.
+
+A named recording with all three depth views, camera metadata and servo feedback saved 151 ticks in
+five seconds at 30 Hz. All 453 depth images matched on reload, including each view's corresponding
+sensor sequence. A separate 150-frame run spent 0.16 ms median and 0.31 ms p95 writing sensor rows.
+The on-demand MuJoCo view used about 122 MiB RSS before the first render and 582 MiB after EGL
+initialization. The first request took about 565 ms and 120 warm frames took about 3 ms median.
+These measurements used a local Flask test client and synthetic device inputs.
 
 ## Model client timing · 2026-12-31
 

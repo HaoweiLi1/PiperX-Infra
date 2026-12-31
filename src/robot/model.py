@@ -154,12 +154,17 @@ def bounds(survey: dict) -> tuple[np.ndarray, np.ndarray]:
 
 
 class StationModel:
-    """Calibrated arm and table at an encoder pose for rendering or collision queries."""
+    """Place the station joints and jaws for rendering or collision queries.
 
-    def __init__(self, cameras: dict | None = None):
+    The default scene accepts raw encoder angles. A supplied MJCF may instead apply recorded offsets at placement.
+    """
+
+    def __init__(self, cameras: dict | None = None, *, xml: str | None = None):
         import mujoco
 
-        self.model = mujoco.MjModel.from_xml_string(arm_xml(table=True, cameras=cameras))
+        if xml is None:
+            xml = arm_xml(table=True, cameras=cameras)
+        self.model = mujoco.MjModel.from_xml_string(xml)
         self.data = mujoco.MjData(self.model)
         self.arm = [self.model.joint(name).qposadr[0] for name in JOINTS]
         self.fingers = [self.model.joint(name).qposadr[0] for name in ("gripper_joint1", "gripper_joint2")]

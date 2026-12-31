@@ -7,6 +7,15 @@
     <link rel="stylesheet" href="/static/station.css">
 </head>
 <body data-view="live">
+{% macro joint_table(id) -%}
+<div class="scroll">
+    <table>
+        <thead><tr><th>Axis</th><th>Target °</th><th>Sent °</th><th>Actual °</th>
+            <th>Speed °/s</th><th>Torque N·m</th></tr></thead>
+        <tbody id="{{ id }}"></tbody>
+    </table>
+</div>
+{%- endmacro %}
 <header>
     <div class="brand">
         <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -64,23 +73,32 @@
             </div>
         </section>
         <section data-pane="diagnostics" hidden>
-            <div class="heading"><h2>Arm mapping</h2><span id="map-origin"></span></div>
-            <canvas id="arm-map" width="1000" height="340" aria-label="Side and top views of the arm"></canvas>
-            <div class="map-key mono"><span>● Measured</span> <span>┄ Command</span> <span id="tcp"></span></div>
-            <div class="heading"><h2>Servo feedback</h2><span id="source"></span></div>
-            <div class="scroll">
-                <table>
-                    <thead><tr><th>Axis</th><th>Target °</th><th>Sent °</th><th>Actual °</th>
-                        <th>Speed °/s</th><th>Torque N·m</th></tr></thead>
-                    <tbody id="readings"></tbody>
-                </table>
+            <div class="heading">
+                <h2>MuJoCo · measured pose</h2>
+                <div class="orbit">
+                    <button id="overlay" aria-pressed="false">Overlay sent pose</button>
+                    <button id="zoom-out" aria-label="Zoom out">−</button>
+                    <button id="zoom-in" aria-label="Zoom in">+</button>
+                    <button id="reset-view">Reset view</button>
+                </div>
             </div>
+            <div id="viewport">
+                <span id="map-origin" role="status">Waiting for feedback</span>
+                <img id="arm-map" alt="PiPER-X, gripper and tabletop at the measured pose"
+                     draggable="false" tabindex="0" hidden>
+            </div>
+            <div class="map-key mono">
+                <span id="tcp"></span>
+                <span>Drag to orbit · Scroll to zoom</span>
+            </div>
+            <div class="heading"><h2>Servo feedback</h2><span id="source"></span></div>
+            {{ joint_table("readings") }}
         </section>
         <section data-pane="replay" hidden>
             <div class="heading"><h2 id="replay-title">Episode replay</h2><span id="clip-info" class="mono"></span></div>
             <div class="screen">
                 <video id="clip" playsinline muted preload="metadata"></video>
-                <img id="depth-still" hidden alt="Depth at the selected frame">
+                <img id="depth-still" hidden alt="Depth or arm pose at the selected frame">
                 <p id="empty" role="status">Choose a saved episode</p>
             </div>
             <div id="transport">
@@ -90,6 +108,10 @@
                 <button id="next" disabled aria-label="Next frame">›</button>
                 <span id="time" class="mono"></span>
             </div>
+            <section id="recorded-arm" hidden>
+                <div class="heading"><h2>Recorded feedback</h2><span id="saved-jaw" class="mono"></span></div>
+                {{ joint_table("saved-joints") }}
+            </section>
         </section>
         <section data-pane="calibration" id="calibration-view" hidden>
             <div class="heading"><h2 id="calibration-title">Board detection</h2></div>
@@ -114,11 +136,25 @@
     <aside>
         <section data-pane="replay" hidden>
             <div class="heading"><h2>Saved episodes</h2><button id="refresh">Refresh</button></div>
-            <label for="dataset">Source</label><select id="dataset"></select>
+            <label for="dataset">Dataset name</label><select id="dataset"></select>
             <label for="episode">Episode index</label><input id="episode" type="number" min="0" step="1">
             <label for="view">Camera</label><select id="view"></select>
             <button id="show-depth" hidden>Inspect depth</button>
+            <button id="show-arm" hidden>Inspect in MuJoCo</button>
             <p id="replay-status" role="status"></p>
+            <section id="recorded-camera" hidden>
+                <h3 id="camera-id"></h3>
+                <dl>
+                    <dt>Serial</dt><dd id="camera-serial"></dd>
+                    <dt>RGB frame</dt><dd id="frame-seq"></dd>
+                    <dt>Depth − RGB</dt><dd id="frame-skew"></dd>
+                    <dt>Extrinsics</dt><dd id="extrinsic-frame"></dd>
+                </dl>
+                <details>
+                    <summary>Camera parameters</summary>
+                    <pre id="recorded-optics"></pre>
+                </details>
+            </section>
         </section>
         <section id="recording-panel" data-pane="live diagnostics calibration">
             <div class="heading"><h2>Recording</h2><span id="recording-state" class="badge">Checking</span></div>
@@ -126,6 +162,9 @@
                 <span><strong id="frames">—</strong> frames</span>
                 <span id="recording-config"></span>
             </div>
+            <label for="recording-dataset">Dataset name</label>
+            <input id="recording-dataset" list="recordings" placeholder="Default for this arm" autocomplete="off">
+            <datalist id="recordings"></datalist>
             <label for="recording-label">Episode task</label>
             <input id="recording-label" type="text" maxlength="80" placeholder="Describe the task" autocomplete="off">
             <div id="channels" class="hint">RGB{% if depth %} + depth · {{ depth|join(', ') }}{% endif %}</div>

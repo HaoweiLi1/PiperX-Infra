@@ -186,6 +186,10 @@ progress { width: 100%; accent-color: var(--live); }
     .monitor { padding: 12px; }
     #arm-status { order: 1; width: 100%; }
 }
+@media (max-width: 390px) {
+    .camera-grid { grid-template-columns: 1fr; }
+    figure:first-child, figure.focused { grid-column: auto; }
+}
 @media (prefers-reduced-motion: reduce) {
     .track i, button { transition: none; }
     [data-state="recording"] .badge::before { animation: none; }
@@ -209,12 +213,23 @@ dd { margin: 0; font-family: var(--mono); text-align: right; }
 #verify, #show-depth { margin-top: 12px; }
 #calibration-frame-status, #check, #replay-status { font-size: 13px; color: var(--muted); }
 #calibration-canvas { height: min(50vw, 55dvh); }
-#arm-map { border-radius: 3px; }
+#viewport {
+    position: relative;
+    display: grid;
+    place-items: center;
+    aspect-ratio: 2;
+    background: #dfe4e3;
+    color: var(--muted);
+    font-size: 13px;
+}
+#arm-map { position: absolute; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+#arm-map:active { cursor: grabbing; }
+.orbit { display: flex; gap: 4px; }
+.orbit button { width: auto; padding: 0 9px; height: 30px; font-size: 12px; }
+#overlay[aria-pressed=true] { background: #ffebd2; border-color: #d69b50; color: #794612; }
 .map-key, #transport { display: flex; gap: 12px; align-items: center; }
-.map-key { margin-block: 12px 30px; flex-wrap: wrap; }
-.map-key span:first-child { color: var(--live); }
-.map-key span:nth-child(2) { color: #995b14; }
-#tcp { margin-left: auto; }
+.map-key { margin-block: 10px 24px; flex-wrap: wrap; justify-content: space-between; color: var(--muted); }
+#tcp { color: var(--ink); }
 .scroll { overflow: auto; }
 table { border-collapse: collapse; width: 100%; white-space: nowrap; text-align: right; }
 td, th { padding: 11px 8px; border-block: 1px solid var(--rule); }
@@ -249,9 +264,19 @@ td:nth-child(4) { color: var(--live); }
     .depth { padding-inline: 3px; }
     #transport { gap: 5px; }
     #play { min-width: auto; }
-    #tcp { margin-left: 0; }
+    .orbit button { padding-inline: 7px; }
     #calibration-canvas, .screen { height: 64vw; }
 }
 .keys { font-size: 11px; margin-top: 12px; line-height: 2; }
 kbd { font: inherit; color: var(--ink); background: var(--paper); padding: 2px 4px; border-radius: 3px; }
 [data-view=replay] .summary { visibility: hidden; }
+#show-arm { margin-top: 8px; }
+#recorded-arm { margin-top: 26px; }
+#recorded-camera { padding: 0; border: 0; }
+#recorded-camera h3 { font-size: 14px; overflow-wrap: anywhere; }
+#recorded-camera dd { overflow-wrap: anywhere; min-width: 0; }
+#recorded-camera dl { grid-template-columns: auto minmax(0, 1fr); gap: 0 8px; }
+#recorded-camera details { margin-top: 14px; font-size: 13px; }
+#recorded-camera summary { cursor: pointer; }
+#recorded-optics { font: 12px/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (min-width: 921px) { .screen { height: min(40vw, 48dvh); } }
