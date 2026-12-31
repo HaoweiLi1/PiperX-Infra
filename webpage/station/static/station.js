@@ -103,14 +103,14 @@ function renderArm(link, robot) {
     });
     if (tab() !== "diagnostics") return;
     renderReadings($("readings"), r);
-    $("source").textContent = r ? "Jaw · Target / sent / actual   " +
+    $("source").textContent = r ? "Jaw · Target / sent / measured   " +
         [cmd.target_gripper_opening_m, cmd.gripper_opening_m, r.gripper_opening_m]
             .map(value => number(value, 1000)).join(" / ") + " mm" : "";
     showPose(r);
 }
 
 const scene = $("arm-map"), overlay = $("overlay");
-const defaults = {azimuth: 113, elevation: -23, distance: 1.12};
+const defaults = {azimuth: 103, elevation: -19, distance: 1.18};
 let camera = {...defaults}, measured, offsets, tcpOffset, renderer, pending, displayed;
 
 function showPose(sample, calibration, tool) {

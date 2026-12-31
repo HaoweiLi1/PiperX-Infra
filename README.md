@@ -2,27 +2,21 @@
 
 # PiperX-Infra
 
-**PiPER-X control, RGB-D recording and policy deployment for robot learning**
+**PiPER-X control, RGB-D recording and policy deployment**
 
-[Quick start](#quick-start) · [Pipeline](#pipeline) · [Hardware](docs/Hardware.md) · [Station](webpage/README.md) · [Measurements](docs/MEASUREMENTS.md)
-
-[![PiPER-X in MuJoCo with a tool path, wrist RGB, side depth and two feedback traces](docs/assets/arm.webp)](docs/assets/arm.mp4)
-
-*MuJoCo simulation · 200 Hz mock arm feedback · 30 fps video* &nbsp; · &nbsp; [Watch MP4 · 8 s](docs/assets/arm.mp4)
+[Quick start](#quick-start) · [Hardware](docs/Hardware.md) · [Station](#station) · [Timing](docs/MEASUREMENTS.md)
 
 </div>
 
-## Overview
+[![MuJoCo motion, wrist RGB, side depth and servo feedback](docs/assets/arm.webp)](docs/assets/arm.mp4)
 
-**PiperX-Infra** runs one PiPER-X station. Drive the arm with a leader, a Quest controller
-or a learned policy. Record three RGB-D views alongside measured joints and sent commands,
-then export episodes for training. The same control interface runs on a physical PiPER-X or
-a simulated arm.
-
-The demo uses a scripted joint trajectory. The green trace follows the tool tip. The wrist
-image, side depth map and plots come from the same simulated motion.
+[Watch the 8 s demo](docs/assets/arm.mp4) · A scripted trajectory drives the simulated arm.
+The blue line follows the tool tip. The wrist image, side depth and 200 Hz feedback share the same clock.
 
 ## Pipeline
+
+Drive a physical or simulated PiPER-X with a leader arm, a Quest controller or a learned policy.
+Record three RGB-D views and the commands sent to the arm, then export selected episodes for training.
 
 [![Control, recording and learning at one PiPER-X station](docs/assets/pipeline.svg)](docs/assets/pipeline.svg)
 
@@ -109,14 +103,14 @@ Use `--images cameras` to exercise station caches with the mock arm. Black frame
 
 ## Station
 
-The [station page](webpage/README.md) shows live views, diagnostics, calibration and replay.
-The browser renders measured and sent poses from MuJoCo geometry using WebGL 2.
-The page reads telemetry and sends no CAN commands.
+The [station page](webpage/README.md) provides live views, diagnostics, calibration and replay.
+In **Replay**, select a joint and drag the cursor to inspect the arm between camera frames.
+Switch between RGB, depth and the MuJoCo pose at the same tick.
 
-[![Replay of a simulated episode showing the recorded arm pose, camera metadata and joint feedback](docs/assets/replay.png)](webpage/README.md#station)
+[![Joint 2 during the demo, with the recorded pose and servo timeline](docs/assets/replay.png)](docs/assets/replay.png)
 
-*Simulated recording. The vertical cursor marks one servo tick. The traces compare the policy
-target, sent command and measured joint angle. The sidebar identifies the paired camera frames.*
+*At 0.435 s the controller sent 82.11° to joint 2. The simulated encoder measured 80.81°.
+The blue curve shows how the joint follows the command.*
 
 ### Data and timing
 

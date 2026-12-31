@@ -45,16 +45,18 @@ See [metric definitions](../data_collection/README.md#verify-a-recording).
 
 **Replay.** Select an episode, pause and step through frames. Playback uses the episode video
 offset and dataset rate. The browser needs AV1 decoding and requests video ranges directly.
-**Inspect depth** reads one indexed depth map. Invalid pixels are black and distances use mm.
+**Depth** reads one indexed depth map. Invalid pixels are black and distances use mm.
 Use the [depth reader](../data_collection/README.md#depth) for numerical analysis.
-**Inspect in MuJoCo** uses recorded joints, jaw opening and calibration with the current robot
-and table meshes. **Camera parameters** shows optics and extrinsics where available.
+**MuJoCo** uses recorded joints, jaw opening and calibration with the current robot
+and table meshes. Select **RGB** and **Play** to resume video playback. **Camera parameters** shows optics
+and extrinsics where available.
 
 ### Servo timeline
 
 Expand **Servo timeline** to compare target, sent and measured positions. Select a joint
 for speed or torque, or **Jaw** for opening and force. Time runs from the first recorded
-command. The light vertical lines mark image anchors on the servo clock.
+command. Thin vertical lines mark the tick sampled for each image. The blue curve is measured
+feedback, the grey line is the command sent to the arm and the dashed line is the target.
 
 Click the trace or use the lower slider's arrow keys to inspect a tick. Each image owns
 its sampled tick and the following ticks up to the next image. The final image includes

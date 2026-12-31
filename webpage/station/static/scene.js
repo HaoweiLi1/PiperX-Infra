@@ -40,7 +40,7 @@ void main() {
     if (material == 5) {
         vec2 r = 2. * gl_PointCoord - 1.;
         if (dot(r,r) > 1.) discard;
-        pixel = vec4(.07, .95, .64, 1.);
+        pixel = vec4(.09, .33, .93, 1.);
         return;
     }
     if (material == 4) {
@@ -50,23 +50,29 @@ void main() {
     vec3 N = normalize(n), V = normalize(eye - p);
     vec3 key = normalize(-vec3(light[0].z, light[1].z, light[2].z));
     vec3 fill = normalize(vec3(-.45, .45, 1.));
-    vec3 color = material == 0 ? vec3(.18, .21, .23) : vec3(.32, .37, .4);
+    vec3 color = material == 0 ? vec3(.135, .15, .18) : vec3(.345, .376, .42);
     if (material == 2) {
         vec2 uv = p.xy * 5.;
         vec2 grid = abs(fract(uv + .5) - .5) / fwidth(uv);
-        color = vec3(.68, .61, .52) * mix(.95, 1., smoothstep(0., 1., min(grid.x, grid.y)));
+        color = vec3(.721, .733, .753) * mix(.955, 1., smoothstep(0., 1., min(grid.x, grid.y)));
     }
     if (material == 3) {
-        color = vec3(.5, .53, .54) - .02 * mod(floor(p.x * 2.) + floor(p.y * 2.), 2.);
+        pixel = vec4(mix(vec3(.87, .884, .90), vec3(.957, .961, .97), smoothstep(1., 5., distance(p, eye))), 1.);
+        return;
     }
-    float lit = material == 3 ? 1. : visibility();
+    float lit = visibility();
     vec3 diffuse = vec3(.34, .35, .36) + .26 * max(dot(N,V), 0.)
         + vec3(.58, .56, .53) * lit * max(dot(N,key), 0.)
         + vec3(.26, .30, .33) * max(dot(N,fill), 0.);
     float gloss = .35 * lit * pow(max(dot(N,normalize(key + V)), 0.), 40.)
         + .20 * pow(max(dot(N,normalize(fill + V)), 0.), 40.);
-    color = color * diffuse + (material < 2 ? gloss : 0.);
-    pixel = vec4(mix(color, vec3(.79, .83, .86), smoothstep(3., 13., distance(eye, p))), 1.);
+    if (material < 2) {
+        float rim = pow(1. - max(dot(N, V), 0.), 3.);
+        color = color * diffuse + gloss + .14 * rim;
+    } else {
+        color *= .85 + .21 * max(dot(N, key), 0.) + .16 * lit;
+    }
+    pixel = vec4(mix(color, vec3(.957, .961, .97), smoothstep(3., 13., distance(eye, p))), 1.);
 }`;
 
 function program(gl) {
@@ -140,7 +146,7 @@ export async function renderer(canvas) {
     gl.uniformMatrix4fv(uniform("light"), false, light.toFloat32Array());
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
-    gl.clearColor(.79, .83, .86, 1);
+    gl.clearColor(.957, .961, .97, 1);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
     const size = 1024, buffer = gl.createFramebuffer(), depth = gl.createTexture();

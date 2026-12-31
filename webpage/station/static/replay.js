@@ -2,6 +2,7 @@
 (() => {
     const video = $("clip"), slider = $("seek"), dataset = $("dataset"), episode = $("episode"), view = $("view");
     const still = $("depth-still"), depth = $("show-depth"), arm = $("show-arm");
+    const modes = [[$("show-rgb"), "rgb"], [depth, "depth"], [arm, "arm"]];
     let clip, start, path, mode, counts;
     const empty = message => {
         $("empty").textContent = message;
@@ -18,11 +19,11 @@
         const series = [];
         if (!channel) {
             const key = jaw ? "gripper_opening_m" : "joint_positions_rad";
-            series.push(["Target", "#bd6727", r => r.command["target_" + key]],
-                ["Sent", "#5163b6", r => r.command[key]], ["Measured", "#00755a", r => r[key]]);
+            series.push(["Measured", "#2056cb", r => r[key]], ["Sent", "#414b59", r => r.command[key]],
+                ["Target", "#a25e08", r => r.command["target_" + key]]);
         } else {
             const key = jaw ? "gripper_force_n" : channel === 1 ? "joint_velocities_rad_s" : "joint_efforts_nm";
-            series.push(["Measured", "#00755a", r => r[key]]);
+            series.push(["Measured", "#2056cb", r => r[key]]);
         }
         const unit = jaw ? ["mm", "", "N"][channel] : ["°", "°/s", "N·m"][channel];
         const scale = jaw ? (channel ? 1 : 1000) : channel === 2 ? 1 : deg;
@@ -40,19 +41,25 @@
         })]);
         const values = lines.flatMap(line => line[2]).filter(Number.isFinite);
         const lo = Math.min(...values), hi = Math.max(...values);
-        const y = v => hi === lo ? height / 2 : 20 + (height - 42) * (hi - v) / (hi - lo);
+        const y = v => hi === lo ? height / 2 : 22 + (height - 58) * (hi - v) / (hi - lo);
         const index = Number(tick.value), current = ticks[index];
         $("tick-time").textContent = elapsed(current).toFixed(4) + " s · Tick " + current.sequence;
-        ctx.fillStyle = "#e9ecea";
+        ctx.fillStyle = "#edf0f4";
         for (const i of anchors) ctx.fillRect(x(ticks[i]), 0, 1, height - 16);
+        ctx.fillStyle = "#778195";
+        ctx.fillRect(x(current), 0, 1, height - 16);
         $("legend").replaceChildren();
+        if (!values.length) $("legend").textContent = "No " + signal.selectedOptions[0].text.toLowerCase()
+            + " readings in this interval";
         for (const [name, color, line] of lines) {
             if (!line.some(Number.isFinite)) continue;
             const label = document.createElement("span");
+            label.className = name.toLowerCase();
             label.style.color = ctx.strokeStyle = color;
             label.textContent = name + " " + (line[index]?.toFixed(2) ?? "—") + " " + unit;
-            $("legend").append(label);
-            ctx.lineWidth = 1.7;
+            $("legend").prepend(label);
+            ctx.setLineDash(name === "Target" ? [5, 4] : []);
+            ctx.lineWidth = name === "Measured" ? 2.3 : 1.5;
             ctx.beginPath();
             let connected = false;
             line.forEach((v, i) => {
@@ -60,10 +67,15 @@
                 connected = v != null;
             });
             ctx.stroke();
+            if (line[index] != null) {
+                ctx.fillStyle = color;
+                ctx.beginPath();
+                ctx.arc(x(current), y(line[index]), 3.5, 0, 2 * Math.PI);
+                ctx.fill();
+            }
         }
-        ctx.fillStyle = "#505859";
-        ctx.fillRect(x(current), 0, 1, height - 16);
-        ctx.font = "11px monospace";
+        ctx.fillStyle = "#4d5b70";
+        ctx.font = "12px monospace";
         ctx.fillText(first.toFixed(3) + " s", 0, height - 2);
         ctx.textAlign = "right";
         ctx.fillText(last.toFixed(3) + " s", width, height - 2);
@@ -196,7 +208,7 @@
                 showSensors(sample, sample.cameras[camera]);
                 if (kind === "arm") {
                     showPose(selected ?? sample.arm, sample.pose_calibration.applied_offsets_rad, sample.tcp_offset);
-                    $("replay-status").textContent = "MuJoCo · recorded joint angles · Double-click to reset";
+                    $("replay-status").textContent = "Drag to orbit, scroll to zoom or double-click to reset.";
                 }
             }
             if (kind !== "depth") return;
@@ -237,14 +249,16 @@
         video.hidden = mode !== "rgb";
         still.hidden = true;
         $("play").disabled = video.hidden;
-        depth.textContent = mode === "depth" ? "Return to RGB" : "Inspect depth";
-        arm.textContent = mode === "arm" ? "Return to RGB" : "Inspect in MuJoCo";
+        for (const [button, kind] of modes) {
+            button.disabled = kind === mode;
+            button.setAttribute("aria-pressed", kind === mode);
+        }
         $("replay-status").textContent = "";
         empty("");
     }
-    for (const [button, kind] of [[depth, "depth"], [arm, "arm"]]) {
+    for (const [button, kind] of modes) {
         button.onclick = () => {
-            displayMode(mode === kind ? "rgb" : kind);
+            displayMode(kind);
             seek(slider.value, selected);
         };
     }
@@ -273,7 +287,8 @@
             clip = result;
             path = url;
             $("replay-title").textContent = clip.task;
-            $("clip-info").textContent = [clip.robot_type, clip.fps + " Hz", (clip.frames / clip.fps).toFixed(2) + " s"]
+            const robot = {piper_x_simulated: "Simulation", piper_x: "PiPER-X"}[clip.robot_type] ?? clip.robot_type;
+            $("clip-info").textContent = [robot, clip.fps + " fps", (clip.frames / clip.fps).toFixed(2) + " s"]
                 .filter(Boolean).join(" · ");
             slider.max = clip.frames - 1;
             slider.value = 0;
